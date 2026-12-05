@@ -47,9 +47,7 @@
 #ifdef STRATA_Q4_OPT
 #include "strata/core/q4_opt.hpp"
 #endif
-#ifdef STRATA_WITH_LOOP
 #include "strata/kernels/router_top10.hpp"
-#endif
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -830,6 +828,10 @@ Verifier::~Verifier() {
         if (kv.second) cudaGraphExecDestroy(kv.second);
     for (auto& kv : commit_bm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+    strata::kernels::bf16_gemm_cublas_destroy(bf16_cublas_);
+    bf16_cublas_ = nullptr;
+#endif
     if (arena_b_) cudaFree(arena_b_);
     if (h_commitb_) cudaFreeHost(h_commitb_);
     for (auto* m : {&save_bm_, &dcommit_bm_})
@@ -1463,6 +1465,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: stream create failed";
         return false;
     }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+    const char* ple_tc = std::getenv("STRATA_PLE_CUBLAS_BF16");
+    const char* router_tc = std::getenv("STRATA_ROUTER_CUBLAS_BF16");
+    if (max_t >= 16 && ((ple_tc && std::atoi(ple_tc) == 1) || (router_tc && std::atoi(router_tc) == 1))) {
+        bf16_cublas_ = strata::kernels::bf16_gemm_cublas_init(device_, cs_, max_t, 8192);
+        if (!bf16_cublas_) std::fprintf(stderr, "verify: BF16 cuBLAS unavailable; using existing projections\n");
+    }
+#endif
     if (cudaEventCreateWithFlags(&commit_done_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess) {
@@ -1981,10 +1991,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             const bool batched = !ple_batch_kv && ple_batch && n > 1 && (pw.key_bf16 != nullptr || nkey) && ple_native_bf16_enabled();
             if (ple_batch_kv) {
                 try {
-                    bf16_gemv_fp32_mmvf_multi(ple_ + (size_t) tb * N, N, ss.ple.w.key_bf16,
-                                              xn_ + (size_t) tb * HC * N, HC * N, N, HC * N, n, cs);
-                    bf16_gemv_fp32_mmvf_multi(ple_ + (size_t) tb * N, N, ss.ple.w.value_bf16,
-                                              z_ + (size_t) tb * N, N, N, N, n, cs);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+                    static const bool ple_tc_on = [] { const char* v = std::getenv("STRATA_PLE_CUBLAS_BF16"); return v && std::atoi(v) == 1; }();
+                    if (ple_tc_on && bf16_cublas_ && cs == cs_ && n >= 16 && N <= 8192) {
+                        bf16_gemm_cublas_stage(bf16_cublas_, ple_ + (size_t)tb * N, N, (int)N, n);
+                        bf16_gemm_cublas_f32in(bf16_cublas_, ss.ple.w.key_bf16, xn_ + (size_t)tb * HC * N, HC * N, (int)N, (int)(HC * N), n);
+                        bf16_gemm_cublas_f32in(bf16_cublas_, ss.ple.w.value_bf16, z_ + (size_t)tb * N, N, (int)N, (int)N, n);
+                    } else
+#endif
+                    {
+                        bf16_gemv_fp32_mmvf_multi(ple_ + (size_t) tb * N, N, ss.ple.w.key_bf16,
+                                                  xn_ + (size_t) tb * HC * N, HC * N, N, HC * N, n, cs);
+                        bf16_gemv_fp32_mmvf_multi(ple_ + (size_t) tb * N, N, ss.ple.w.value_bf16,
+                                                  z_ + (size_t) tb * N, N, N, N, n, cs);
+                    }
                 } catch (const std::exception& e) {
                     err = std::string("verify PLE multi: ") + e.what();
                     return false;
@@ -2587,8 +2607,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             return;
                         }
                         if (g_qsa_slots && !streamed) {
-                            for (int t0 = tb; t0 < te; t0 += kQsaAttnMaxSlots) {
-                                const int m = std::min(te - t0, kQsaAttnMaxSlots);
+                            for (int t0 = tb; t0 < te; t0 += 8) {
+                                const int m = std::min(te - t0, 8);
                                 const float* pooled[kQsaAttnMaxSlots];
                                 const float* dead[kQsaAttnMaxSlots];
                                 for (int i = 0; i < m; ++i) {
@@ -2871,8 +2891,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             err = "verify: the queries' branch could not join";
                             return false;
                         }
-                        for (int t0 = tb; t0 < te; t0 += kQsaAttnMaxSlots) {
-                            const int m = std::min(te - t0, kQsaAttnMaxSlots);
+                        const char* wide_attn = std::getenv("STRATA_QSA_ATTN_BATCH64");
+                        const int attn_group = wide_attn && wide_attn[0] == '1' && wide_attn[1] == '\0' ? kQsaAttnMaxSlots : 8;
+                        for (int t0 = tb; t0 < te; t0 += attn_group) {
+                            const int m = std::min(te - t0, attn_group);
                             const float* pooled[kQsaAttnMaxSlots];
                             const float* dead[kQsaAttnMaxSlots];
                             QsaAttnSlotPools px;
@@ -2882,12 +2904,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 dead[i] = sx.idx_dead;
                                 px.p[i] = qsa_attn_pools(sx);
                             }
-                            // a launcher that would not run the per-row call's kernel launches nothing: per-row calls
-                            if (!qsa_block_scores_slots(pooled, dead, qidx_ + t0 * IQ * ID, step_ + t0 * kStepCount, m,
-                                                        max_blocks_, s, scores_ + (size_t) t0 * max_blocks_, cs))
-                                for (int t = t0; t < t0 + m; ++t)
-                                    qsa_block_scores(pooled[t - t0], dead[t - t0], qidx_ + t * IQ * ID, step_ + t * kStepCount,
-                                                     1, max_blocks_, s, scores_ + (size_t) t * max_blocks_, cs);
+                            // The score kernel has its own 8-row descriptor limit.
+                            for (int j = 0; j < m; j += 8) {
+                                const int count = std::min(m - j, 8);
+                                const int first = t0 + j;
+                                if (!qsa_block_scores_slots(pooled + j, dead + j, qidx_ + first * IQ * ID,
+                                                            step_ + first * kStepCount, count, max_blocks_, s,
+                                                            scores_ + (size_t) first * max_blocks_, cs))
+                                    for (int t = first; t < first + count; ++t)
+                                        qsa_block_scores(pooled[t - t0], dead[t - t0], qidx_ + t * IQ * ID,
+                                                         step_ + t * kStepCount, 1, max_blocks_, s,
+                                                         scores_ + (size_t) t * max_blocks_, cs);
+                            }
                             qsa_block_topk(scores_ + (size_t) t0 * max_blocks_, step_ + t0 * kStepCount, m, max_blocks_,
                                            cap_, s, sel_ + (size_t) t0 * cap_, cs);
                             if (!qsa_decode_attn_slots(qcur_ + t0 * NH * HD, px, sel_ + (size_t) t0 * cap_,
@@ -3025,6 +3053,31 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // the batched native router: Flash-Next's 512 x 10 for 2+ rows; on the q4_lite shape (qwen4-opt) the 256 x 8 for 1+ rows
         const bool route_native_multi = dec_batch && w_router != nullptr && native_router_enabled() &&
                                         ((n > 1 && NE == 512 && K == 10) || (n >= 1 && strata::core::q4_router_fast(NE, K)));
+#endif
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+        static const bool router_tc_on = [] { const char* v = std::getenv("STRATA_ROUTER_CUBLAS_BF16"); return v && std::atoi(v) == 1; }();
+        const bool router_tc = router_tc_on && bf16_cublas_ && cs == cs_ && dec_batch && n >= 16 && N <= 8192 &&
+            NE == 256 && K == 8 && w_router && w_router->kind == WeightKind::Bf16InF32 && w_router->data &&
+#ifdef STRATA_Q4_OPT
+            (route_native_multi || route_window_on())
+#else
+            route_window_on()
+#endif
+#ifdef STRATA_WITH_LOOP
+            && !has_gate_l
+#endif
+            ;
+        if (router_tc) {
+            try {
+                bf16_gemm_cublas_stage(bf16_cublas_, mixed_ + (size_t)tb * N, N, (int)N, n);
+                bf16_gemm_cublas_f32in(bf16_cublas_, (const uint16_t*)w_router->data, logits_ + (size_t)tb * NE, NE, (int)N, (int)NE, n);
+#ifdef STRATA_Q4_OPT
+                if (route_native_multi) native_router_topk_logits(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
+                else
+#endif
+                router_top10(logits_ + tb * NE, n, (int)NE, (int)K, ids_ + tb * K, w_ + tb * K, cs);
+            } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
+        } else
 #endif
 #ifdef STRATA_WITH_LOOP
         if (has_gate_l && w_router != nullptr) {
