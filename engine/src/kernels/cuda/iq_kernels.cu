@@ -6503,13 +6503,8 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
 
 // ---- 7 (down): the group's q8_1 h rows in LDS, the tokens inside the k loop, the R2 row pairs of mode 2 -
 // the same per-(row, entry) sums in the same order: bitwise the mode-2 output.
-<<<<<<< HEAD
-template<int TD, int NT = 256>   // NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 down only): the same rows over 16 warps, bit-identical
+template<int TD, int NT = 256, int SUB_MODE = 0, int RB = LDS_RB>   // NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 down only): the same rows over 16 warps, bit-identical
 __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long long* __restrict__ grp_ptr,
-=======
-template<int TD, int SUB_MODE = 0, int RB = LDS_RB>
-__global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned long long* __restrict__ grp_ptr,
->>>>>>> 04f4760a0 (sm120-turbo: bundle PRs #7896, #7865, #7878, #7879, #7927 + IQ2/IQ3 lds_down_ok)
                                                               const int32_t* __restrict__ grp_start,
                                                               const int32_t* __restrict__ n_groups,
                                                               const int32_t* __restrict__ ent_dst,
@@ -7844,12 +7839,12 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             constexpr int kN = (512 / Fmt<TD>::qk) * Fmt<TD>::ipb;
             if constexpr (kN == 16 || kN == 32) {
                 if (down512) {
-                    native_down_lds_kernel<TD, 1, 32><<<gl32, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                    native_down_lds_kernel<TD, 256, 1, 32><<<gl32, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
                     return;
                 }
             } else if constexpr (kN == 64) {
                 if (down512) {
-                    native_down_lds_kernel<TD, 2, 32><<<gl32, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                    native_down_lds_kernel<TD, 256, 2, 32><<<gl32, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
                     return;
                 }
             }
