@@ -39,7 +39,7 @@ Environment, on top of a clean one (no other `STRATA_*` variable set):
 - **Tier 2 (fast prefill, not 0-ULP):** Tier 1 plus
   `STRATA_PF_R16=1 STRATA_PF_DM16=1 STRATA_PF_FUSE_INJECT=1 STRATA_PF_MXFP8=1 STRATA_PF_MXFP8_MIN_N=512 STRATA_PF_MXFP8_HCDOWN=1 STRATA_PF_SG_DOT=1 STRATA_PF_MXFP8_MOE=1 STRATA_PF_MXFP8_IQD=1 STRATA_PF_OWN_CHUNK=1 STRATA_PROMPT_ATTN_P2=3 STRATA_GDN_TC_NP=1 STRATA_SELECT_F16=1 STRATA_QSA_CLUSTER=0 STRATA_DENSE_I8_TC_MIN_T=5 STRATA_DENSE_I8_TC_Q8_ONLY=1 STRATA_KV_HOST_LAZY=1`
   (`STRATA_HC_Q8_Q4` left out: the GSQ-RCO packs keep their hyper-connections in BF16)
-- **RTX 4060 Ti (Ada):** replace `STRATA_SM120_PERF=1` by `STRATA_SM89_PERF=1 STRATA_GDN_TC_ANY_SMS=1`, drop `STRATA_DF2_SM120_GEMM=1`, and run Tier 1 only. `STRATA_PCIE_FAST_LINK` does nothing on a slow link.
+- **RTX 4060 Ti (Ada):** replace `STRATA_SM120_PERF=1` by `STRATA_SM89_PERF=1 STRATA_GDN_TC_ANY_SMS=1`, drop `STRATA_DF2_SM120_GEMM=1` and `STRATA_NV8211=1`, and run Tier 1 only (`#9073` is active automatically on `sm_89`). `STRATA_PCIE_FAST_LINK` does nothing on a slow link.
 
 On a card with a display, keep the default VRAM reserve (drop `--vram-reserve-mib 256` and `STRATA_WDDM_VRAM_FLOOR=0`).
 
@@ -127,16 +127,17 @@ One RTX 5080 16 GB (`sm_120`), alone, Windows 11, MSVC 19.51, CUDA 13.4.92, driv
 | | `conv` (T=0.6) | `struct` (T=0.0) | `prose` (T=0.6) | prefill 4K | prefill 16K |
 |---|---:|---:|---:|---:|---:|
 | Basalt v0.7.1, NVFP4 (Dec 9) | 308.3 | 727.8 | 266.7 | 9,357 | 10,270 |
-| **Basalt v0.7.2, NVFP4 (Dec 10)** | **325.9** | **720.3** | **267.9** | **13,200** | **18,907** |
-| this branch (`#9141`), Tier 1 (0-ULP) | 336.8 | 644.3 | 272.6 | 6,756 | 7,119 |
-| this branch (`#9141`), Tier 2 | **353.5** | **777.4** | **269.6** | 9,293 | 10,100 |
+| Basalt v0.7.2, NVFP4 (Dec 10) | **325.9** | **720.3** | **267.9** | **13,200** | **18,907** |
+| this branch (`#9141`), RTX 5080 Tier 1 (0-ULP) | 336.8 | 644.3 | 272.6 | 6,756 | 7,119 |
+| this branch (`#9141`), RTX 5080 Tier 2 | **353.5** | **777.4** | **269.6** | 9,293 | 10,100 |
+| this branch (`#9141`), RTX 4060 Ti Tier 1 (`sm_89`) | **152.9** | **261.2** | **117.0** | **2,022** | **2,359** |
 
 tok/s (`n=3` medians). Read before quoting:
 
 - **Tier 1 is bit-exact** with the same build and nothing set (256/256 greedy tokens). **Tier 2 is not:** its prefill switches change the first generated token, so it writes a different continuation. Decode differences between the two tiers are continuation effects.
 - **`conv` and `prose` are sampled.** Each engine writes its own text; Basalt alone moves 11 % (`conv`) and 16 % (`prose`) between passes.
 - **`struct` is greedy.** Tier 1 always takes the continuation with ~82 % draft acceptance. Tier 2 took the ~95 % one in 8 of 12 passes (758-798 tok/s) and the other in 4 (665-692); 769.0 is the median of the 12.
-- **Expert residency differs:** with `#9040` (`STRATA_NATIVE_DENSE_ARENA=1`) + `#9092` (`STRATA_CUDA_STACK_BYTES=256`), this run keeps **9,537** of the 10,240 experts on the card (`11.38 GiB`, 93.1%, the rest in RAM); Basalt v0.7.2 keeps **6,823** (`11,515 MiB`, 66.6%).
+- **Expert residency differs:** with `#9040` (`STRATA_NATIVE_DENSE_ARENA=1`) + `#9092` (`STRATA_CUDA_STACK_BYTES=256`), this run keeps **9,537** of the 10,240 experts on RTX 5080 (`11.38 GiB`, 93.1%) and **9,741** on RTX 4060 Ti (`11.62 GiB`, 95.1%), the rest in RAM; Basalt v0.7.2 keeps **6,823** (`11,515 MiB`, 66.6%) on RTX 5080 and cannot start on RTX 4060 Ti.
 - **Prefill is the like-for-like comparison:** identical prompts on both sides.
 
 ## Unit tests on this branch (RTX 5080 and RTX 4060 Ti)
