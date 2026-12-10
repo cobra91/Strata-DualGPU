@@ -1,13 +1,12 @@
-# Lab branch: #8860 + #8859 + #8806 + #9040 — Qwen4-35B-A3B on a 16 GB card
+# Lab branch: #9141 + #8859 + #8806 — Qwen4-35B-A3B on a 16 GB card
 
-A test branch for people who want to reproduce the numbers posted on 2026-12-09. It is four pieces of work stacked on `main` (`3c18849d1`, v0.2.29), nothing else:
+A test branch for people who want to reproduce the numbers on `origin/main` (`7db50583b`). It is three pieces of work stacked cleanly on `main`, nothing else:
 
-| commit | what | author |
+| commit / PR | what | author |
 |---|---|---|
-| `28fc7978f` | [#8860](https://github.com/Niko1221/Strata/pull/8860): consolidated 8-PR opt-in stack (Tier 1 / Tier 2 switches) | zacharyblasczyk |
-| `76a861d20` | [#8859](https://github.com/Niko1221/Strata/pull/8859): `STRATA_PCIE_FAST_LINK=1` (PCIe share fixed at 1.0 on a fast x16 link) | cobra91 |
-| `1de695ab3` | [#8806](https://github.com/Niko1221/Strata/pull/8806): `--draft-tap block-input` selected by itself for Qwen4 DFlash 2 packs | cobra91 |
-| `17d224346` | [#9040](https://github.com/Niko1221/Strata/pull/9040): `STRATA_NATIVE_DENSE_ARENA=1` (contiguous slab for NativeDense matrices, 0-ULP) | zacharyblasczyk |
+| [#9141](https://github.com/Niko1221/Strata/pull/9141) | Consolidated CUDA Tier-1 (`0-ULP`) / Tier-2 stack (`#8860` + `#9040` + `#9092` + `#9069` + `#9160` + `#9073` + fixes) | zacharyblasczyk (+ contributors) |
+| [#8859](https://github.com/Niko1221/Strata/pull/8859) | `STRATA_PCIE_FAST_LINK=1` (PCIe share fixed at 1.0 on a fast x16 link) | cobra91 |
+| [#8806](https://github.com/Niko1221/Strata/pull/8806) | `--draft-tap block-input` selected by itself for Qwen4 DFlash 2 packs | cobra91 |
 
 Nothing here is merged. Every switch in #8860 is opt-in: with nothing set, the engine runs as `main` does.
 
@@ -34,9 +33,9 @@ No `--draft-tap` and no `--pcie-frac` on this line: #8806 and #8859 supply them.
 
 Environment, on top of a clean one (no other `STRATA_*` variable set):
 
-- **settings for a 16 GB card that drives no display:** `STRATA_NV8211=1 STRATA_PCIE_FAST_LINK=1 STRATA_DF_PDL=1 STRATA_WDDM_VRAM_FLOOR=0 STRATA_NATIVE_DENSE_ARENA=1` (`STRATA_ADAPT_FETCH=0` was used in the latest #9040 run below; leaving it at default previously gave 398 on `conv`)
+- **settings for a 16 GB card that drives no display:** `STRATA_NV8211=1 STRATA_PCIE_FAST_LINK=1 STRATA_DF_PDL=1 STRATA_WDDM_VRAM_FLOOR=0 STRATA_ADAPT_FETCH=0 STRATA_NATIVE_DENSE_ARENA=1 STRATA_CUDA_STACK_BYTES=256`
 - **Tier 1 (0-ULP):** add
-  `STRATA_SM120_PERF=1 STRATA_QSA_ROWS=1 STRATA_GR_DOWN_NOSPILL=1 STRATA_GDN_W64_PIPE=12 STRATA_HC_Q8_UP_FAST=1 STRATA_IQ3_SH9=1 STRATA_ROUTER_FUSED=1 STRATA_DF2_OVERLAP_CTX=1 STRATA_DF2_KV_FUSE=1 STRATA_DF2_SM120_GEMM=1 STRATA_DF2_ATTN_SPLIT=1 STRATA_PLE_COMPACT=1 STRATA_PLE_COPY_STREAM=1 STRATA_KV_STREAM_FAST=1 STRATA_MTP_2TIER_VOCAB=1 STRATA_MTP_DUAL_STREAM=1 STRATA_SUFFIX_V3=1`
+  `STRATA_SM120_PERF=1 STRATA_QSA_ROWS=1 STRATA_GR_DOWN_NOSPILL=1 STRATA_GDN_W64_PIPE=12 STRATA_GDN_PIPE_T8=1 STRATA_HC_Q8_UP_FAST=1 STRATA_HC_SOA128=1 STRATA_IQ3_SH9=1 STRATA_ROUTER_FUSED=1 STRATA_DF2_OVERLAP_CTX=1 STRATA_DF2_KV_FUSE=1 STRATA_DF2_SM120_GEMM=1 STRATA_DF2_ATTN_SPLIT=1 STRATA_PLE_COMPACT=1 STRATA_PLE_COPY_STREAM=1 STRATA_KV_STREAM_FAST=1 STRATA_MTP_2TIER_VOCAB=1 STRATA_MTP_DUAL_STREAM=1 STRATA_SUFFIX_V3=1`
 - **Tier 2 (fast prefill, not 0-ULP):** Tier 1 plus
   `STRATA_PF_R16=1 STRATA_PF_DM16=1 STRATA_PF_FUSE_INJECT=1 STRATA_PF_MXFP8=1 STRATA_PF_MXFP8_MIN_N=512 STRATA_PF_MXFP8_HCDOWN=1 STRATA_PF_SG_DOT=1 STRATA_PF_MXFP8_MOE=1 STRATA_PF_MXFP8_IQD=1 STRATA_PF_OWN_CHUNK=1 STRATA_PROMPT_ATTN_P2=3 STRATA_GDN_TC_NP=1 STRATA_SELECT_F16=1 STRATA_QSA_CLUSTER=0 STRATA_DENSE_I8_TC_MIN_T=5 STRATA_DENSE_I8_TC_Q8_ONLY=1 STRATA_KV_HOST_LAZY=1`
   (`STRATA_HC_Q8_Q4` left out: the GSQ-RCO packs keep their hyper-connections in BF16)
@@ -121,24 +120,23 @@ The Dec 7 row of that table is the Dec 7 post (PR #8211 `6ce175a49`, IQ2_S, `--v
 - Draft vocabulary: `terminal/data/draft_vocab_en.bin`.
 - Expert profile: `python tools/make_profile.py --no-base --n-expert 256 --n-layer 40 --out expert-profile-40x256.bin`.
 
-## What was measured (2026-12-09)
+## What was measured (2026-12-10, #9141 stack vs Basalt v0.7.2)
 
-One RTX 5080 16 GB (`sm_120`), alone, Windows 11, MSVC 19.51, CUDA 13.4.92, driver 621.24. Same five fixtures as Basalt's `basalt-bench` (`conv`, `struct`, `prose`, a 4,191-token and a 16,676-token prefill), three passes per run, medians. Basalt v0.7.1: `Qwen4-35B-A3B-NVFP4.basalt`, `--max-running 1 --kv nvfp4 --ple-io ram --drafter dflash2 --max-context 16720`, six passes.
+One RTX 5080 16 GB (`sm_120`), alone, Windows 11, MSVC 19.51, CUDA 13.4.92, driver 621.24. Same five fixtures as Basalt's `basalt-bench` (`conv`, `struct`, `prose`, a 4,191-token and a 16,676-token prefill), three passes per run, medians. Basalt v0.7.2 (`c696074aa1`): `Qwen4-35B-A3B-NVFP4.basalt`, `--max-running 1 --kv nvfp4 --ple-io ram --drafter dflash2 --max-context 16720`, six passes (2x3).
 
 | | `conv` (T=0.6) | `struct` (T=0.0) | `prose` (T=0.6) | prefill 4K | prefill 16K |
 |---|---:|---:|---:|---:|---:|
-| Basalt v0.7.1, NVFP4 | 308.3 | 727.8 | 266.7 | 9,357 | 10,270 |
-| this branch (pre-#9040), Tier 1 | 398.0 | 659.6 | 292.5 | 6,772 | 7,187 |
-| this branch (pre-#9040), Tier 2 | 372.8 | 769.0 | 276.1 | 9,229 | 9,700 |
-| this branch (+#9040), Tier 1 | 398.9 | 658.2 | 291.4 | 6,760 | 7,228 |
-| this branch (+#9040), Tier 2 | 381.5 | 802.3 | 280.1 | 9,376 | 10,092 |
+| Basalt v0.7.1, NVFP4 (Dec 9) | 308.3 | 727.8 | 266.7 | 9,357 | 10,270 |
+| **Basalt v0.7.2, NVFP4 (Dec 10)** | **325.9** | **720.3** | **267.9** | **13,200** | **18,907** |
+| this branch (`#9141`), Tier 1 (0-ULP) | 336.8 | 644.3 | 272.6 | 6,756 | 7,119 |
+| this branch (`#9141`), Tier 2 | **353.5** | **777.4** | **269.6** | 9,293 | 10,100 |
 
-tok/s. The pre-#9040 table comes from a build that also carried three unrelated opt-in PRs (#8960, #7798, #8680, none of their switches set). The `+#9040` rows (`STRATA_NATIVE_DENSE_ARENA=1 STRATA_ADAPT_FETCH=0`, n=3 medians on this branch) raise resident expert cache from 9,015–9,016 to **9,460 / 10,240 slots** (`11.29 GiB` VRAM, 92.4%). Read before quoting:
+tok/s (`n=3` medians). Read before quoting:
 
 - **Tier 1 is bit-exact** with the same build and nothing set (256/256 greedy tokens). **Tier 2 is not:** its prefill switches change the first generated token, so it writes a different continuation. Decode differences between the two tiers are continuation effects.
 - **`conv` and `prose` are sampled.** Each engine writes its own text; Basalt alone moves 11 % (`conv`) and 16 % (`prose`) between passes.
 - **`struct` is greedy.** Tier 1 always takes the continuation with ~82 % draft acceptance. Tier 2 took the ~95 % one in 8 of 12 passes (758-798 tok/s) and the other in 4 (665-692); 769.0 is the median of the 12.
-- **Expert residency differs:** with `#9040` (`STRATA_NATIVE_DENSE_ARENA=1`), this run keeps **9,460** of the 10,240 experts on the card (92.4%, the rest in RAM; pre-#9040 was 9,015), Basalt's keeps 6,713.
+- **Expert residency differs:** with `#9040` (`STRATA_NATIVE_DENSE_ARENA=1`) + `#9092` (`STRATA_CUDA_STACK_BYTES=256`), this run keeps **9,537** of the 10,240 experts on the card (`11.38 GiB`, 93.1%, the rest in RAM); Basalt v0.7.2 keeps **6,823** (`11,515 MiB`, 66.6%).
 - **Prefill is the like-for-like comparison:** identical prompts on both sides.
 
 ## Unit tests on this branch (RTX 5080 and RTX 4060 Ti)
