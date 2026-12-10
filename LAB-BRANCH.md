@@ -33,13 +33,13 @@ No `--draft-tap` and no `--pcie-frac` on this line: #8806 and #8859 supply them.
 
 Environment, on top of a clean one (no other `STRATA_*` variable set):
 
-- **settings for a 16 GB card that drives no display:** `STRATA_NV8211=1 STRATA_PCIE_FAST_LINK=1 STRATA_DF_PDL=1 STRATA_WDDM_VRAM_FLOOR=0 STRATA_ADAPT_FETCH=0 STRATA_NATIVE_DENSE_ARENA=1 STRATA_CUDA_STACK_BYTES=256`
+- **settings for a 16 GB card that drives no display:** `STRATA_NV8211=1 STRATA_PCIE_FAST_LINK=1 STRATA_DF_PDL=1 STRATA_WDDM_VRAM_FLOOR=0 STRATA_NATIVE_DENSE_ARENA=1 STRATA_CUDA_STACK_BYTES=256` (`STRATA_ADAPT_FETCH` left at its default on `sm_120`)
 - **Tier 1 (0-ULP):** add
   `STRATA_SM120_PERF=1 STRATA_QSA_ROWS=1 STRATA_GR_DOWN_NOSPILL=1 STRATA_GDN_W64_PIPE=12 STRATA_GDN_PIPE_T8=1 STRATA_HC_Q8_UP_FAST=1 STRATA_HC_SOA128=1 STRATA_IQ3_SH9=1 STRATA_ROUTER_FUSED=1 STRATA_DF2_OVERLAP_CTX=1 STRATA_DF2_KV_FUSE=1 STRATA_DF2_SM120_GEMM=1 STRATA_DF2_ATTN_SPLIT=1 STRATA_PLE_COMPACT=1 STRATA_PLE_COPY_STREAM=1 STRATA_KV_STREAM_FAST=1 STRATA_MTP_2TIER_VOCAB=1 STRATA_MTP_DUAL_STREAM=1 STRATA_SUFFIX_V3=1`
 - **Tier 2 (fast prefill, not 0-ULP):** Tier 1 plus
   `STRATA_PF_R16=1 STRATA_PF_DM16=1 STRATA_PF_FUSE_INJECT=1 STRATA_PF_MXFP8=1 STRATA_PF_MXFP8_MIN_N=512 STRATA_PF_MXFP8_HCDOWN=1 STRATA_PF_SG_DOT=1 STRATA_PF_MXFP8_MOE=1 STRATA_PF_MXFP8_IQD=1 STRATA_PF_OWN_CHUNK=1 STRATA_PROMPT_ATTN_P2=3 STRATA_GDN_TC_NP=1 STRATA_SELECT_F16=1 STRATA_QSA_CLUSTER=0 STRATA_DENSE_I8_TC_MIN_T=5 STRATA_DENSE_I8_TC_Q8_ONLY=1 STRATA_KV_HOST_LAZY=1`
   (`STRATA_HC_Q8_Q4` left out: the GSQ-RCO packs keep their hyper-connections in BF16)
-- **RTX 4060 Ti (Ada):** replace `STRATA_SM120_PERF=1` by `STRATA_SM89_PERF=1 STRATA_GDN_TC_ANY_SMS=1`, drop `STRATA_DF2_SM120_GEMM=1` and `STRATA_NV8211=1`, and run Tier 1 only (`#9073` is active automatically on `sm_89`). `STRATA_PCIE_FAST_LINK` does nothing on a slow link.
+- **RTX 4060 Ti (Ada):** replace `STRATA_SM120_PERF=1` by `STRATA_SM89_PERF=1 STRATA_GDN_TC_ANY_SMS=1 STRATA_ADAPT_FETCH=0`, drop `STRATA_DF2_SM120_GEMM=1` and `STRATA_NV8211=1`, and run Tier 1 only (`#9073` is active automatically on `sm_89`). `STRATA_PCIE_FAST_LINK` does nothing on a slow link.
 
 On a card with a display, keep the default VRAM reserve (drop `--vram-reserve-mib 256` and `STRATA_WDDM_VRAM_FLOOR=0`).
 
@@ -128,8 +128,8 @@ One RTX 5080 16 GB (`sm_120`), alone, Windows 11, MSVC 19.51, CUDA 13.4.92, driv
 |---|---:|---:|---:|---:|---:|
 | Basalt v0.7.1, NVFP4 (Dec 9) | 308.3 | 727.8 | 266.7 | 9,357 | 10,270 |
 | Basalt v0.7.2, NVFP4 (Dec 10) | **325.9** | **720.3** | **267.9** | **13,200** | **18,907** |
-| this branch (`#9141`), RTX 5080 Tier 1 (0-ULP) | 336.8 | 644.3 | 272.6 | 6,756 | 7,119 |
-| this branch (`#9141`), RTX 5080 Tier 2 | **353.5** | **777.4** | **269.6** | 9,293 | 10,100 |
+| this branch (`#9141`), RTX 5080 Tier 1 (0-ULP) | 336.8 | 633.2 | **276.2** | 6,502 | 7,093 |
+| this branch (`#9141`), RTX 5080 Tier 2 | **359.0** | **779.3** | **268.1** | 9,223 | 10,045 |
 | this branch (`#9141`), RTX 4060 Ti Tier 1 (`sm_89`) | **152.9** | **261.2** | **117.0** | **2,022** | **2,359** |
 
 tok/s (`n=3` medians). Read before quoting:
