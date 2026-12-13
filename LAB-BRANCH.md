@@ -140,6 +140,51 @@ tok/s (`n=3` medians). Read before quoting:
 - **Expert residency differs:** with `#9040` (`STRATA_NATIVE_DENSE_ARENA=1`) + `#9092` (`STRATA_CUDA_STACK_BYTES=256`), this run keeps **9,537** of the 10,240 experts on RTX 5080 (`11.38 GiB`, 93.1%) and **9,741** on RTX 4060 Ti (`11.62 GiB`, 95.1%), the rest in RAM; Basalt v0.7.2 keeps **6,823** (`11,515 MiB`, 66.6%) on RTX 5080 and cannot start on RTX 4060 Ti.
 - **Prefill is the like-for-like comparison:** identical prompts on both sides.
 
+## What was measured on Linux (2026-12-13, Ubuntu 26.10 — zero-WDDM 100% VRAM)
+
+Same machine (AMD Ryzen 7 9800X3D, RTX 5080 16 GB `sm_120` + RTX 4060 Ti 16 GB `sm_89`), **Ubuntu 26.10**, GCC 15.3.0, CUDA 13.5.79, driver 620.73.04. Same five Basalt fixtures, three passes per run, medians.
+
+Without Windows WDDM (~1–1.5 GiB VRAM overhead), both 16 GB cards fit **10,240 / 10,240 experts (100% VRAM residency, 12.22 GiB)** with `--expert-cache 10240 --vram-reserve-mib 0` (leaving `139 MiB` free on RTX 5080 and `378 MiB` free on RTX 4060 Ti after capturing all 8 CUDA graphs) — eliminating all PCIe expert swaps.
+
+### Linux Build & Run
+
+```bash
+cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON \
+      -DCMAKE_CUDA_ARCHITECTURES="89-real;120a-real" -DSTRATA_GEOMETRY=q4_lite -DSTRATA_BUILD_TESTS=OFF
+cmake --build build -j --target strata
+```
+
+16K bench command (100% VRAM residency on 16 GB):
+```bash
+CUDA_VISIBLE_DEVICES=0 ./build/strata --serve \
+  --pack <IQ3_S>/pack-trunk40 --native <IQ3_S>/trunk40.gguf \
+  --ple-gguf <Qwen4-35B-A3B-ngram-Q8_0.gguf> --ple-io ram \
+  --kv q4_0 --kv-grow --max-context 16720 --expert-profile <expert-profile-40x256.bin> \
+  --expert-cache 10240 --vram-reserve-mib 0 \
+  --draft dflash2 --draft-model <qwen4-dflash2-q4_0.pack> --mtp-draft-vocab <draft_vocab_en.bin> \
+  --spec 8 --draft-cap 8 --draft-conf 0.35 --prefill auto --prompt-cache 0 --deterministic
+```
+
+For **256K production context** (`--max-context 262144 --kv q4_0 --kv-grow`), use `--expert-cache auto --vram-reserve-mib 0` (or `64`): starts at `9,863 / 10,240` experts (96.3% VRAM) and scales cleanly via elastic K/V up to 240K tokens with zero OOM.
+
+### Windows 11 vs Linux (Ubuntu 26.10) — Same Hardware, Same Branch
+
+| Card & Config | Experts VRAM | `conv` | `struct` | `prose` | 4K prefill | 16K prefill | 32K prefill |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| RTX 5080 Tier 2 — Windows 11 | 9,537 (93.1%) | 359.0 *(T=0.6)* | 779.3 *(T=0.0)* | 268.1 *(T=0.6)* | 9,223 | 10,045 | — |
+| **RTX 5080 Tier 2 — Linux (100% VRAM)** | **10,240 (100%)** | **404.6** *(+12.7%)* | **861.9** *(+10.6%)* | **338.4** *(+26.2%)* | **9,556** *(+3.6%)* | **11,303** *(+12.5%)* | **11,610** |
+| RTX 4060 Ti Tier 1 — Windows 11 | 9,741 (95.1%) | 152.9 *(T=0.0)* | 261.2 *(T=0.0)* | 117.0 *(T=0.0)* | 2,022 | 2,359 | — |
+| **RTX 4060 Ti Tier 1 — Linux (100% VRAM)** | **10,240 (100%)** | **188.4** *(+23.2%)* | **323.2** *(+23.7%)* | **144.8** *(+23.8%)* | **2,046** *(+1.2%)* | **2,615** *(+10.8%)* | **2,516** |
+
+### RTX 5080 Linux — Long Context Scaling (`--max-context 262144 --kv q4_0 --kv-grow --expert-cache auto --vram-reserve-mib 64`)
+
+| Prompt Length | Prefill (tok/s) | Prefill Time | Decode (tok/s) | Status |
+|---|---:|---:|---:|---|
+| 16K (`16,384`) | 10,714.7 | 1.53 s | — | OK |
+| 64K (`65,536`) | 11,501.8 | 5.70 s | 508.9 | OK |
+| 128K (`131,072`) | 11,294.3 | 11.61 s | 331.4 | OK |
+| **240K (`245,760`)** | **10,747.7** | **22.87 s** | **380.7** | **0 OOM** |
+
 ## Unit tests on this branch (RTX 5080 and RTX 4060 Ti)
 
 `dflash2_q4_parity` 96/96, `dflash2_ring_test` ok, `dflash2_q4lite_test` 12 cases.
