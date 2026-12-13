@@ -5213,6 +5213,8 @@ int main(int argc, char** argv) {
 #endif
             };
             static const char* const kRdna2Perf[][2] = {
+                {"STRATA_NATIVE_DENSE_ARENA", "1"},
+                {"STRATA_HIP_MMVQ_IL", "1"},
                 {"STRATA_HIP_EXP8", "1"},
                 {"STRATA_GR_RDNA", "1"},
                 {"STRATA_ADAPT_OVERLAP", "1"},
