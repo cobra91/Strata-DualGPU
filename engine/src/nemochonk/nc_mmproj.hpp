@@ -452,8 +452,11 @@ public:
             ok = gpu_linear("mm.1.weight", merged, M, H, cfg_.projection_dim, p1);
             if (ok) {
                 for (float& v_i : p1) {
-                    v_i = cfg_.use_silu ? (v_i / (1.0f + std::exp(-v_i)))
-                                        : (0.5f * v_i * (1.0f + std::erff(v_i * 0.70710678f)));
+                    // Pixtral multimodal projector (mm.1 -> mm.2) uses GELU (tanh approximate),
+                    // whereas clip.use_silu applies to the ViT SwiGLU FFN blocks.
+                    const float x3 = v_i * v_i * v_i;
+                    const float inner = 0.7978845608f * (v_i + 0.044715f * x3);
+                    v_i = 0.5f * v_i * (1.0f + std::tanh(inner));
                 }
                 ok = gpu_linear("mm.2.weight", p1, M, cfg_.projection_dim, cfg_.projection_dim, p2);
             }
@@ -520,7 +523,7 @@ private:
                 float* c = out_cos + (size_t)(py * nw + px) * hd;
                 float* s = out_sin + (size_t)(py * nw + px) * hd;
                 for (int i = 0; i < half; ++i) {
-                    float theta = (i < qtr) ? (px * inv_freq[(size_t)i]) : (py * inv_freq[(size_t)(i - qtr)]);
+                    float theta = (i < qtr) ? (py * inv_freq[(size_t)i]) : (px * inv_freq[(size_t)(i - qtr)]);
                     float cv = std::cos(theta), sv = std::sin(theta);
                     c[i] = cv; c[i + half] = cv;
                     s[i] = sv; s[i + half] = sv;
