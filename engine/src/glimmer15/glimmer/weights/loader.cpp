@@ -1,10 +1,17 @@
 #include "weights.hpp"
 #include <nlohmann/json.hpp>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <bcrypt.h>
+#else
 #include <openssl/sha.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
+#endif
 #include <bit>
 #include <cstring>
 #include <future>
@@ -25,6 +32,48 @@ static string hexstr(const unsigned char* bytes,int len){
 }
 static shared_ptr<const uint8_t> checked_map(const filesystem::path& dir,Pin f){
     auto path=dir/f.name;
+#ifdef _WIN32
+    HANDLE hFile=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,
+                             FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+    check(hFile!=INVALID_HANDLE_VALUE,"open "+path.string());
+    BY_HANDLE_FILE_INFORMATION info{};
+    LARGE_INTEGER sz{};
+    if(!GetFileInformationByHandle(hFile,&info)||(info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))||
+       !GetFileSizeEx(hFile,&sz)||sz.QuadPart<0||size_t(sz.QuadPart)!=f.bytes){
+        CloseHandle(hFile); throw runtime_error("bad file size/type "+path.string());
+    }
+    HANDLE hMap=CreateFileMappingW(hFile,nullptr,PAGE_READONLY,0,0,nullptr);
+    if(!hMap){CloseHandle(hFile); throw runtime_error("CreateFileMapping "+path.string());}
+    void* p=MapViewOfFile(hMap,FILE_MAP_READ,0,0,f.bytes);
+    CloseHandle(hMap);
+    CloseHandle(hFile);
+    check(p!=nullptr,"MapViewOfFile "+path.string());
+    shared_ptr<const uint8_t> ptr(static_cast<uint8_t*>(p),[](auto q){UnmapViewOfFile(q);});
+    auto cng_hash=[&](LPCWSTR alg,const uint8_t* data,size_t len,unsigned char* out,ULONG out_len){
+        BCRYPT_ALG_HANDLE hAlg=nullptr;
+        BCRYPT_HASH_HANDLE hHash=nullptr;
+        bool ok=BCryptOpenAlgorithmProvider(&hAlg,alg,nullptr,0)==0;
+        if(ok)ok=BCryptCreateHash(hAlg,&hHash,nullptr,0,nullptr,0,0)==0;
+        for(size_t off=0;ok&&off<len;){
+            ULONG chunk=static_cast<ULONG>(std::min<size_t>(len-off,1u<<30));
+            ok=BCryptHashData(hHash,const_cast<PUCHAR>(data+off),chunk,0)==0;
+            off+=chunk;
+        }
+        if(ok)ok=BCryptFinishHash(hHash,out,out_len,0)==0;
+        if(hHash)BCryptDestroyHash(hHash);
+        if(hAlg)BCryptCloseAlgorithmProvider(hAlg,0);
+        return ok;
+    };
+    unsigned char digest[32];
+    if(strlen(f.digest)==64){
+        check(cng_hash(BCRYPT_SHA256_ALGORITHM,ptr.get(),f.bytes,digest,32)&&hexstr(digest,32)==f.digest,"SHA256 "+path.string());
+    }else{
+        string blob="blob "+to_string(f.bytes);
+        blob.push_back(0);blob.append(reinterpret_cast<const char*>(p),f.bytes);
+        check(cng_hash(BCRYPT_SHA1_ALGORITHM,reinterpret_cast<const uint8_t*>(blob.data()),blob.size(),digest,20)&&hexstr(digest,20)==f.digest,"git blob "+path.string());
+    }
+    return ptr;
+#else
     int fd=open(path.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
     check(fd>=0,"open "+path.string());
     struct stat st{};
@@ -44,6 +93,7 @@ static shared_ptr<const uint8_t> checked_map(const filesystem::path& dir,Pin f){
         check(SHA1(reinterpret_cast<const uint8_t*>(blob.data()),blob.size(),digest)&&hexstr(digest,20)==f.digest,"git blob "+path.string());
     }
     return ptr;
+#endif
 }
 static J parse(const uint8_t* p,size_t len){
     vector<set<string>> keys;

@@ -174,7 +174,25 @@ void round_test(){
     CU(cudaStreamDestroy(st));CU(cudaFreeHost(host));
     puts("synthetic five-layer graph three replays and tap padding OK");
 }
-#include <pthread.h>
+#include <condition_variable>
+#include <mutex>
+struct SimpleBarrier {
+    std::mutex m;
+    std::condition_variable cv;
+    int total, count = 0, gen = 0;
+    explicit SimpleBarrier(int n) : total(n) {}
+    void wait() {
+        std::unique_lock<std::mutex> lk(m);
+        int g = gen;
+        if (++count == total) {
+            count = 0;
+            ++gen;
+            cv.notify_all();
+        } else {
+            cv.wait(lk, [&] { return g != gen; });
+        }
+    }
+};
 using Clock=std::chrono::steady_clock;
 struct Lane {
     Device<float> src{M*H},dst{M*H},a{16},b{16},paired{M*H},pb{16};
@@ -207,8 +225,7 @@ struct Bench {
         constexpr int samples=35;
         float times[4][samples]{},wall[samples]{};
         Clock::time_point starts[4],ends[4];
-        pthread_barrier_t barrier;
-        CHECK(!pthread_barrier_init(&barrier,nullptr,p));
+        SimpleBarrier barrier(p);
         vector<std::thread> workers;
         for(int r=0;r<p;r++)workers.emplace_back([&,r]{
             CU(cudaSetDevice(r));
@@ -219,7 +236,7 @@ struct Bench {
                 return cudaGetLastError();
             }));
             for(int i=-6;i<samples;i++){
-                pthread_barrier_wait(&barrier);
+                barrier.wait();
                 if(i==-5&&r==p-1)std::this_thread::sleep_for(std::chrono::microseconds(1500));
                 starts[r]=Clock::now();
                 CU(cudaEventRecord(a.start,a.st));CU(graph.replay(a.st));CU(cudaEventRecord(a.stop,a.st));
@@ -227,12 +244,11 @@ struct Bench {
                 if(i>=0){
                     float ms;CU(cudaEventElapsedTime(&ms,a.start,a.stop));times[r][i]=ms*1000/repeats;
                 }
-                pthread_barrier_wait(&barrier);
+                barrier.wait();
                 if(!r&&i>=0)wall[i]=std::chrono::duration<float,std::micro>(*std::max_element(ends,ends+p)-*std::min_element(starts,starts+p)).count()/repeats;
             }
         });
         for(auto& t:workers)t.join();
-        pthread_barrier_destroy(&barrier);
         CHECK(all.healthy());
         if(p==4)CHECK(pairs[0].healthy()&&pairs[1].healthy());
         for(int r=1;r<p;r++)for(int i=0;i<samples;i++)times[0][i]=std::max(times[0][i],times[r][i]);

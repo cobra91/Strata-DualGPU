@@ -679,7 +679,7 @@ int main(int argc,char **argv){
         fixtures=argv[2];
         cudaDeviceProp prop{};
         CUDA(cudaGetDeviceProperties(&prop,0));
-        require(prop.major==8&&prop.minor==6,"requires sm_86");
+        require((prop.major==8&&(prop.minor==6||prop.minor==9))||(prop.major==12&&prop.minor==0),"requires sm_86, sm_89, or sm_120");
         cout<<"device "<<prop.name<<" SM "<<prop.multiProcessorCount<<"\n";
         bool test=string(argv[3])=="--test"||string(argv[3])=="--both";
         if(test){quant_edges();corners();down_checks();}

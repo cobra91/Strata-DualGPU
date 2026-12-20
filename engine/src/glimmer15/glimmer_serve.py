@@ -25,8 +25,8 @@ class ChatFormat:
     def __init__(self, root):
         target = root / "packed-int4"
         self.tok = Tokenizer.from_file(str(target / "tokenizer.json"))
-        self.bos = json.loads((target / "tokenizer_config.json").read_text())["bos_token"]
-        source = (target / "chat_template.jinja").read_text()
+        self.bos = json.loads((target / "tokenizer_config.json").read_text(encoding="utf-8"))["bos_token"]
+        source = (target / "chat_template.jinja").read_text(encoding="utf-8")
         # Generation spans mark training labels only. Retain their whitespace rules.
         source = re.sub(r"{%- (?:end)?generation %}", "{%- set span = true %}", source)
         env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
@@ -272,7 +272,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("chat", "serve"))
     parser.add_argument("--model-dir", required=True, type=Path)
-    parser.add_argument("--runner", type=Path, default=Path("build/glimmer_runner"))
+    default_runner = Path("build/glimmer_runner.exe") if sys.platform == "win32" else Path("build/glimmer_runner")
+    parser.add_argument("--runner", type=Path, default=default_runner)
     parser.add_argument("--gpus", type=int, choices=(1, 2, 4), default=1)
     parser.add_argument("--capacity", "--max-context", type=int, default=12288)
     parser.add_argument("--max-tokens", type=int, default=2048)

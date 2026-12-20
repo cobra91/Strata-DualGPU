@@ -107,9 +107,9 @@ D bool before(Hit a,Hit b){
 D Hit exchange(Hit h,int d){
     return {__shfl_xor_sync(mask,h.score,d),__shfl_xor_sync(mask,h.id,d)};
 }
-D Hit order(Hit x,int d,bool small){
+D Hit order(Hit x,int d,bool is_small){
     Hit y=exchange(x,d);
-    return before(y,x)==small?y:x;
+    return before(y,x)==is_small?y:x;
 }
 D Hit best64(Hit x,Hit y){
     if(before(y,x))x=y;
