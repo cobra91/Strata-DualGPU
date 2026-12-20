@@ -84,7 +84,7 @@ __device__ inline void quant_row(const B (&x)[N],B *out,Quant z){
     for(int d=4;d;d/=2)value+=__shfl_xor_sync(~0u,value,d);
     if(i<groups*8&&i%8==0)z.sum[r*groups+i/8]=value;
 }
-__global__ void local_ffn(const B *in,Quant z){
+__global__ void __launch_bounds__(1024,1) local_ffn(const B *in,Quant z){
     B x[20];
     #pragma unroll
     for(int j=0;j<20;j++){
