@@ -394,6 +394,7 @@ static void check_env_flags() {
         assert(defaults.swa_ring_tight == false);
         assert(defaults.tc16_q4k_gm == false);
         assert(defaults.kvq_fuse_s2_gate == false);
+        assert(defaults.kvq_tc_split == false);
         assert(defaults.batch_sync_consolidate == false);
     }
     {
@@ -413,10 +414,11 @@ static void check_env_flags() {
             {"GLIMMER_SWA_RING_TIGHT", "1"},
             {"GLIMMER_TC16_Q4K_GM", "true"},
             {"GLIMMER_KVQ_FUSE_S2_GATE", "on"},
+            {"GLIMMER_KVQ_TC_SPLIT", "1"},
             {"GLIMMER_BATCH_SYNC_CONSOLIDATE", "1"},
         };
         const GlimmerRuntimeFlags flags =
-            GlimmerRuntimeFlags::from_lookup(make_lookup(overrides, 16));
+            GlimmerRuntimeFlags::from_lookup(make_lookup(overrides, 17));
         assert(flags.penalty_prompt == true);
         assert(flags.bf16_prefill == true);
         assert(flags.fuse_q8_epi == false);
@@ -432,6 +434,7 @@ static void check_env_flags() {
         assert(flags.swa_ring_tight == true);
         assert(flags.tc16_q4k_gm == true);
         assert(flags.kvq_fuse_s2_gate == true);
+        assert(flags.kvq_tc_split == true);
         assert(flags.batch_sync_consolidate == true);
     }
     {
@@ -443,9 +446,10 @@ static void check_env_flags() {
             {"GLIMMER_PROFILE", "on"},
             {"GLIMMER_LOW_VRAM", "0"},
             {"GLIMMER_TC16_BM", "64"},
+            {"GLIMMER_KVQ_TC_SPLIT", "0"},
         };
         const GlimmerRuntimeFlags flags =
-            GlimmerRuntimeFlags::from_lookup(make_lookup(mixed, 7));
+            GlimmerRuntimeFlags::from_lookup(make_lookup(mixed, 8));
         assert(flags.penalty_prompt == true);
         assert(flags.bf16_prefill == false);
         assert(flags.fuse_q8_epi == false);
@@ -461,6 +465,7 @@ static void check_env_flags() {
         assert(flags.swa_ring_tight == false);
         assert(flags.tc16_q4k_gm == false);
         assert(flags.kvq_fuse_s2_gate == false);
+        assert(flags.kvq_tc_split == false);
         assert(flags.batch_sync_consolidate == false);
     }
 }

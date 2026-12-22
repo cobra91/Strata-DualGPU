@@ -275,6 +275,7 @@ struct GlimmerRuntimeFlags {
     bool swa_ring_tight = false;      // opt-in right-sized SWA KV ring (default off)
     bool tc16_q4k_gm = false;         // opt-in exact group-major Q4_K TC16 metadata (default off)
     bool kvq_fuse_s2_gate = false;    // opt-in exact fused Q4_0/Q5_0 S2+gate (default off)
+    bool kvq_tc_split = false;        // opt-in Tensor Core mma.sync.m16n8k16 Split-KV S1 for Q4_0/Q5_0 (default off)
     bool batch_sync_consolidate = false; // opt-in sampled-batch host-sync consolidation (default off)
 
     template <typename Lookup>
@@ -295,6 +296,7 @@ struct GlimmerRuntimeFlags {
         flags.swa_ring_tight = parse_env_bool(lookup("GLIMMER_SWA_RING_TIGHT"), false);
         flags.tc16_q4k_gm = parse_env_bool(lookup("GLIMMER_TC16_Q4K_GM"), false);
         flags.kvq_fuse_s2_gate = parse_env_bool(lookup("GLIMMER_KVQ_FUSE_S2_GATE"), false);
+        flags.kvq_tc_split = parse_env_bool(lookup("GLIMMER_KVQ_TC_SPLIT"), false);
         flags.batch_sync_consolidate = parse_env_bool(lookup("GLIMMER_BATCH_SYNC_CONSOLIDATE"), false);
         return flags;
     }

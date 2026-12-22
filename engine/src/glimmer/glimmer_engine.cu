@@ -1061,6 +1061,26 @@ struct GlimmerEngine::Impl {
                     kernels::k_gqa_flash_tc_prefill_kvq_q8t_async<false>,
                     cudaFuncAttributePreferredSharedMemoryCarveout,
                     cudaSharedmemCarveoutMaxShared));
+                GLIMMER_CUDA_CHECK(cudaFuncSetAttribute(
+                    kernels::k_gqa_flash_tc_prefill_kvq_q8t_async<true>,
+                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                    cudaSharedmemCarveoutMaxShared));
+                GLIMMER_CUDA_CHECK(cudaFuncSetAttribute(
+                    kernels::k_gqa_attention_kvq_tc_split_s1<true, 8, false>,
+                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                    cudaSharedmemCarveoutMaxShared));
+                GLIMMER_CUDA_CHECK(cudaFuncSetAttribute(
+                    kernels::k_gqa_attention_kvq_tc_split_s1<true, 8, true>,
+                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                    cudaSharedmemCarveoutMaxShared));
+                GLIMMER_CUDA_CHECK(cudaFuncSetAttribute(
+                    kernels::k_gqa_attention_kvq_tc_split_s1<false, 8, false>,
+                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                    cudaSharedmemCarveoutMaxShared));
+                GLIMMER_CUDA_CHECK(cudaFuncSetAttribute(
+                    kernels::k_gqa_attention_kvq_tc_split_s1<false, 8, true>,
+                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                    cudaSharedmemCarveoutMaxShared));
             }
             GLIMMER_CUDA_CHECK(cudaStreamCreateWithFlags(&w.stream, cudaStreamNonBlocking));
             w.ev_emb_h2d.create(d, cudaEventDisableTiming);
@@ -2031,8 +2051,13 @@ struct GlimmerEngine::Impl {
                     w.q, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr, ck, cv, w.d_pos,
                     cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
                 if (w.sm_major >= 8 && T > 16 && cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
-                    kernels::k_gqa_flash_tc_prefill_kvq<true><<<dim3((T + 3) / 4, cfg.n_kv), 128, 0, w.stream>>>(
-                        w.q, ck, cv, w.attn_out, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
+                    if (runtime_flags.kvq_tc_split && runtime_flags.pf_kvq_q8tile) {
+                        kernels::k_gqa_flash_tc_prefill_kvq_q8t_async<true><<<dim3((T + 7) / 8, cfg.n_kv), 256, 0, w.stream>>>(
+                            w.q, ck, cv, w.attn_out, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
+                    } else {
+                        kernels::k_gqa_flash_tc_prefill_kvq<true><<<dim3((T + 3) / 4, cfg.n_kv), 128, 0, w.stream>>>(
+                            w.q, ck, cv, w.attn_out, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
+                    }
                 } else if (enable_kv_flash_fp32 && w.sm_major < 8 && T > 16 &&
                            cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
                     kernels::k_gqa_flash_prefill_kvq<true><<<dim3((T + 3) / 4, 2 * cfg.n_kv), 256, 0, w.stream>>>(
@@ -2040,17 +2065,36 @@ struct GlimmerEngine::Impl {
                 } else if (use_kv_split && w.kv_part_o != nullptr &&
                            T >= 1 && T <= kMaxDraft &&
                            cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
-                    const int base_s16 = (kv_splits_t16 > 0) ? kv_splits_t16 : 32;
+                    const bool use_tc = use_kv_tc_split && runtime_flags.kvq_tc_split && w.sm_major >= 8 && T >= 4;
+                    const int base_s16 = (kv_splits_t16 > 0)
+                        ? kv_splits_t16
+                        : (use_tc && w.sm_count > 0
+                               ? std::max(1, std::min(DeviceWorkspace::kMaxKvSplits,
+                                                      w.sm_count / std::max(1, cfg.n_kv * ((T + 7) / 8))))
+                               : 32);
                     const int splits = (T == 1) ? kv_splits_t1 : ((sw_win > 0 && sw_win <= 2048) ? std::min(base_s16, 16) : base_s16);
-                    const dim3 g1(cfg.n_kv, (T + 1) / 2, splits);
-                    if (use_fast_exp2) {
-                        kernels::k_gqa_attention_kvq_split_s1<true, 2, true><<<g1, 256, 0, w.stream>>>(
-                            w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                    if (use_tc) {
+                        const dim3 g1(cfg.n_kv, (T + 7) / 8, splits);
+                        if (use_fast_exp2) {
+                            kernels::k_gqa_attention_kvq_tc_split_s1<true, 8, true><<<g1, 256, 0, w.stream>>>(
+                                w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                        } else {
+                            kernels::k_gqa_attention_kvq_tc_split_s1<true, 8, false><<<g1, 256, 0, w.stream>>>(
+                                w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                        }
                     } else {
-                        kernels::k_gqa_attention_kvq_split_s1<true, 2, false><<<g1, 256, 0, w.stream>>>(
-                            w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                        const dim3 g1(cfg.n_kv, (T + 1) / 2, splits);
+                        if (use_fast_exp2) {
+                            kernels::k_gqa_attention_kvq_split_s1<true, 2, true><<<g1, 256, 0, w.stream>>>(
+                                w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                        } else {
+                            kernels::k_gqa_attention_kvq_split_s1<true, 2, false><<<g1, 256, 0, w.stream>>>(
+                                w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                        }
                     }
                     if (runtime_flags.kvq_fuse_s2_gate && use_fuse_s2_gate && can_fuse_wo) {
                         kernels::k_gqa_attention_split_s2_gate_q8_1<<<dim3(cfg.n_head, T), 128, 0, w.stream>>>(
@@ -2089,17 +2133,36 @@ struct GlimmerEngine::Impl {
                 } else if (use_kv_split && w.kv_part_o != nullptr &&
                            T >= 1 && T <= kMaxDraft &&
                            cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
-                    const int base_s16 = (kv_splits_t16 > 0) ? kv_splits_t16 : 32;
+                    const bool use_tc = use_kv_tc_split && runtime_flags.kvq_tc_split && w.sm_major >= 8 && T >= 4;
+                    const int base_s16 = (kv_splits_t16 > 0)
+                        ? kv_splits_t16
+                        : (use_tc && w.sm_count > 0
+                               ? std::max(1, std::min(DeviceWorkspace::kMaxKvSplits,
+                                                      w.sm_count / std::max(1, cfg.n_kv * ((T + 7) / 8))))
+                               : 32);
                     const int splits = (T == 1) ? kv_splits_t1 : ((sw_win > 0 && sw_win <= 2048) ? std::min(base_s16, 16) : base_s16);
-                    const dim3 g1(cfg.n_kv, (T + 1) / 2, splits);
-                    if (use_fast_exp2) {
-                        kernels::k_gqa_attention_kvq_split_s1<false, 2, true><<<g1, 256, 0, w.stream>>>(
-                            w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                    if (use_tc) {
+                        const dim3 g1(cfg.n_kv, (T + 7) / 8, splits);
+                        if (use_fast_exp2) {
+                            kernels::k_gqa_attention_kvq_tc_split_s1<false, 8, true><<<g1, 256, 0, w.stream>>>(
+                                w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                        } else {
+                            kernels::k_gqa_attention_kvq_tc_split_s1<false, 8, false><<<g1, 256, 0, w.stream>>>(
+                                w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                        }
                     } else {
-                        kernels::k_gqa_attention_kvq_split_s1<false, 2, false><<<g1, 256, 0, w.stream>>>(
-                            w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                        const dim3 g1(cfg.n_kv, (T + 1) / 2, splits);
+                        if (use_fast_exp2) {
+                            kernels::k_gqa_attention_kvq_split_s1<false, 2, true><<<g1, 256, 0, w.stream>>>(
+                                w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                        } else {
+                            kernels::k_gqa_attention_kvq_split_s1<false, 2, false><<<g1, 256, 0, w.stream>>>(
+                                w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                        }
                     }
                     if (runtime_flags.kvq_fuse_s2_gate && use_fuse_s2_gate && can_fuse_wo) {
                         kernels::k_gqa_attention_split_s2_gate_q8_1<<<dim3(cfg.n_head, T), 128, 0, w.stream>>>(

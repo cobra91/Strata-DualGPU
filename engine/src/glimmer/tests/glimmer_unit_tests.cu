@@ -411,6 +411,14 @@ public:
         for (uint32_t v : vals) append_u32(kv_buf_, v);
         ++n_kv_;
     }
+    void add_f32_array(const std::string& key, const std::vector<float>& vals) {
+        append_str(kv_buf_, key);
+        append_u32(kv_buf_, 9);
+        append_u32(kv_buf_, 6);
+        append_u64(kv_buf_, vals.size());
+        for (float v : vals) append_bytes(kv_buf_, &v, 4);
+        ++n_kv_;
+    }
     void add_tensor(const std::string& name, const std::vector<uint64_t>& shape,
                     uint32_t type, const std::vector<uint8_t>& data) {
         pad_to_32(data_buf_);
@@ -5090,6 +5098,401 @@ static void test_kvq_fuse_and_batch_sync_consolidate(const TempDir& tmp) {
     std::printf("[PASS] test_kvq_fuse_and_batch_sync_consolidate (0-ULP / exact lossless)\n");
 }
 
+static void check_obs_parity(const std::vector<float>& ref, const std::vector<float>& got,
+                             double max_abs_lim, double rms_lim, double min_cos,
+                             const std::string& label) {
+    CHECK_EQ(ref.size(), got.size(), label + " size mismatch");
+    check_all_finite(ref, (label + " ref").c_str());
+    check_all_finite(got, (label + " got").c_str());
+    double max_abs = 0.0, sq = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        const double a = static_cast<double>(ref[i]);
+        const double b = static_cast<double>(got[i]);
+        const double d = std::fabs(a - b);
+        if (d > max_abs) max_abs = d;
+        sq += d * d;
+        dot += a * b;
+        na += a * a;
+        nb += b * b;
+    }
+    const double rms = std::sqrt(sq / static_cast<double>(std::max<size_t>(1, ref.size())));
+    const double cos = (na > 0.0 && nb > 0.0) ? (dot / std::sqrt(na * nb)) : 1.0;
+    if (max_abs > max_abs_lim || rms > rms_lim || cos < min_cos) {
+        std::ostringstream oss;
+        oss << label << " parity fail: max_abs=" << max_abs << " (lim " << max_abs_lim
+            << ") rms=" << rms << " (lim " << rms_lim << ") cos=" << cos << " (lim " << min_cos << ")";
+        throw TestFailure(oss.str());
+    }
+}
+
+static void test_kvq_tc_split_s1_parity(const cudaDeviceProp& prop) {
+    if (prop.major < 8) {
+        std::printf("[SKIP] test_kvq_tc_split_s1_parity (requires sm_80+)\n");
+        return;
+    }
+    constexpr int n_head = 32, n_kv = 2, head_dim = 128, max_splits = 64;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    GLIMMER_CUDA_CHECK(cudaFuncSetAttribute(
+        kern::k_gqa_flash_tc_prefill_kvq_q8t_async<true>,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        cudaSharedmemCarveoutMaxShared));
+    GLIMMER_CUDA_CHECK(cudaFuncSetAttribute(
+        kern::k_gqa_attention_kvq_tc_split_s1<true, 8, false>,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        cudaSharedmemCarveoutMaxShared));
+    GLIMMER_CUDA_CHECK(cudaFuncSetAttribute(
+        kern::k_gqa_attention_kvq_tc_split_s1<false, 8, false>,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        cudaSharedmemCarveoutMaxShared));
+
+    struct Case { int pos0; int sw_win; int kv_cap; int kv_rows; };
+    const Case cases[] = {
+        {37,   0,    0,    64},
+        {2555, 2048, 4096, 4096},
+        {2555, 2048, 2560, 2560},
+    };
+    SplitMix64 rng(0x5090cafeULL);
+    std::vector<float> h_norm(head_dim, 1.0f);
+    DeviceBuf<float> d_norm(head_dim);
+    d_norm.upload(h_norm);
+
+    for (int is_q5_i = 0; is_q5_i <= 1; ++is_q5_i) {
+        const bool is_q5 = (is_q5_i != 0);
+        const int stride = kern::kvq_stride(n_kv, head_dim, is_q5);
+        for (const auto& c : cases) {
+            const int kv_len = c.pos0 + 24;
+            std::vector<float> h_k(static_cast<size_t>(kv_len) * n_kv * head_dim);
+            std::vector<float> h_v(static_cast<size_t>(kv_len) * n_kv * head_dim);
+            for (float& x : h_k) x = rng.uniform(-0.5f, 0.5f);
+            for (float& x : h_v) x = rng.uniform(-0.5f, 0.5f);
+            DeviceBuf<float> d_hk(h_k.size()), d_hv(h_v.size());
+            d_hk.upload(h_k);
+            d_hv.upload(h_v);
+            const int zero = 0;
+            DeviceBuf<int> d_pos0(1), d_pos(1);
+            d_pos0.upload(&zero, 1);
+            d_pos.upload(&c.pos0, 1);
+            DeviceBuf<uint8_t> d_ck(static_cast<size_t>(c.kv_rows) * stride);
+            DeviceBuf<uint8_t> d_cv(static_cast<size_t>(c.kv_rows) * stride);
+            d_ck.zero();
+            d_cv.zero();
+            if (is_q5) {
+                kern::k_qk_norm_rope_kvq<true><<<dim3(n_kv, kv_len), head_dim / 2>>>(
+                    nullptr, d_hk.ptr, d_hv.ptr, d_norm.ptr, d_norm.ptr,
+                    d_ck.ptr, d_cv.ptr, d_pos0.ptr, n_head, n_kv, head_dim, 1e-5f, 500000.0f, c.sw_win > 0, c.kv_cap);
+            } else {
+                kern::k_qk_norm_rope_kvq<false><<<dim3(n_kv, kv_len), head_dim / 2>>>(
+                    nullptr, d_hk.ptr, d_hv.ptr, d_norm.ptr, d_norm.ptr,
+                    d_ck.ptr, d_cv.ptr, d_pos0.ptr, n_head, n_kv, head_dim, 1e-5f, 500000.0f, c.sw_win > 0, c.kv_cap);
+            }
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+
+            for (int T : {4, 8, 12, 16}) {
+                std::vector<float> h_q(static_cast<size_t>(T) * n_head * head_dim);
+                for (float& x : h_q) x = rng.uniform(-0.5f, 0.5f);
+                DeviceBuf<float> d_q(h_q.size());
+                d_q.upload(h_q);
+                const size_t n_ml = static_cast<size_t>(T) * n_head * max_splits;
+                DeviceBuf<float> d_po(n_ml * head_dim), d_pm(n_ml), d_pl(n_ml);
+                DeviceBuf<float> d_out_ref(static_cast<size_t>(T) * n_head * head_dim);
+                DeviceBuf<float> d_out_tc(static_cast<size_t>(T) * n_head * head_dim);
+                for (int splits : {1, 8, 16, 42}) {
+                    d_po.poison_nan(); d_pm.poison_nan(); d_pl.poison_nan(); d_out_ref.poison_nan();
+                    if (is_q5) {
+                        kern::k_gqa_attention_kvq_split_s1<true, 2, false><<<dim3(n_kv, (T + 1) / 2, splits), 256>>>(
+                            d_q.ptr, d_ck.ptr, d_cv.ptr, d_po.ptr, d_pm.ptr, d_pl.ptr,
+                            d_pos.ptr, T, n_head, n_kv, head_dim, c.sw_win, c.kv_cap, true, scale, splits);
+                    } else {
+                        kern::k_gqa_attention_kvq_split_s1<false, 2, false><<<dim3(n_kv, (T + 1) / 2, splits), 256>>>(
+                            d_q.ptr, d_ck.ptr, d_cv.ptr, d_po.ptr, d_pm.ptr, d_pl.ptr,
+                            d_pos.ptr, T, n_head, n_kv, head_dim, c.sw_win, c.kv_cap, true, scale, splits);
+                    }
+                    kern::k_gqa_attention_q8_split_s2<<<dim3(n_head, T), 128>>>(
+                        d_po.ptr, d_pm.ptr, d_pl.ptr, d_out_ref.ptr, n_head, head_dim, splits);
+                    GLIMMER_CUDA_CHECK(cudaGetLastError());
+
+                    d_po.poison_nan(); d_pm.poison_nan(); d_pl.poison_nan(); d_out_tc.poison_nan();
+                    if (is_q5) {
+                        kern::k_gqa_attention_kvq_tc_split_s1<true, 8, false><<<dim3(n_kv, (T + 7) / 8, splits), 256>>>(
+                            d_q.ptr, d_ck.ptr, d_cv.ptr, d_po.ptr, d_pm.ptr, d_pl.ptr,
+                            d_pos.ptr, T, n_head, n_kv, head_dim, c.sw_win, c.kv_cap, true, scale, splits);
+                    } else {
+                        kern::k_gqa_attention_kvq_tc_split_s1<false, 8, false><<<dim3(n_kv, (T + 7) / 8, splits), 256>>>(
+                            d_q.ptr, d_ck.ptr, d_cv.ptr, d_po.ptr, d_pm.ptr, d_pl.ptr,
+                            d_pos.ptr, T, n_head, n_kv, head_dim, c.sw_win, c.kv_cap, true, scale, splits);
+                    }
+                    kern::k_gqa_attention_q8_split_s2<<<dim3(n_head, T), 128>>>(
+                        d_po.ptr, d_pm.ptr, d_pl.ptr, d_out_tc.ptr, n_head, head_dim, splits);
+                    GLIMMER_CUDA_CHECK(cudaGetLastError());
+                    GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+
+                    check_obs_parity(d_out_ref.download(), d_out_tc.download(), 5e-3, 1e-3, 0.99995,
+                                     std::string("kvq_tc_split_s1 ") + (is_q5 ? "Q5_0" : "Q4_0") +
+                                     " pos0=" + std::to_string(c.pos0) + " cap=" + std::to_string(c.kv_cap) +
+                                     " T=" + std::to_string(T) + " sp=" + std::to_string(splits));
+                }
+            }
+
+            if (is_q5) {
+                constexpr int Tp = 24;
+                std::vector<float> h_qp(static_cast<size_t>(Tp) * n_head * head_dim);
+                for (float& x : h_qp) x = rng.uniform(-0.5f, 0.5f);
+                DeviceBuf<float> d_qp(h_qp.size());
+                d_qp.upload(h_qp);
+                DeviceBuf<float> d_pref_ref(h_qp.size()), d_pref_got(h_qp.size());
+                d_pref_ref.poison_nan(); d_pref_got.poison_nan();
+                kern::k_gqa_flash_tc_prefill_kvq<true><<<dim3((Tp + 3) / 4, n_kv), 128>>>(
+                    d_qp.ptr, d_ck.ptr, d_cv.ptr, d_pref_ref.ptr, d_pos.ptr,
+                    Tp, n_head, n_kv, head_dim, c.sw_win, c.kv_cap, scale);
+                kern::k_gqa_flash_tc_prefill_kvq_q8t_async<true><<<dim3((Tp + 7) / 8, n_kv), 256>>>(
+                    d_qp.ptr, d_ck.ptr, d_cv.ptr, d_pref_got.ptr, d_pos.ptr,
+                    Tp, n_head, n_kv, head_dim, c.sw_win, c.kv_cap, scale);
+                GLIMMER_CUDA_CHECK(cudaGetLastError());
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                check_obs_parity(d_pref_ref.download(), d_pref_got.download(), 5e-3, 1e-3, 0.99995,
+                                 "prefill_kvq_q8t_async<true> cap=" + std::to_string(c.kv_cap));
+            }
+        }
+    }
+
+    // End-to-end 4-layer GlimmerEngine check with GLIMMER_KVQ_TC_SPLIT=1 + GLIMMER_KVQ_FUSE_S2_GATE=1.
+    TempDir tmp_e2e("kvq_tc");
+    SynthTargetSpec spec;
+    spec.n_layers = 4;
+    spec.n_embd = 256;
+    spec.n_ff = 512;
+    spec.n_head = 32;
+    spec.n_kv = 2;
+    spec.head_dim = 128;
+    spec.vocab = 64;
+    spec.sw_win = 32;
+    spec.mat_type = 12;
+    const auto p = tmp_e2e.path / "kvq_tc_4l.gguf";
+    write_synthetic_target_gguf(p, spec);
+    std::vector<int32_t> prompt(24);
+    for (int i = 0; i < 24; ++i) prompt[i] = (i * 3 + 1) % spec.vocab;
+    EnvRestore r_q8tc("GLIMMER_KV_TC_SPLIT");
+    EnvRestore r_tc("GLIMMER_KVQ_TC_SPLIT");
+    EnvRestore r_kf("GLIMMER_KVQ_FUSE_S2_GATE");
+    auto log_obs_stats = [](const std::vector<float>& ref, const std::vector<float>& got, const char* tag) {
+        double max_abs = 0.0, sq = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            const double a = static_cast<double>(ref[i]);
+            const double b = static_cast<double>(got[i]);
+            const double d = std::fabs(a - b);
+            if (d > max_abs) max_abs = d;
+            sq += d * d;
+            dot += a * b;
+            na += a * a;
+            nb += b * b;
+        }
+        const double rms = std::sqrt(sq / static_cast<double>(std::max<size_t>(1, ref.size())));
+        const double cos = (na > 0.0 && nb > 0.0) ? (dot / std::sqrt(na * nb)) : 1.0;
+        std::printf("  [e2e %s] max_abs=%.6f rms=%.6f cos=%.6f argmax=%d/%d\n",
+                    tag, max_abs, rms, cos, argmax_logit(ref), argmax_logit(got));
+    };
+    {
+        set_env_var("GLIMMER_KV_TC_SPLIT", "0");
+        set_env_var("GLIMMER_KVQ_TC_SPLIT", "0");
+        set_env_var("GLIMMER_KVQ_FUSE_S2_GATE", "0");
+        GlimmerEngine eng_ref(p.string(), "", 1, 256, KvMode::Q8_0);
+        eng_ref.prefill_tokens(prompt.data(), static_cast<int>(prompt.size()), 0);
+        const int32_t probe[4] = {1, 2, 3, 4};
+        eng_ref.impl_->forward_target(probe, 4, 24, true, false, false);
+        const auto l_ref = download_engine_logits(eng_ref, spec.vocab);
+
+        set_env_var("GLIMMER_KV_TC_SPLIT", "1");
+        GlimmerEngine eng_opt(p.string(), "", 1, 256, KvMode::Q8_0);
+        eng_opt.prefill_tokens(prompt.data(), static_cast<int>(prompt.size()), 0);
+        eng_opt.impl_->forward_target(probe, 4, 24, true, false, false);
+        const auto l_opt = download_engine_logits(eng_opt, spec.vocab);
+        log_obs_stats(l_ref, l_opt, "Q8_0_ship_tc");
+    }
+    set_env_var("GLIMMER_KV_TC_SPLIT", "1");
+    for (KvMode kv : {KvMode::Q5_0, KvMode::Q4_0}) {
+        set_env_var("GLIMMER_KVQ_TC_SPLIT", "0");
+        set_env_var("GLIMMER_KVQ_FUSE_S2_GATE", "0");
+        GlimmerEngine eng_ref(p.string(), "", 1, 256, kv);
+        eng_ref.prefill_tokens(prompt.data(), static_cast<int>(prompt.size()), 0);
+        const int32_t probe[4] = {1, 2, 3, 4};
+        eng_ref.impl_->forward_target(probe, 4, 24, true, false, false);
+        const auto l_ref = download_engine_logits(eng_ref, spec.vocab);
+
+        set_env_var("GLIMMER_KVQ_TC_SPLIT", "1");
+        set_env_var("GLIMMER_KVQ_FUSE_S2_GATE", "1");
+        GlimmerEngine eng_opt(p.string(), "", 1, 256, kv);
+        eng_opt.prefill_tokens(prompt.data(), static_cast<int>(prompt.size()), 0);
+        eng_opt.impl_->forward_target(probe, 4, 24, true, false, false);
+        const auto l_opt = download_engine_logits(eng_opt, spec.vocab);
+        const char* tag = (kv == KvMode::Q5_0) ? "Q5_0_kvq_tc" : "Q4_0_kvq_tc";
+        log_obs_stats(l_ref, l_opt, tag);
+        check_obs_parity(l_ref, l_opt, 0.15, 0.05, 0.9995,
+                         std::string("e2e kvq_tc_split ") + (kv == KvMode::Q5_0 ? "Q5_0" : "Q4_0"));
+        CHECK_EQ(argmax_logit(l_ref), argmax_logit(l_opt),
+                 std::string("e2e kvq_tc_split argmax mismatch ") + (kv == KvMode::Q5_0 ? "Q5_0" : "Q4_0"));
+    }
+    std::printf("[PASS] test_kvq_tc_split_s1_parity (observable parity)\n");
+}
+
+static uint16_t test_f32_to_bf16_rn(float x) {
+    uint32_t u = 0;
+    std::memcpy(&u, &x, sizeof(u));
+    if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) {
+        return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    }
+    const uint32_t lsb = (u >> 16) & 1u;
+    return static_cast<uint16_t>((u + 0x7FFFu + lsb) >> 16);
+}
+
+static void write_test_bmp24(const std::filesystem::path& path, int w, int h, SplitMix64& rng) {
+    const uint32_t row_stride = ((static_cast<uint32_t>(w) * 3u) + 3u) & ~3u;
+    const uint32_t pix_bytes = row_stride * static_cast<uint32_t>(h);
+    const uint32_t file_size = 54u + pix_bytes;
+    std::vector<uint8_t> buf(file_size, 0);
+    buf[0] = 'B'; buf[1] = 'M';
+    std::memcpy(buf.data() + 2, &file_size, 4);
+    const uint32_t off = 54u, dib = 40u;
+    std::memcpy(buf.data() + 10, &off, 4);
+    std::memcpy(buf.data() + 14, &dib, 4);
+    std::memcpy(buf.data() + 18, &w, 4);
+    std::memcpy(buf.data() + 22, &h, 4);
+    const uint16_t planes = 1u, bpp = 24u;
+    std::memcpy(buf.data() + 26, &planes, 2);
+    std::memcpy(buf.data() + 28, &bpp, 2);
+    std::memcpy(buf.data() + 34, &pix_bytes, 4);
+    for (int y = 0; y < h; ++y) {
+        uint8_t* row = buf.data() + 54u + static_cast<size_t>(y) * row_stride;
+        for (int x = 0; x < w * 3; ++x) {
+            row[x] = static_cast<uint8_t>(rng.next_u64() & 0xFFu);
+        }
+    }
+    std::ofstream f(path, std::ios::binary);
+    CHECK_TRUE(f.good(), "failed to open test BMP");
+    f.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    CHECK_TRUE(f.good(), "failed to write test BMP");
+}
+
+static void test_vision_gpu_parity(const TempDir& tmp, const cudaDeviceProp& prop) {
+    if (prop.major < 8) {
+        std::printf("[SKIP] test_vision_gpu_parity (requires sm_80+ BF16 cuBLAS)\n");
+        return;
+    }
+    constexpr int image_size = 64, patch_size = 4, merge_size = 2;
+    constexpr int H = 32, I = 64, L = 4, n_head = 4, mm_hid = 32, proj_dim = 48;
+    constexpr float eps = 1e-5f;
+    const uint64_t P = patch_size;
+    const uint64_t grid = image_size / patch_size;
+    const uint64_t pos_n = grid * grid;
+    const uint64_t merged_dim = static_cast<uint64_t>(merge_size * merge_size) * H;
+
+    SplitMix64 rng(0x1234abcdULL);
+    auto rand_f32 = [&](size_t n, float sc) {
+        std::vector<float> v(n);
+        for (float& x : v) x = rng.uniform(-sc, sc);
+        return v;
+    };
+    auto rand_bf16 = [&](size_t n, float sc) {
+        std::vector<uint16_t> v(n);
+        for (uint16_t& x : v) x = test_f32_to_bf16_rn(rng.uniform(-sc, sc));
+        return v;
+    };
+    auto ones_f32 = [&](size_t n) {
+        std::vector<float> v(n);
+        for (float& x : v) x = 1.0f + rng.uniform(-0.05f, 0.05f);
+        return v;
+    };
+
+    GgufWriter gw;
+    gw.add_u32("clip.vision.image_size", image_size);
+    gw.add_u32("clip.vision.patch_size", patch_size);
+    gw.add_u32("clip.vision.spatial_merge_size", merge_size);
+    gw.add_u32("clip.vision.embedding_length", H);
+    gw.add_u32("clip.vision.feed_forward_length", I);
+    gw.add_u32("clip.vision.block_count", L);
+    gw.add_u32("clip.vision.attention.head_count", n_head);
+    gw.add_u32("clip.vision.projection_dim", proj_dim);
+    gw.add_f32("clip.vision.attention.layer_norm_epsilon", eps);
+    gw.add_f32_array("clip.vision.image_mean", {0.5f, 0.5f, 0.5f});
+    gw.add_f32_array("clip.vision.image_std", {0.5f, 0.5f, 0.5f});
+
+    auto add_bf16 = [&](const std::string& name, const std::vector<uint64_t>& dims, const std::vector<uint16_t>& vals) {
+        std::vector<uint8_t> raw(vals.size() * sizeof(uint16_t));
+        std::memcpy(raw.data(), vals.data(), raw.size());
+        gw.add_tensor(name, dims, 30u, raw);
+    };
+    auto add_f32 = [&](const std::string& name, const std::vector<uint64_t>& dims, const std::vector<float>& vals) {
+        std::vector<uint8_t> raw(vals.size() * sizeof(float));
+        std::memcpy(raw.data(), vals.data(), raw.size());
+        gw.add_tensor(name, dims, 0u, raw);
+    };
+    add_f32("v.patch_embd.weight", {P, P, 3u, H}, rand_f32(static_cast<size_t>(P * P * 3u * H), 0.1f));
+    add_f32("v.position_embd.weight", {H, pos_n}, rand_f32(static_cast<size_t>(pos_n * H), 0.05f));
+    add_f32("v.pre_ln.weight", {H}, ones_f32(H));
+    add_f32("v.pre_ln.bias", {H}, rand_f32(H, 0.02f));
+    add_f32("v.post_ln.weight", {H}, ones_f32(H));
+    add_f32("v.post_ln.bias", {H}, rand_f32(H, 0.02f));
+    add_bf16("mm.0.weight", {merged_dim, mm_hid}, rand_bf16(static_cast<size_t>(merged_dim * mm_hid), 0.08f));
+    add_bf16("mm.1.weight", {mm_hid, mm_hid}, rand_bf16(static_cast<size_t>(mm_hid * mm_hid), 0.08f));
+    add_bf16("mm.2.weight", {mm_hid, proj_dim}, rand_bf16(static_cast<size_t>(mm_hid * proj_dim), 0.08f));
+    for (int l = 0; l < L; ++l) {
+        const std::string pfx = "v.blk." + std::to_string(l) + ".";
+        add_f32(pfx + "ln1.weight", {H}, ones_f32(H));
+        add_f32(pfx + "ln1.bias", {H}, rand_f32(H, 0.02f));
+        add_f32(pfx + "ln2.weight", {H}, ones_f32(H));
+        add_f32(pfx + "ln2.bias", {H}, rand_f32(H, 0.02f));
+        add_bf16(pfx + "attn_q.weight", {H, H}, rand_bf16(H * H, 0.1f));
+        add_f32(pfx + "attn_q.bias", {H}, rand_f32(H, 0.02f));
+        add_bf16(pfx + "attn_k.weight", {H, H}, rand_bf16(H * H, 0.1f));
+        add_f32(pfx + "attn_k.bias", {H}, rand_f32(H, 0.02f));
+        add_bf16(pfx + "attn_v.weight", {H, H}, rand_bf16(H * H, 0.1f));
+        add_f32(pfx + "attn_v.bias", {H}, rand_f32(H, 0.02f));
+        add_bf16(pfx + "attn_out.weight", {H, H}, rand_bf16(H * H, 0.1f));
+        add_f32(pfx + "attn_out.bias", {H}, rand_f32(H, 0.02f));
+        add_bf16(pfx + "ffn_up.weight", {H, I}, rand_bf16(H * I, 0.08f));
+        add_f32(pfx + "ffn_up.bias", {I}, rand_f32(I, 0.02f));
+        add_bf16(pfx + "ffn_down.weight", {I, H}, rand_bf16(I * H, 0.08f));
+        add_f32(pfx + "ffn_down.bias", {H}, rand_f32(H, 0.02f));
+    }
+
+    const auto gguf_path = tmp.path / "synth_vision_gpu.gguf";
+    const auto bmp_path = tmp.path / "synth_vision_gpu.bmp";
+    gw.write_to(gguf_path);
+    write_test_bmp24(bmp_path, image_size, image_size, rng);
+
+    GlimmerVision vis;
+    std::string err;
+    CHECK_TRUE(vis.load(gguf_path.string(), err), "vis.load failed: " + err);
+    CHECK_TRUE(vision_detail::cuda_vision_available(), "CUDA vision backend must be compiled");
+
+    VisionImageResult r_cpu, r_stream, r_res, r_cpu2;
+    VisionTrace t_cpu, t_stream, t_res, t_cpu2;
+    vis.set_gpu_options(false, false);
+    CHECK_TRUE(vis.encode_image_file_traced(bmp_path.string(), r_cpu, &t_cpu, err), "CPU encode failed: " + err);
+    vis.set_gpu_options(true, false);
+    CHECK_TRUE(vis.encode_image_file_traced(bmp_path.string(), r_stream, &t_stream, err), "GPU stream failed: " + err);
+    vis.set_gpu_options(true, true);
+    CHECK_TRUE(vis.encode_image_file_traced(bmp_path.string(), r_res, &t_res, err), "GPU resident failed: " + err);
+    vis.set_gpu_options(false, false);
+    CHECK_TRUE(vis.encode_image_file_traced(bmp_path.string(), r_cpu2, &t_cpu2, err), "CPU restore failed: " + err);
+
+    // 2-slot streaming vs resident must be 0-ULP bit-exact.
+    check_zero_ulp_bits(t_stream.layer0_out, t_res.layer0_out, "vision_gpu stream vs res layer0");
+    check_zero_ulp_bits(t_stream.mid_out,    t_res.mid_out,    "vision_gpu stream vs res mid");
+    check_zero_ulp_bits(t_stream.final_out,  t_res.final_out,  "vision_gpu stream vs res final");
+    check_zero_ulp_bits(t_stream.merged_out, t_res.merged_out, "vision_gpu stream vs res merged");
+    check_zero_ulp_bits(t_stream.proj_out,   t_res.proj_out,   "vision_gpu stream vs res proj");
+    // Restored CPU path must stay 0-ULP bit-exact vs initial CPU run.
+    check_zero_ulp_bits(r_cpu.emb, r_cpu2.emb, "vision CPU restore 0-ULP");
+
+    // GPU BF16 vs CPU reference observable parity across all traced stages.
+    check_obs_parity(t_cpu.layer0_out, t_stream.layer0_out, 5e-2, 1e-2, 0.999, "vision_gpu vs CPU layer0");
+    check_obs_parity(t_cpu.mid_out,    t_stream.mid_out,    5e-2, 1e-2, 0.999, "vision_gpu vs CPU mid");
+    check_obs_parity(t_cpu.final_out,  t_stream.final_out,  5e-2, 1e-2, 0.999, "vision_gpu vs CPU final");
+    check_obs_parity(t_cpu.merged_out, t_stream.merged_out, 5e-2, 1e-2, 0.999, "vision_gpu vs CPU merged");
+    check_obs_parity(t_cpu.proj_out,   t_stream.proj_out,   5e-2, 1e-2, 0.999, "vision_gpu vs CPU proj");
+    std::printf("[PASS] test_vision_gpu_parity (stream==res 0-ULP, GPU vs CPU observable parity)\n");
+}
+
 } // namespace
 
 int main() {
@@ -5133,6 +5536,8 @@ int main() {
         test_swa_ring_tight_boundaries(tmp);
         test_q4k_gm_zero_ulp(prop);
         test_kvq_fuse_and_batch_sync_consolidate(tmp);
+        test_kvq_tc_split_s1_parity(prop);
+        test_vision_gpu_parity(tmp, prop);
 
         std::printf("[glimmer_unit_tests] ALL TESTS PASSED\n");
         return 0;
