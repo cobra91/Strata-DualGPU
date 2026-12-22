@@ -4,6 +4,8 @@
 // scale per 256 elements and eight 32-element sub-block sums.
 #pragma once
 
+#include "../glimmer_artifact.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -34,25 +36,7 @@ inline float f16_to_f32(uint16_t bits) {
 #if MUSE_CPU_Q8_AVX2
     return _cvtsh_ss(bits);
 #else
-    const uint32_t sign = uint32_t(bits & 0x8000u) << 16;
-    const uint32_t exp = (bits >> 10) & 0x1Fu;
-    const uint32_t mant = bits & 0x3FFu;
-    uint32_t out = 0;
-    if (exp == 0) {
-        if (mant == 0) {
-            out = sign;
-        } else {
-            const float v = float(mant) * (1.0f / float(1u << 24));
-            return (bits & 0x8000u) ? -v : v;
-        }
-    } else if (exp == 31) {
-        out = sign | 0x7F800000u | (mant << 13);
-    } else {
-        out = sign | ((exp + 112u) << 23) | (mant << 13);
-    }
-    float f = 0.0f;
-    std::memcpy(&f, &out, sizeof(f));
-    return f;
+    return strata::glimmer::artifact::fp16_to_f32(bits);
 #endif
 }
 

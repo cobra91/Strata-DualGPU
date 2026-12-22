@@ -1,6 +1,7 @@
 // src/museglimmer/muse_impl.cuh - the Muse Glimmer 30B load, state and one-token forward that the exactness reference
 // (muse_ref.cu) and the serve engine (muse_engine.cu) share.  Included by one translation unit each.
 #pragma once
+#include "../glimmer_artifact.hpp"
 #include "../glimmer_config.hpp"
 #include "../glimmer_plan.hpp"
 #include "../glimmer_spec_ctrl.hpp"
@@ -1055,7 +1056,9 @@ struct Tensor {
 
 size_t row_bytes_of(int type, int64_t n) {
     int be = 0, bb = 0;
-    if (n <= 0 || !strata::block_geometry((uint32_t) type, be, bb) || be <= 0 || n % be != 0) return 0;
+    if (n <= 0 || !strata::glimmer::artifact::tensor_block_geometry((uint32_t) type, be, bb) ||
+        be <= 0 || n % be != 0)
+        return 0;
     return (size_t) (n / be) * (size_t) bb;
 }
 
@@ -1420,151 +1423,82 @@ void gemv(const Model& m, const Scratch& sc, const Tensor& w, const float* x, fl
     gemv_rows(sc, r, x, y);
 }
 
-uint16_t f2h_host(float f) {
-    __half h = __float2half(f);
-    uint16_t u;
-    std::memcpy(&u, &h, 2);
-    return u;
-}
-
-float h2f_host(uint16_t h) {
-    const uint32_t s = (uint32_t) (h >> 15) << 31, e = (h >> 10) & 0x1f, m = h & 0x3ff;
-    if (e == 0) return (s ? -1.f : 1.f) * std::ldexp((float) m, -24);
-    const uint32_t f = e == 31 ? (s | 0x7f800000u | (m << 13)) : (s | ((e + 112) << 23) | (m << 13));
-    float r;
-    std::memcpy(&r, &f, 4);
-    return r;
-}
-
-bool read_meta_int(const strata::MetaValue& mv, const std::string& key,
-                   int64_t lo, int64_t hi, int64_t& out, std::string& err) {
-    if (!strata::meta_is_int_type(mv.type)) {
-        err = "GGUF metadata key '" + key + "' must be an integer";
-        return false;
-    }
-    int64_t val = 0;
-    if (mv.type == strata::MetaType::U64) {
-        if (mv.u > static_cast<uint64_t>(INT64_MAX)) {
-            err = "GGUF metadata key '" + key + "' overflows int64";
-            return false;
-        }
-        val = static_cast<int64_t>(mv.u);
-    } else {
-        val = static_cast<int64_t>(mv.u);
-    }
-    if (val < lo || val > hi) {
-        err = "GGUF metadata key '" + key + "' out of range: " + std::to_string(val);
-        return false;
-    }
-    out = val;
-    return true;
-}
-
-bool meta_req_int(const strata::GgufFile& f, const std::string& key,
-                  int64_t lo, int64_t hi, int64_t& out, std::string& err) {
-    const strata::MetaValue* v = f.get(key);
-    if (!v) {
-        err = "missing required GGUF metadata key '" + key + "'";
-        return false;
-    }
-    if (v->type == strata::MetaType::ARRAY) {
-        if (v->items.empty()) {
-            err = "GGUF metadata array key '" + key + "' is empty";
-            return false;
-        }
-        return read_meta_int(v->items[0], key, lo, hi, out, err);
-    }
-    return read_meta_int(*v, key, lo, hi, out, err);
-}
-
-bool meta_opt_int(const strata::GgufFile& f, const std::string& key,
-                  int64_t def, int64_t lo, int64_t hi, int64_t& out, std::string& err) {
-    const strata::MetaValue* v = f.get(key);
-    if (!v) {
-        out = def;
-        return true;
-    }
-    if (v->type == strata::MetaType::ARRAY) {
-        if (v->items.empty()) {
-            err = "GGUF metadata array key '" + key + "' is empty";
-            return false;
-        }
-        return read_meta_int(v->items[0], key, lo, hi, out, err);
-    }
-    return read_meta_int(*v, key, lo, hi, out, err);
-}
-
 std::string L(int64_t l, const char* s);
 
 /// The FFN tensors of the selected cold layers go to pinned host memory (tiering); a negative hot_ffn keeps all resident.
 bool load(const std::string& path, Model& m, std::string& err, int hot_ffn = -1, int slots = 4,
           const strata::glimmer::GlimmerRuntimeFlags& flags = {}) {
+    namespace art = strata::glimmer::artifact;
     const auto t0 = std::chrono::steady_clock::now();
     m.reset();
     m.kSlots = std::max(2, std::min(slots, Model::kSlotsMax));
     m.hip_q4 = flags.muse_hip_q4;
+    art::GgufArtifact parsed;
+    if (!art::parse_gguf_v3_file(path, parsed, err)) {
+        return false;
+    }
     const strata::GgufModel gm = strata::GgufModel::open(path);
-    const strata::GgufFile& f0 = gm.shard(0);
-    if (!strata::check_architecture_muse_glimmer(f0).empty()) {
-        err = strata::check_architecture_muse_glimmer(f0);
+    art::GgufArtifact contract_art = parsed;
+    if (gm.size() > 1) {
+        contract_art.data_start = 0;
+        contract_art.file_size = UINT64_MAX;
+        contract_art.tensors.clear();
+        contract_art.tensor_index.clear();
+        for (size_t s = 0; s < gm.size(); ++s) {
+            const strata::GgufFile& fs = gm.shard(s);
+            for (const strata::TensorInfo& ti : fs.tensors()) {
+                if (!gm.in_bounds(ti, s)) {
+                    err = ti.name + ": tensor payload exceeds GGUF file bounds or has zero size";
+                    return false;
+                }
+                if (contract_art.tensor_index.find(ti.name) != contract_art.tensor_index.end()) {
+                    continue;
+                }
+                art::GgufTensorEntry te;
+                te.name = ti.name;
+                te.shape = ti.shape;
+                te.type = ti.type;
+                te.offset = 0;
+                contract_art.tensor_index.emplace(te.name, contract_art.tensors.size());
+                contract_art.tensors.push_back(std::move(te));
+            }
+        }
+    }
+    art::TargetArtifactSpec spec;
+    if (!art::validate_target_artifact(contract_art, spec, err, /*require_explicit_output_weight=*/true)) {
         return false;
     }
-    const strata::MetaValue* arch = f0.get("general.architecture");
-    const std::string p = ((arch && arch->type == strata::MetaType::STRING && !arch->s.empty())
-                               ? arch->s
-                               : std::string("muse-glimmer")) + ".";
-    if (!meta_req_int(f0, p + "block_count", 1, 1024, m.n_layers, err) ||
-        !meta_req_int(f0, p + "embedding_length", 32, 1 << 20, m.n_embd, err) ||
-        !meta_req_int(f0, p + "feed_forward_length", 32, 1 << 22, m.n_ff, err) ||
-        !meta_req_int(f0, p + "attention.head_count", 1, 1024, m.n_head, err) ||
-        !meta_req_int(f0, p + "attention.head_count_kv", 1, 1024, m.n_head_kv, err) ||
-        !meta_req_int(f0, p + "attention.key_length", 1, 1024, m.head_dim, err) ||
-        !meta_opt_int(f0, p + "rope.dimension_count", m.head_dim, 1, m.head_dim, m.n_rot, err) ||
-        !meta_req_int(f0, p + "attention.sliding_window", 0, INT32_MAX, m.swa, err) ||
-        !meta_opt_int(f0, p + "nextn_predict_layers", 0, 0, INT32_MAX, m.mtp, err) ||
-        !meta_opt_int(f0, "tokenizer.ggml.bos_token_id", -1, 0, INT32_MAX, m.bos, err) ||
-        !meta_opt_int(f0, "tokenizer.ggml.eos_token_id", -1, 0, INT32_MAX, m.eos, err) ||
-        !meta_opt_int(f0, "tokenizer.ggml.eot_token_id", -1, 0, INT32_MAX, m.eot, err)) {
+    m.n_layers = spec.n_layers;
+    m.n_embd = spec.n_embd;
+    m.n_ff = spec.n_ff;
+    m.n_head = spec.n_head;
+    m.n_head_kv = spec.n_kv;
+    m.head_dim = spec.head_dim;
+    m.swa = spec.sliding_window;
+    m.eps = spec.rms_eps;
+    m.rope_base = spec.rope_base;
+    m.logit_scale = spec.logit_scale;
+    m.softcap = spec.logit_softcap;
+    m.bos = parsed.find_meta("tokenizer.ggml.bos_token_id") ? spec.bos_id : -1;
+    m.eos = parsed.find_meta("tokenizer.ggml.eos_token_id") ? spec.eos_id : -1;
+    m.eot = parsed.find_meta("tokenizer.ggml.eot_token_id") ? spec.eot_id : -1;
+    m.swa_layer.assign(spec.sw_pattern.begin(), spec.sw_pattern.end());
+    const std::string p = spec.arch_key + ".";
+    int n_rot = spec.head_dim;
+    int mtp = 0;
+    if (!art::detail::get_meta_int(parsed, p + "rope.dimension_count", spec.head_dim, 1, spec.head_dim, n_rot, err) ||
+        !art::detail::get_meta_int(parsed, p + "nextn_predict_layers", 0, 0, INT32_MAX, mtp, err) ||
+        !art::detail::get_meta_float(parsed, p + "rope.freq_base_swa", m.rope_base, m.rope_base, err)) {
         return false;
     }
-    if (const strata::MetaValue* pat = f0.get(p + "attention.sliding_window_pattern"); pat && pat->count > 0) {
-        m.swa_layer.clear();
-        for (size_t i = 0; i < pat->items.size(); ++i) m.swa_layer.push_back(pat->items[i].num() != 0 ? 1 : 0);
-    }
-    auto read_opt_f32 = [&](const std::string& key, float& out, bool positive) -> bool {
-        const strata::MetaValue* v = f0.get(key);
-        if (!v) return true;
-        if (!v->is_num() || v->type == strata::MetaType::BOOL) {
-            err = "GGUF metadata key '" + key + "' must be numeric";
-            return false;
-        }
-        const double dv = v->num();
-        if (!std::isfinite(dv)) {
-            err = "GGUF metadata key '" + key + "' must be finite";
-            return false;
-        }
-        const float fv = static_cast<float>(dv);
-        if (!std::isfinite(fv) || (positive && fv <= 0.0f)) {
-            err = "GGUF metadata key '" + key + "' out of valid float range";
-            return false;
-        }
-        out = fv;
-        return true;
-    };
-    if (!read_opt_f32(p + "attention.layer_norm_rms_epsilon", m.eps, true) ||
-        !read_opt_f32(p + "rope.freq_base", m.rope_base, true) ||
-        !read_opt_f32(p + "rope.freq_base_swa", m.rope_base, true) ||
-        !read_opt_f32(p + "logit_scale", m.logit_scale, false) ||
-        !read_opt_f32(p + "final_logit_softcapping", m.softcap, false)) {
+    m.n_rot = n_rot;
+    m.mtp = mtp;
+    if (m.rope_base <= 0.0f) {
+        err = "GGUF metadata key '" + p + "rope.freq_base_swa' must be > 0";
         return false;
     }
     if (m.n_embd % 32 != 0 || m.n_ff % 32 != 0) {
         err = "muse-glimmer metadata dimensions invalid or unaligned";
-        return false;
-    }
-    // the kernels' shape assumptions, checked once here so a malformed file is an error and not a silent wrong answer
-    if (!m.swa_layer.empty() && (int64_t) m.swa_layer.size() < m.n_layers) {
-        err = "attention.sliding_window_pattern is shorter than block_count";
         return false;
     }
     if (m.head_dim > 128 || m.head_dim % 32 != 0) {
@@ -1579,24 +1513,15 @@ bool load(const std::string& path, Model& m, std::string& err, int hot_ffn = -1,
         err = "attention dimensions overflow int32";
         return false;
     }
-    int64_t value_len = m.head_dim;
-    if (!meta_opt_int(f0, p + "attention.value_length", m.head_dim, 1, 1024, value_len, err)) {
-        return false;
-    }
-    if (value_len != m.head_dim) {
-        err = "attention.value_length differs from attention.key_length; this engine requires equal Q/K/V head widths";
-        return false;
-    }
-    const strata::MetaValue* tok = f0.get("tokenizer.ggml.tokens");
-    m.n_vocab = tok ? (int64_t) tok->count : 0;
-    if (m.n_vocab <= 0 || m.n_vocab > INT32_MAX) {
+    const art::GgufKvValue* tok = parsed.find_meta("tokenizer.ggml.tokens");
+    m.n_vocab = (tok && tok->type == art::GgufMetaType::Array) ? (int64_t) tok->array_count : 0;
+    if (m.n_vocab <= 0 || m.n_vocab > INT32_MAX || m.n_vocab != spec.vocab_size) {
         err = "missing or invalid tokenizer.ggml.tokens";
         return false;
     }
     m.tier = MuseTier(m.n_layers, hot_ffn, flags.muse_interleave);
     size_t count = 0;
     uint64_t bytes = 0;
-    std::map<std::string, uint64_t> vec_lens;
     std::map<int64_t, size_t> blob_bytes;   // per tiered layer, its FFN blob's size so far
     auto fail_load = [&](const std::string& msg) -> bool {
         m.reset();
@@ -1636,18 +1561,16 @@ bool load(const std::string& path, Model& m, std::string& err, int hot_ffn = -1,
                 std::vector<float> h((size_t) ne);
                 if (ti.type == T_F32) std::memcpy(h.data(), src, h.size() * 4);
                 else if (ti.type == T_BF16)
-                    for (size_t i = 0; i < h.size(); ++i) {
-                        const uint32_t u = (uint32_t) (src[2 * i] | (src[2 * i + 1] << 8)) << 16;
-                        std::memcpy(&h[i], &u, 4);
-                    }
+                    for (size_t i = 0; i < h.size(); ++i)
+                        h[i] = art::bf16_to_f32(art::read_le_u16(src + 2 * i));
                 else
-                    for (size_t i = 0; i < h.size(); ++i) h[i] = h2f_host((uint16_t) (src[2 * i] | (src[2 * i + 1] << 8)));
+                    for (size_t i = 0; i < h.size(); ++i)
+                        h[i] = art::fp16_to_f32(art::read_le_u16(src + 2 * i));
                 DevBuf db = dev_alloc_bytes(h.size() * 4, false);
                 CK(cudaMemcpy(db.get(), h.data(), h.size() * 4, cudaMemcpyHostToDevice));
                 auto ins = m.f32.emplace(ti.name, nullptr);
                 if (!ins.second) return fail_load(ti.name + ": duplicate 1-D tensor");
                 ins.first->second = static_cast<float*>(db.release());
-                vec_lens[ti.name] = ne;
                 bytes += h.size() * 4;
                 ++count;
                 continue;
@@ -1761,56 +1684,6 @@ bool load(const std::string& path, Model& m, std::string& err, int hot_ffn = -1,
             }
             (void) d;
             ++count;
-        }
-    }
-    auto require_vec = [&](const std::string& name, int64_t expected_len) -> bool {
-        auto it = vec_lens.find(name);
-        if (it == vec_lens.end()) {
-            return fail_load("missing required 1-D tensor " + name);
-        }
-        if ((int64_t) it->second != expected_len) {
-            return fail_load(name + ": expected length " + std::to_string(expected_len) +
-                             ", got " + std::to_string((long long) it->second));
-        }
-        return true;
-    };
-    auto require_mat = [&](const std::string& name, int64_t expected_in, int64_t expected_out) -> bool {
-        auto it = m.t.find(name);
-        if (it == m.t.end()) {
-            return fail_load("missing required matrix " + name);
-        }
-        const Tensor& w = it->second;
-        if (w.shape.size() < 2 || w.shape[0] != expected_in || w.shape[1] != expected_out) {
-            return fail_load(name + ": expected shape [" + std::to_string(expected_in) + ", " +
-                             std::to_string(expected_out) + "], got [" +
-                             (w.shape.size() > 0 ? std::to_string(w.shape[0]) : "?") + ", " +
-                             (w.shape.size() > 1 ? std::to_string(w.shape[1]) : "?") + "]");
-        }
-        return true;
-    };
-    const int64_t q_dim = m.n_head * m.head_dim;
-    const int64_t kv_dim = m.n_head_kv * m.head_dim;
-    if (!require_mat("token_embd.weight", m.n_embd, m.n_vocab) ||
-        !require_mat("output.weight", m.n_embd, m.n_vocab) ||
-        !require_vec("output_norm.weight", m.n_embd)) {
-        return false;
-    }
-    for (int64_t l = 0; l < m.n_layers; ++l) {
-        if (!require_vec(L(l, "attn_norm.weight"), m.n_embd) ||
-            !require_vec(L(l, "post_attention_norm.weight"), m.n_embd) ||
-            !require_vec(L(l, "ffn_norm.weight"), m.n_embd) ||
-            !require_vec(L(l, "post_ffw_norm.weight"), m.n_embd) ||
-            !require_vec(L(l, "attn_q_norm.weight"), m.head_dim) ||
-            !require_vec(L(l, "attn_k_norm.weight"), m.head_dim) ||
-            !require_mat(L(l, "attn_q.weight"), m.n_embd, q_dim) ||
-            !require_mat(L(l, "attn_k.weight"), m.n_embd, kv_dim) ||
-            !require_mat(L(l, "attn_v.weight"), m.n_embd, kv_dim) ||
-            !require_mat(L(l, "attn_gate.weight"), m.n_embd, q_dim) ||
-            !require_mat(L(l, "attn_output.weight"), q_dim, m.n_embd) ||
-            !require_mat(L(l, "ffn_gate.weight"), m.n_embd, m.n_ff) ||
-            !require_mat(L(l, "ffn_up.weight"), m.n_embd, m.n_ff) ||
-            !require_mat(L(l, "ffn_down.weight"), m.n_ff, m.n_embd)) {
-            return false;
         }
     }
     if (m.scratch_bytes > 0) {

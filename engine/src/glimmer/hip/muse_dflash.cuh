@@ -204,47 +204,35 @@ struct DFlash {
             m.n_vocab != Vocab || m.n_layers != 52 || m.n_head != H || m.head_dim != D ||
             m.n_head_kv <= 0 || m.n_head % m.n_head_kv != 0)
             fail("requires Muse Glimmer 1.5 30B and batch capacity 16..65535");
-        const auto* arch = file.get("general.architecture");
-        if (!arch || arch->s != "dflash") fail("expected dflash GGUF");
-        auto expect = [&](const char* key, double expected) {
-            auto* v = file.get(key);
-            if (!v || !v->is_num() || v->num() != expected) fail(std::string("unsupported ") + key);
-        };
-        expect("dflash.block_count", Layers);
-        expect("dflash.block_size", Block);
-        expect("dflash.attention.head_count", H);
-        expect("dflash.attention.head_count_kv", HK);
-        expect("dflash.attention.sliding_window", Window);
-        expect("dflash.attention.layer_norm_rms_epsilon", Eps);
-        expect("dflash.attention.causal", 0);
-        expect("dflash.rope.freq_base", 500000);
-        expect("dflash.conv_kernel_size", 2);
-        expect("dflash.conv_group_size", 16);
-        expect("dflash.selector_rank", Rank);
-        expect("dflash.selector_top_k", Top);
-        expect("tokenizer.ggml.mask_token_id", MaskToken);
-        const auto* swa = file.get("dflash.attention.sliding_window_pattern");
-        if (!swa || swa->type != strata::MetaType::ARRAY || swa->items.size() != Layers ||
-            swa->count != swa->items.size())
-            fail("incompatible SWA pattern");
-        for (int l = 0; l < Layers; ++l)
-            if (!swa->items[l].num()) fail("unexpected SWA");
-        const auto* taps = file.get("dflash.target_layers");
-        if (!taps) {
-            target_layers = {2, 14, 26, 38, 50};
-        } else {
-            if (taps->type != strata::MetaType::ARRAY || taps->items.size() != Layers ||
-                taps->count != taps->items.size())
-                fail("incompatible dflash.target_layers array");
-            target_layers.reserve(Layers);
-            for (int l = 0; l < Layers; ++l) {
-                int64_t val = 0;
-                std::string err;
-                if (!read_meta_int(taps->items[l], "dflash.target_layers", 1, m.n_layers, val, err))
-                    fail(err);
-                target_layers.push_back((int) val);
-            }
+        namespace art = strata::glimmer::artifact;
+        art::GgufArtifact dart;
+        art::DraftArtifactSpec dspec;
+        std::string art_err;
+        if (!art::parse_gguf_v3_file(path, dart, art_err) ||
+            !art::validate_dflash_artifact(dart, (int) m.n_layers, (int) m.n_embd, (int) m.n_vocab,
+                                           dspec, art_err, Block, 4 * Groups)) {
+            fail(art_err);
         }
+        if (dspec.n_layers != Layers || dspec.block_size != Block || dspec.n_head != H ||
+            dspec.n_kv != HK || dspec.head_dim != D || dspec.sliding_window != Window ||
+            dspec.rms_eps != Eps || dspec.rope_base != 500000.f || dspec.conv_kernel != 2 ||
+            dspec.conv_groups != 16 || dspec.selector_rank != Rank || dspec.selector_topk != Top ||
+            dspec.mask_id != MaskToken) {
+            fail("incompatible DFlash-2 metadata contract");
+        }
+        const auto* causal = dart.find_meta("dflash.attention.causal");
+        double causal_v = 1.0;
+        if (!causal || !causal->as_double(causal_v) || causal_v != 0.0)
+            fail("unsupported dflash.attention.causal");
+        const auto* swa = dart.find_meta("dflash.attention.sliding_window_pattern");
+        if (!swa || swa->type != art::GgufMetaType::Array || swa->items.size() != Layers ||
+            swa->array_count != swa->items.size())
+            fail("incompatible SWA pattern");
+        for (int l = 0; l < Layers; ++l) {
+            double sv = 0.0;
+            if (!swa->items[l].as_double(sv) || sv == 0.0) fail("unexpected SWA");
+        }
+        target_layers = dspec.target_layers;
         if (target_layers.size() != Layers)
             fail("incompatible target layer count");
         for (int l = 0; l < Layers; ++l) {
@@ -346,10 +334,7 @@ struct DFlash {
     }
 
     static float bf16(uint16_t value) {
-        uint32_t bits = (uint32_t) value << 16;
-        float f;
-        std::memcpy(&f, &bits, 4);
-        return f;
+        return strata::glimmer::artifact::bf16_to_f32(value);
     }
 
     std::vector<int> propose(int anchor, int pos, int requested) {
