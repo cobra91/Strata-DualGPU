@@ -7,7 +7,7 @@ if(STRATA_ENABLE_HIP)
   set(_glimmer_sources hip/glimmer_hip.cu)
   set_source_files_properties(hip/glimmer_hip.cu PROPERTIES LANGUAGE HIP)
 else()
-  set(_glimmer_sources glimmer_engine.cu nc_kquant_kernels.cu glimmer_vision_cuda.cu)
+  set(_glimmer_sources glimmer_engine.cu nc_kquant_kernels.cu glimmer_vision_cuda.cu glimmer_v70.cu glimmer_tiles70.cu)
 endif()
 
 # Single static library compiled once and linked by both `strata-glimmer` (via glimmer_exe_main.cpp)

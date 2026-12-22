@@ -6,6 +6,7 @@
 #include "glimmer_dp4a_pp.cuh"
 #include "glimmer_dp4a_t16.cuh"
 #include "glimmer_kernels.cuh"
+#include "glimmer_attn70.cuh"
 #include "glimmer_prefill70.cuh"
 #include "glimmer_suffix.hpp"
 #include "glimmer_tc16.cuh"
@@ -2028,6 +2029,20 @@ struct GlimmerEngine::Impl {
                                 w.kv_part_o, w.kv_part_m, w.kv_part_l,
                                 w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
                         }
+                    } else if (w.sm_major == 7 && w.sm_minor == 0 && T >= 1 && T <= kMaxDraft) {
+                        static bool s70_q8_cfg = false;
+                        if (!s70_q8_cfg) {
+                            GLIMMER_CUDA_CHECK(cudaFuncSetAttribute(
+                                kernels::k_split_attention70<true, 8, 16, true>,
+                                cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                kernels::split70::smem_bytes(8)));
+                            s70_q8_cfg = true;
+                        }
+                        const dim3 g1((T + 7) / 8, cfg.n_kv, splits);
+                        kernels::k_split_attention70<true, 8, 16, true><<<g1, 256, kernels::split70::smem_bytes(8), w.stream>>>(
+                            w.q, w.cache_k8[l], w.cache_v8[l],
+                            w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, sw_win, kv_cap, attn_scale, splits);
                     } else {
                         const dim3 g1(cfg.n_kv, (T + 1) / 2, splits);
                         if (use_fast_exp2) {
@@ -2253,6 +2268,20 @@ struct GlimmerEngine::Impl {
                                 w.kv_part_o, w.kv_part_m, w.kv_part_l,
                                 w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
                         }
+                    } else if (w.sm_major == 7 && w.sm_minor == 0 && !tree_active && T >= 1 && T <= kMaxDraft) {
+                        static bool s70_fp16_cfg = false;
+                        if (!s70_fp16_cfg) {
+                            GLIMMER_CUDA_CHECK(cudaFuncSetAttribute(
+                                kernels::k_split_attention70<false, 8, 16, true>,
+                                cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                kernels::split70::smem_bytes(8)));
+                            s70_fp16_cfg = true;
+                        }
+                        const dim3 g1((T + 7) / 8, cfg.n_kv, splits);
+                        kernels::k_split_attention70<false, 8, 16, true><<<g1, 256, kernels::split70::smem_bytes(8), w.stream>>>(
+                            w.q, w.cache_k[l], w.cache_v[l],
+                            w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, sw_win, kv_cap, attn_scale, splits);
                     } else {
                         const dim3 g1(cfg.n_kv, (T + 1) / 2, splits);
                         if (use_fast_exp2) {
