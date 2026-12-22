@@ -4839,8 +4839,10 @@ static void test_zero_ulp_determinism_and_graph_parity(const TempDir& tmp) {
 //   - IQ2/IQ3 grid modes 0 (staged) / 1 (split u32 SMEM) / 2 (direct __ldg) (0-ULP)
 //   - Q4_0/Q5_0 fused S2/gate + sampled-batch sync consolidation (exact lossless)
 // ============================================================================
-__global__ void k_test_sw_wrap_kernel(const int* __restrict__ pos_in, int n, int kv_cap,
-                                      int* __restrict__ out_fast, int* __restrict__ out_add) {
+} // namespace
+
+static __global__ void k_test_sw_wrap_kernel(const int* __restrict__ pos_in, int n, int kv_cap,
+                                             int* __restrict__ out_fast, int* __restrict__ out_add) {
     const int i = static_cast<int>(blockIdx.x) * blockDim.x + static_cast<int>(threadIdx.x);
     if (i >= n) return;
     const int p = pos_in[i];
@@ -4851,6 +4853,8 @@ __global__ void k_test_sw_wrap_kernel(const int* __restrict__ pos_in, int n, int
     const int bslot = kern::sw_slot_fast(base, kv_cap, mask);
     out_add[i] = kern::sw_slot_add(bslot, off, kv_cap, mask);
 }
+
+namespace {
 
 static void test_swa_ring_tight_boundaries(const TempDir& tmp) {
     // 1) Ring capacity math: tight 256-row multiple vs default pow2.
