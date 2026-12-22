@@ -1,5 +1,6 @@
 // engine/src/glimmer/glimmer_vision.cpp - Native CPU/RAM vision encoder for Muse-Glimmer 1.5 mmproj GGUF
 
+#include "glimmer_artifact.hpp"
 #include "glimmer_vision.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 
@@ -29,35 +30,11 @@ namespace strata::glimmer {
 namespace {
 
 inline float f16_to_f32(uint16_t h) {
-    const uint32_t sign = (static_cast<uint32_t>(h) & 0x8000u) << 16;
-    const uint32_t exp  = (static_cast<uint32_t>(h) >> 10) & 0x1Fu;
-    const uint32_t mant = static_cast<uint32_t>(h) & 0x3FFu;
-    uint32_t u = 0;
-    if (exp == 0) {
-        if (mant == 0) {
-            u = sign;
-        } else {
-            uint32_t m = mant;
-            int e = -14;
-            while ((m & 0x400u) == 0) { m <<= 1; --e; }
-            m &= 0x3FFu;
-            u = sign | (static_cast<uint32_t>(e + 127) << 23) | (m << 13);
-        }
-    } else if (exp == 31) {
-        u = sign | 0x7F800000u | (mant << 13);
-    } else {
-        u = sign | ((exp + 112u) << 23) | (mant << 13);
-    }
-    float f;
-    std::memcpy(&f, &u, sizeof(f));
-    return f;
+    return artifact::fp16_to_f32(h);
 }
 
 inline float bf16_to_f32(uint16_t b) {
-    uint32_t u = static_cast<uint32_t>(b) << 16;
-    float f;
-    std::memcpy(&f, &u, sizeof(f));
-    return f;
+    return artifact::bf16_to_f32(b);
 }
 
 inline float gelu_f32(float x) {

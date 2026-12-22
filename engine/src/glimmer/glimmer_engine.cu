@@ -709,140 +709,15 @@ struct GlimmerEngine::Impl {
             }
         }
         model.load(cfg_l.target_gguf, cfg_l.draft_gguf, cfg_l.gpus, cfg_l.split_layer, runtime_flags, &plan);
+        model.validate_runtime_contracts(DispatchPlanner::kDecodeTileMaxRows);
 
         const auto& cfg = model.cfg;
-        if (cfg.n_layers <= 0 ||
-            static_cast<int>(model.layers.size()) != cfg.n_layers ||
-            static_cast<int>(cfg.sw_pattern.size()) != cfg.n_layers) {
-            throw std::runtime_error("strata-glimmer invalid target layer count/pattern");
-        }
-        if (cfg.n_embd <= 0 || (cfg.n_embd % 32) != 0) {
-            throw std::runtime_error("strata-glimmer requires positive n_embd divisible by 32 (got " +
-                                     std::to_string(cfg.n_embd) + ")");
-        }
-        if (cfg.n_ff <= 0 || (cfg.n_ff % 32) != 0) {
-            throw std::runtime_error("strata-glimmer requires positive n_ff divisible by 32 (got " +
-                                     std::to_string(cfg.n_ff) + ")");
-        }
-        if (cfg.head_dim != 128) {
-            throw std::runtime_error("strata-glimmer requires head_dim == 128 (got " +
-                                     std::to_string(cfg.head_dim) + ")");
-        }
-        if (cfg.n_head <= 0 || cfg.n_kv <= 0 || (cfg.n_head % cfg.n_kv) != 0) {
-            throw std::runtime_error("strata-glimmer invalid target head counts (n_head=" +
-                                     std::to_string(cfg.n_head) + ", n_kv=" + std::to_string(cfg.n_kv) + ")");
-        }
-        if (cfg.n_kv * cfg.head_dim > 1024) {
-            throw std::runtime_error("strata-glimmer requires target n_kv * head_dim <= 1024 (got " +
-                                     std::to_string(cfg.n_kv * cfg.head_dim) + ")");
-        }
-        if (cfg.vocab_size <= 0) {
-            throw std::runtime_error("strata-glimmer requires positive vocab_size (got " +
-                                     std::to_string(cfg.vocab_size) + ")");
-        }
-        if (cfg.sliding_window < 0) {
-            throw std::runtime_error("strata-glimmer requires non-negative target sliding_window (got " +
-                                     std::to_string(cfg.sliding_window) + ")");
-        }
-        if (model.output_weight.n_in != cfg.n_embd || model.output_weight.n_out != cfg.vocab_size) {
-            throw std::runtime_error("strata-glimmer output_weight shape mismatch");
-        }
-        const size_t expected_emb_row_bytes =
-            (model.tok_embd.ggml_type >= 0)
-                ? row_byte_size(static_cast<uint32_t>(model.tok_embd.ggml_type), cfg.n_embd)
-                : 0;
-        if (model.tok_embd.n_embd != cfg.n_embd || model.tok_embd.vocab_size != cfg.vocab_size ||
-            expected_emb_row_bytes == 0 || model.tok_embd.row_bytes != expected_emb_row_bytes ||
-            model.tok_embd.data.size() % expected_emb_row_bytes != 0 ||
-            model.tok_embd.data.size() / expected_emb_row_bytes != static_cast<size_t>(cfg.vocab_size)) {
-            throw std::runtime_error("strata-glimmer token_embd shape/stride/payload mismatch");
-        }
-        {
-            std::vector<float> emb_probe(static_cast<size_t>(cfg.n_embd));
-            convert_to_f32(static_cast<uint32_t>(model.tok_embd.ggml_type),
-                           model.tok_embd.data.data(), emb_probe.data(), cfg.n_embd);
-        }
         if (model.df_cfg.enabled) {
-            const auto& dc = model.df_cfg;
-            if (dc.block_size != DispatchPlanner::kDecodeTileMaxRows) {
-                throw std::runtime_error("strata-glimmer requires draft block_size == 16 (got " +
-                                         std::to_string(dc.block_size) + ")");
-            }
-            max_verify_rows = dc.block_size;
+            max_verify_rows = model.df_cfg.block_size;
         }
         h_tree_parent.assign(static_cast<size_t>(max_verify_rows), 0);
         h_tree_pos.assign(static_cast<size_t>(max_verify_rows), 0);
         h_tree_mask.assign(static_cast<size_t>(max_verify_rows), 0);
-        if (model.df_cfg.enabled) {
-            const auto& dc = model.df_cfg;
-            if (dc.n_layers <= 0 || static_cast<int>(model.df_layers.size()) != dc.n_layers) {
-                throw std::runtime_error("strata-glimmer invalid draft layer count");
-            }
-            if (dc.n_embd != cfg.n_embd) {
-                throw std::runtime_error("strata-glimmer requires draft n_embd == target n_embd (got " +
-                                         std::to_string(dc.n_embd) + " vs " + std::to_string(cfg.n_embd) + ")");
-            }
-            if (dc.conv_kernel != 2 || dc.conv_groups != 16 ||
-                (dc.n_embd % dc.conv_groups) != 0 || (dc.n_embd / dc.conv_groups) != 416) {
-                throw std::runtime_error("strata-glimmer requires draft conv_kernel==2, conv_groups==16, n_embd==6656 (got kernel=" +
-                                         std::to_string(dc.conv_kernel) + ", groups=" + std::to_string(dc.conv_groups) +
-                                         ", n_embd=" + std::to_string(dc.n_embd) + ")");
-            }
-            if (dc.n_ff <= 0 || dc.n_ff > cfg.n_ff || (dc.n_ff % 32) != 0) {
-                throw std::runtime_error("strata-glimmer invalid draft n_ff (got " + std::to_string(dc.n_ff) + ")");
-            }
-            if (dc.head_dim != 128) {
-                throw std::runtime_error("strata-glimmer requires draft head_dim == 128 (got " +
-                                         std::to_string(dc.head_dim) + ")");
-            }
-            if (dc.n_head <= 0 || dc.n_kv <= 0 || (dc.n_head % dc.n_kv) != 0 ||
-                dc.n_kv * dc.head_dim > 1024 ||
-                dc.n_head * dc.head_dim > cfg.n_head * cfg.head_dim) {
-                throw std::runtime_error("strata-glimmer invalid draft attention head dimensions");
-            }
-            if (dc.sliding_window < 0) {
-                throw std::runtime_error("strata-glimmer requires non-negative draft sliding_window (got " +
-                                         std::to_string(dc.sliding_window) + ")");
-            }
-            if (dc.target_layers.size() != 5) {
-                throw std::runtime_error("strata-glimmer requires exactly 5 draft target_layers (got " +
-                                         std::to_string(dc.target_layers.size()) + ")");
-            }
-            for (size_t i = 0; i < dc.target_layers.size(); ++i) {
-                const int tl = dc.target_layers[i];
-                if (tl < 1 || tl > cfg.n_layers || (i > 0 && tl <= dc.target_layers[i - 1])) {
-                    throw std::runtime_error("strata-glimmer invalid/unsorted draft target_layers");
-                }
-            }
-            if (dc.selector_rank <= 0 || dc.selector_topk != 16) {
-                throw std::runtime_error("strata-glimmer requires positive selector_rank and selector_topk == 16");
-            }
-            if (dc.mask_id < 0 || dc.mask_id >= cfg.vocab_size) {
-                throw std::runtime_error("strata-glimmer draft mask_id out of vocab range");
-            }
-            if (model.df_fc.n_in != 5 * dc.n_embd || model.df_fc.n_out != dc.n_embd ||
-                model.df_sel_hidden.n_in != dc.n_embd || model.df_sel_hidden.n_out != dc.selector_rank ||
-                model.df_sel_pred.n_in != dc.selector_rank || model.df_sel_pred.n_out != cfg.vocab_size ||
-                model.df_sel_succ.n_in != dc.selector_rank || model.df_sel_succ.n_out != cfg.vocab_size) {
-                throw std::runtime_error("strata-glimmer draft projection/selector matrix shape mismatch");
-            }
-            const size_t min_sel_bytes = static_cast<size_t>(dc.selector_rank) *
-                                         static_cast<size_t>(cfg.vocab_size) * sizeof(__nv_bfloat16);
-            if (model.df_sel_pred.ggml_type != 30 || model.df_sel_succ.ggml_type != 30 ||
-                model.df_sel_pred.bytes < min_sel_bytes || model.df_sel_succ.bytes < min_sel_bytes) {
-                throw std::runtime_error("strata-glimmer requires BF16 (type 30) draft selector tables");
-            }
-            for (int l = 0; l < dc.n_layers; ++l) {
-                const auto& dl = model.df_layers[l];
-                if (dl.attn_conv_proj.n_in != dc.n_embd || dl.attn_conv_proj.n_out != 1664 ||
-                    dl.ffn_conv_proj.n_in != dc.n_embd || dl.ffn_conv_proj.n_out != 1664 ||
-                    dl.attn_conv_base.len < static_cast<size_t>(4) * dc.n_embd ||
-                    dl.ffn_conv_base.len < static_cast<size_t>(4) * dc.n_embd) {
-                    throw std::runtime_error("strata-glimmer draft conv tensor shape mismatch on layer " +
-                                             std::to_string(l));
-                }
-            }
-        }
 
         const int max_write_t = std::max(kMaxChunk, max_verify_rows);
         target_sw_win = (cfg.sliding_window > 0) ? std::min(max_ctx, cfg.sliding_window) : 0;
@@ -3312,8 +3187,7 @@ bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int p
                 hit->bf16.size() == static_cast<size_t>(hit->tokens) * static_cast<size_t>(dim)) {
                 std::vector<float> emb(hit->bf16.size());
                 for (size_t i = 0; i < hit->bf16.size(); ++i) {
-                    uint32_t bits = static_cast<uint32_t>(hit->bf16[i]) << 16;
-                    std::memcpy(&emb[i], &bits, sizeof(float));
+                    emb[i] = artifact::bf16_to_f32(hit->bf16[i]);
                 }
                 const bool from_disk = (impl_->image_cache.disk_hits > dh0);
                 std::fprintf(stderr, "[glimmer] image cache hit (%s): hash=%016llx tokens=%d\n",
@@ -3339,12 +3213,9 @@ bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int p
     if (res.n_tokens > 0 && !res.emb.empty()) {
         std::vector<uint16_t> bf16(res.emb.size());
         for (size_t i = 0; i < res.emb.size(); ++i) {
-            uint32_t bits = 0;
-            std::memcpy(&bits, &res.emb[i], sizeof(float));
-            bf16[i] = static_cast<uint16_t>((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16);
+            bf16[i] = artifact::f32_to_bf16_rne(res.emb[i]);
             // Round cold ingest to BF16 as well so cold and cached logits match identically.
-            const uint32_t rounded_bits = static_cast<uint32_t>(bf16[i]) << 16;
-            std::memcpy(&res.emb[i], &rounded_bits, sizeof(float));
+            res.emb[i] = artifact::bf16_to_f32(bf16[i]);
         }
         if (have_hash) {
             impl_->image_cache.put(hash, bf16, res.n_tokens, true);
