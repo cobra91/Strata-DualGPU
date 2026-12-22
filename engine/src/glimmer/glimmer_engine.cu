@@ -10,6 +10,8 @@
 #include "glimmer_prefill70.cuh"
 #include "glimmer_suffix.hpp"
 #include "glimmer_tc16.cuh"
+#include "glimmer_tiles70.hpp"
+#include "glimmer_v70.hpp"
 #include "glimmer_vision.hpp"
 #include "nc_image_ids.hpp"
 #include "nc_kernels.cuh"
@@ -169,7 +171,7 @@ struct CudaEventGuard {
     explicit operator bool() const { return ev != nullptr; }
 };
 
-enum class ActBufFormat { Invalid, Fp16, Bf16, Fp8 };
+enum class ActBufFormat { Invalid, Fp16, Fp16Perm, Bf16, Fp8 };
 
 struct DeviceWorkspace {
     int dev = 0;
@@ -1181,7 +1183,9 @@ struct GlimmerEngine::Impl {
                 const size_t default_mib = low_vram ? 48u : 64u;
                 target_deq_elems = default_mib * 1024u * 1024u / sizeof(__nv_bfloat16);
             }
-            w.nc_deq_elems = std::min(full_deq_elems, std::max(target_deq_elems, kv_part_o_need * 2u));
+            w.nc_deq_elems = (w.sm_major == 7 && w.sm_minor == 0)
+                ? full_deq_elems
+                : std::min(full_deq_elems, std::max(target_deq_elems, kv_part_o_need * 2u));
             b0 = w.alloc_bytes;
             w.nc_deq_scratch = w.alloc<__nv_bfloat16>(w.nc_deq_elems);
             track_alloc(w.bytes_nc_deq, b0);
@@ -1474,6 +1478,65 @@ struct GlimmerEngine::Impl {
         }
         const int K = mat.n_in;
         const int N = mat.n_out;
+        if (mat.packed) {
+            // Volta (sm_70) 16-row tiled Q4_K / low-bit fast paths (credit: @merbanan).
+            const void* wp[1] = { mat.d_ptr };
+            float* ys[1] = { y_f32 };
+            const int ns[1] = { N };
+            if (T > kMaxDraft && T <= 256 && mat.packed_q4k()) {
+                if (w.x_f16_fmt != ActBufFormat::Fp16Perm) {
+                    v70::to_f16_perm(x_f32, w.x_f16, T * K, w.stream);
+                    w.x_f16_fmt = ActBufFormat::Fp16Perm;
+                    w.q8_1_valid = false;
+                }
+                v70::q4k_wide(1, wp, ys, ns, w.x_f16, K, T, w.stream);
+                return;
+            }
+            if (T == 1 && mat.packed_q4k()) {
+                if (!w.q8_1_valid) {
+                    const int n_total = K;
+                    const unsigned blocks = static_cast<unsigned>((static_cast<uint64_t>(n_total) + 255u) / 256u);
+                    kernels::k_quantize_q8_1<<<blocks, 256, 0, w.stream>>>(
+                        x_f32, static_cast<kernels::Q81BlockRaw*>(w.q8_1), n_total);
+                    GLIMMER_CUDA_CHECK(cudaGetLastError());
+                    w.q8_1_valid = true;
+                }
+                v70::q4k_vec(1, wp, ys, ns, w.q8_1, K, w.stream);
+                return;
+            }
+            if (T <= kMaxDraft) {
+                if (w.x_f16_fmt != ActBufFormat::Fp16Perm) {
+                    v70::to_f16_perm(x_f32, w.x_f16, T * K, w.stream);
+                    w.x_f16_fmt = ActBufFormat::Fp16Perm;
+                    w.q8_1_valid = false;
+                }
+                if (mat.packed_q4k()) v70::q4k_block(1, wp, ys, ns, w.x_f16, K, T, w.stream);
+                else tiles70::block(mat.tiles, 1, wp, ys, ns, w.x_f16, K, T, w.stream);
+                return;
+            }
+            if (static_cast<size_t>(N) * static_cast<size_t>(K) > w.nc_deq_elems) {
+                throw std::runtime_error("Volta packed weights: dequant scratch too small");
+            }
+            if (w.x_f16_fmt != ActBufFormat::Fp16) {
+                kernels::k_f32_to_f16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, w.x_f16, T * K);
+                w.x_f16_fmt = ActBufFormat::Fp16;
+                w.q8_1_valid = false;
+            }
+            auto* a_f16 = reinterpret_cast<__half*>(w.nc_deq_scratch);
+            const bool q4k = mat.packed_q4k();
+            if (q4k) v70::q4k_dequant_f16(mat.d_ptr, a_f16, K, N, w.stream);
+            else tiles70::dequant_f16(mat.tiles, mat.d_ptr, a_f16, K, N, w.stream);
+            const float alpha = q4k ? 1.0f : (1.0f / tiles70::kDequantScale);
+            const float beta = 0.0f;
+            const auto st = cublasGemmEx(w.cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                                         N, T, K, &alpha, a_f16, CUDA_R_16F, K,
+                                         w.x_f16, CUDA_R_16F, K, &beta, y_f32, CUDA_R_32F, N,
+                                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            if (st != CUBLAS_STATUS_SUCCESS) {
+                throw CudaError("Volta packed cublasGemmEx failed status=" + std::to_string(int(st)));
+            }
+            return;
+        }
         if (mat.ggml_type == 0 || mat.ggml_type == 1 || mat.ggml_type == 30) {
             // F32 / F16 / BF16 via cuBLAS
             const float alpha = 1.0f, beta = 0.0f;

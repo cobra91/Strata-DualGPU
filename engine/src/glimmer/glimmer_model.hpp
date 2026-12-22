@@ -2,6 +2,8 @@
 // engine/src/glimmer/glimmer_model.hpp - GGUF model & metadata loader for Muse-Glimmer 1.5 (+ DFlash-2)
 
 #include "glimmer_config.hpp"
+#include "glimmer_tiles70.hpp"
+#include "glimmer_v70.hpp"
 #include "glimmer_plan.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/quant/dequant.hpp"
@@ -26,6 +28,9 @@ struct GpuMatrix {
     int n_out = 0;
     size_t bytes = 0;
     int device = 0;
+    bool packed = false;   // Volta (sm_70) 16-row tiles: Q4_K (glimmer_v70) or low-bit (glimmer_tiles70)
+    tiles70::Kind tiles = tiles70::kNone;
+    bool packed_q4k() const { return packed && tiles == tiles70::kNone; }
 };
 
 struct GpuVec {
@@ -319,8 +324,26 @@ public:
         m.ggml_type = gt;
         m.n_in = n_in;
         m.n_out = n_out;
-        m.bytes = raw.size();
         m.device = dev;
+        if (v70::pack_supported(dev, gt, n_in, n_out)) {
+            std::vector<uint8_t> tiles(raw.size());
+            if (v70::pack_q4k(raw.data(), tiles.data(), n_in, n_out)) {
+                m.packed = true;
+                m.bytes = tiles.size();
+                m.d_ptr = gpu_alloc_upload(dev, tiles.data(), tiles.size());
+                return m;
+            }
+        } else if (const auto kind = tiles70::kind_of(dev, gt, n_in, n_out); kind != tiles70::kNone) {
+            std::vector<uint8_t> tiles(tiles70::packed_bytes(kind, n_in, n_out));
+            if (tiles70::pack(kind, gt, raw.data(), tiles.data(), n_in, n_out)) {
+                m.packed = true;
+                m.tiles = kind;
+                m.bytes = tiles.size();
+                m.d_ptr = gpu_alloc_upload(dev, tiles.data(), tiles.size());
+                return m;
+            }
+        }
+        m.bytes = raw.size();
         m.d_ptr = gpu_alloc_upload(dev, raw.data(), raw.size());
         return m;
     }
