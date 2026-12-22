@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -671,6 +672,12 @@ struct GlimmerRuntimeFlags {
         flags.muse_cpu_ffn = parse_env_bool(lookup("MUSE_CPU_FFN"), false);
         flags.muse_hip_q4 = parse_env_bool(lookup("MUSE_HIP_Q4"), false);
         return flags;
+    }
+
+    static GlimmerRuntimeFlags from_process_env() {
+        return from_lookup([](const char* key) -> const char* {
+            return std::getenv(key);
+        });
     }
 };
 
