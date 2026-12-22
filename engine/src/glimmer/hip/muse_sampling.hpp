@@ -1,11 +1,12 @@
-// Host-only Muse sampling and speculative verification. The serve loop and
-// DFlash use the same sampler, including penalties, truncation and seeding.
+// Host-only Muse sampling and speculative verification. Delegates penalty,
+// deterministic sampling, and prefix verify to glimmer_spec_ctrl.hpp.
 #pragma once
+
+#include "../glimmer_spec_ctrl.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <map>
 #include <random>
 #include <vector>
 
@@ -18,24 +19,34 @@ struct Sampling {
     bool needs_logits() const { return temperature > 0.f || repeat != 1.f || freq != 0.f || present != 0.f; }
 };
 
+inline strata::glimmer::spec::SamplingConfig to_spec_config(const Sampling& s) noexcept {
+    strata::glimmer::spec::SamplingConfig cfg;
+    cfg.temperature = s.temperature;
+    cfg.top_k = s.top_k;
+    cfg.top_p = s.top_p;
+    cfg.min_p = s.min_p;
+    cfg.seed = static_cast<uint64_t>(s.seed);
+    cfg.penalty_repeat = s.repeat;
+    cfg.penalty_freq = s.freq;
+    cfg.penalty_present = s.present;
+    cfg.penalty_last_n = s.last_n;
+    return cfg;
+}
+
 inline void apply_penalties(std::vector<float>& lg, const Sampling& s, const std::vector<int32_t>& hist) {
-    if (s.last_n != 0 && (s.repeat != 1.f || s.freq != 0.f || s.present != 0.f)) {
-        std::map<int, int> cnt;
-        const size_t from = s.last_n < 0 || (size_t) s.last_n >= hist.size() ? 0 : hist.size() - (size_t) s.last_n;
-        for (size_t i = from; i < hist.size(); ++i) ++cnt[hist[i]];
-        for (const auto& [id, c] : cnt) {
-            if (id < 0 || (size_t) id >= lg.size()) continue;
-            float& v = lg[(size_t) id];
-            if (s.repeat != 1.f) v = v > 0 ? v / s.repeat : v * s.repeat;
-            v -= (float) c * s.freq + s.present;
-        }
-    }
+    const auto cfg = to_spec_config(s);
+    if (lg.empty() || !cfg.penalties_active()) return;
+    strata::glimmer::spec::SlidingPenaltyWindow pen;
+    pen.reset(cfg, static_cast<int>(lg.size()));
+    const size_t from = (s.last_n < 0 || static_cast<size_t>(s.last_n) >= hist.size())
+        ? 0
+        : hist.size() - static_cast<size_t>(s.last_n);
+    for (size_t i = from; i < hist.size(); ++i) pen.push_token(hist[i]);
+    pen.apply_to_row(lg.data(), static_cast<int>(lg.size()));
 }
 
 inline constexpr int draft_tokens_budget(int max_drafts, int remaining_tokens, int context_room) noexcept {
-    const int total_allowed = remaining_tokens < context_room ? remaining_tokens : context_room;
-    if (max_drafts <= 0 || total_allowed <= 1) return 0;
-    return max_drafts < (total_allowed - 1) ? max_drafts : (total_allowed - 1);
+    return strata::glimmer::spec::draft_tokens_budget(max_drafts, remaining_tokens, context_room);
 }
 
 /// Host sampler: penalties, greedy at temperature <= 0, else top-k / min-p / top-p (full vocab when top_k <= 0),
@@ -43,32 +54,9 @@ inline constexpr int draft_tokens_budget(int max_drafts, int remaining_tokens, i
 inline int sample(std::vector<float>& lg, const Sampling& s, const std::vector<int32_t>& hist, std::mt19937_64& rng) {
     if (lg.empty()) return -1;
     apply_penalties(lg, s, hist);
-    if (s.temperature <= 0.f) return (int) (std::max_element(lg.begin(), lg.end()) - lg.begin());
-    const int kk = std::max(1, std::min(s.top_k > 0 ? s.top_k : (int) lg.size(), (int) lg.size()));
-    std::vector<int> idx(lg.size());
-    for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int) i;
-    std::partial_sort(idx.begin(), idx.begin() + kk, idx.end(), [&](int a, int b) { return lg[a] > lg[b]; });
-    idx.resize((size_t) kk);
-    std::vector<double> p(idx.size());
-    const double mx = lg[(size_t) idx[0]];
-    double sum = 0;
-    for (size_t i = 0; i < idx.size(); ++i) sum += (p[i] = std::exp((lg[(size_t) idx[i]] - mx) / s.temperature));
-    size_t keep = idx.size();
-    double cum = 0;
-    for (size_t i = 0; i < idx.size(); ++i) {
-        if (p[i] / sum < s.min_p * (p[0] / sum)) { keep = i; break; }
-        cum += p[i] / sum;
-        if (cum >= s.top_p) { keep = i + 1; break; }
-    }
-    keep = std::max<size_t>(1, keep);
-    double tot = 0;
-    for (size_t i = 0; i < keep; ++i) tot += p[i];
-    std::uniform_real_distribution<double> u(0.0, tot);
-    double r = u(rng);
-    for (size_t i = 0; i < keep; ++i) {
-        if ((r -= p[i]) <= 0) return idx[i];
-    }
-    return idx[keep - 1];
+    const auto cfg = to_spec_config(s);
+    return strata::glimmer::spec::sample_row_deterministic(
+        lg.data(), static_cast<int>(lg.size()), cfg, rng);
 }
 
 // ids[0] is an already emitted anchor and is included in history.
@@ -83,29 +71,10 @@ struct VerifiedPrefix {
 inline VerifiedPrefix verify_prefix(const std::vector<int>& ids, const float* scores, int vocab,
                                     const Sampling& sampling, const std::vector<int32_t>& history,
                                     std::mt19937_64& rng, int eos, int eot = -1) {
-    VerifiedPrefix result;
-    std::vector<int32_t> hist;
-    if (sampling.last_n != 0) {
-        const size_t n = sampling.last_n < 0 ? history.size() :
-                         std::min(history.size(), (size_t)sampling.last_n);
-        hist.assign(history.end() - n, history.end());
-    }
-    std::vector<float> row;
-    for (size_t i = 1; i < ids.size(); ++i) {
-        const float* begin = scores + (i - 1) * vocab;
-        // Leave a bad row for the ordinary nonfinite check in the serve loop.
-        if (!std::all_of(begin, begin + vocab, [](float x) { return std::isfinite(x); })) break;
-        row.assign(begin, begin + vocab);
-        const int id = sample(row, sampling, hist, rng);
-        if (id != ids[i]) {
-            result.pending = id;
-            break;
-        }
-        ++result.keep;
-        if ((eos >= 0 && id == eos) || (eot >= 0 && id == eot)) break;
-        if (sampling.last_n != 0) hist.push_back(id);
-    }
-    return result;
+    const auto cfg = to_spec_config(sampling);
+    const auto res = strata::glimmer::spec::verify_prefix_simple(
+        ids, scores, vocab, cfg, history, rng, eos, eot);
+    return VerifiedPrefix{res.keep, res.pending};
 }
 
 // A speculative write can evict old rows even when none of the proposals

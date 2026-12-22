@@ -1,8 +1,8 @@
 // Single-device wave32 implementation of the common Glimmer engine.
 #include "../glimmer_engine.hpp"
 #include "../glimmer_plan.hpp"
+#include "../glimmer_spec_ctrl.hpp"
 #include "../glimmer_vision.hpp"
-#include <cerrno>
 #include <thread>
 #include "muse_sampling.hpp"
 #include "muse_prefix.hpp"
@@ -411,6 +411,22 @@ std::vector<int32_t> GlimmerEngine::generate(const std::vector<int32_t>& ids, in
     CK(cudaDeviceSynchronize());
     const auto decode = Clock::now();
     stats.pp_s = std::chrono::duration<double>(decode - start).count();
+    spec::SamplingConfig scfg;
+    scfg.temperature = opts.temperature;
+    scfg.top_k = opts.top_k;
+    scfg.top_p = opts.top_p;
+    scfg.min_p = opts.min_p;
+    scfg.seed = opts.seed;
+    scfg.penalty_repeat = opts.penalty_repeat;
+    scfg.penalty_freq = opts.penalty_freq;
+    scfg.penalty_present = opts.penalty_present;
+    scfg.penalty_last_n = opts.penalty_last_n;
+    scfg.pen_from = opts.pen_from;
+    scfg.ignore_eos = opts.ignore_eos;
+    scfg.penalty_counts_prompt = p.penalty_prompt;
+    spec::SlidingPenaltyWindow pen;
+    pen.init_from_prompt(ids, scfg, static_cast<int>(m.n_vocab), penalty_prompt_override);
+    std::vector<int32_t> history = pen.history();
     Sampling sampling;
     sampling.temperature = opts.temperature;
     sampling.top_k = opts.top_k;
@@ -420,27 +436,6 @@ std::vector<int32_t> GlimmerEngine::generate(const std::vector<int32_t>& ids, in
     sampling.freq = opts.penalty_freq;
     sampling.present = opts.penalty_present;
     sampling.last_n = opts.penalty_last_n;
-    std::vector<int32_t> history;
-    if (opts.penalties_active()) {
-        if (opts.pen_from >= 0) {
-            const std::vector<int32_t>& src =
-                (penalty_prompt_override != nullptr && !penalty_prompt_override->empty())
-                    ? *penalty_prompt_override
-                    : ids;
-            if (static_cast<size_t>(opts.pen_from) > src.size()) {
-                throw std::invalid_argument("pen_from exceeds prompt length");
-            }
-            history.assign(src.begin() + opts.pen_from, src.end());
-        } else {
-            if (p.penalty_prompt) {
-                history = (penalty_prompt_override != nullptr && !penalty_prompt_override->empty())
-                    ? *penalty_prompt_override
-                    : ids;
-            } else if (!ids.empty()) {
-                history.push_back(ids.back());
-            }
-        }
-    }
     std::mt19937_64 rng(opts.seed ? opts.seed : 42ULL);
     std::vector<float> logits(m.n_vocab);
     std::vector<int32_t> result;

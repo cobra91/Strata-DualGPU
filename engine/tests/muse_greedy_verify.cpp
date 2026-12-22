@@ -1,9 +1,10 @@
 #undef NDEBUG
 // Host differential test for exact lossless on-GPU greedy verify reduction
-// (engine/src/glimmer/hip/glimmer_hip.cu and muse_impl.cuh).
+// driving canonical glimmer_spec_ctrl.hpp and hip/muse_sampling.hpp interfaces.
 // From the repository root:
 // c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined engine/tests/muse_greedy_verify.cpp -o /tmp/muse_greedy_verify && /tmp/muse_greedy_verify
 
+#include "../src/glimmer/glimmer_spec_ctrl.hpp"
 #include "../src/glimmer/hip/muse_sampling.hpp"
 
 #include <cassert>
@@ -17,29 +18,15 @@
 namespace {
 
 using namespace strata::museglimmer;
-
-// Exact mirror of GreedyRow / greedy_merge / k_greedy_argmax in muse_impl.cuh
-// and verify_prefix_greedy in glimmer_hip.cu.
-struct GreedyRow {
-    float score;
-    int id;
-    int nonfinite;
-};
-
-static_assert(sizeof(GreedyRow) == 12, "GreedyRow must remain compact 12 bytes/row");
-
-inline GreedyRow greedy_merge(GreedyRow a, GreedyRow b) {
-    if (a.nonfinite | b.nonfinite) return {0.f, -1, 1};
-    if (a.id < 0) return b;
-    if (b.id < 0) return a;
-    if (b.score > a.score || (b.score == a.score && b.id < a.id)) return b;
-    return a;
-}
+using strata::glimmer::spec::GreedyRow;
+using strata::glimmer::spec::greedy_merge;
+using strata::glimmer::spec::reduce_greedy_row;
 
 constexpr int kGreedyChunks = 32;
 constexpr int kGreedyThreads = 256;
 
-// Simulates both GPU reduction stages with exact chunk/thread tree topology.
+// Simulates both GPU reduction stages with exact chunk/thread tree topology
+// using the canonical GreedyRow / greedy_merge from glimmer_spec_ctrl.hpp.
 GreedyRow simulate_gpu_argmax_row(const float* row, int vocab) {
     std::vector<GreedyRow> parts(kGreedyChunks);
     for (int bx = 0; bx < kGreedyChunks; ++bx) {
@@ -95,7 +82,12 @@ void assert_matches_reference(const std::vector<int>& ids, const std::vector<flo
     assert(static_cast<size_t>(n_rows) * vocab == scores.size());
     std::vector<GreedyRow> reduced(n_rows);
     for (int r = 0; r < n_rows; ++r) {
-        reduced[r] = simulate_gpu_argmax_row(scores.data() + static_cast<size_t>(r) * vocab, vocab);
+        const float* row = scores.data() + static_cast<size_t>(r) * vocab;
+        reduced[r] = simulate_gpu_argmax_row(row, vocab);
+        const GreedyRow canon = reduce_greedy_row(row, vocab);
+        assert(reduced[r].nonfinite == canon.nonfinite);
+        assert(reduced[r].id == canon.id);
+        if (!canon.nonfinite) assert(reduced[r].score == canon.score);
     }
     Sampling greedy;
     assert(!greedy.needs_logits());

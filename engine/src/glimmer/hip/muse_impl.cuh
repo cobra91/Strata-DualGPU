@@ -3,6 +3,7 @@
 #pragma once
 #include "../glimmer_config.hpp"
 #include "../glimmer_plan.hpp"
+#include "../glimmer_spec_ctrl.hpp"
 #if defined(__HIPCC__) && !defined(STRATA_USE_HIP)
 #define STRATA_USE_HIP
 #endif
@@ -2438,15 +2439,12 @@ void forward_batch(const Model& m, State& s, const int* toks, int n, bool want_l
 }
 
 // Exact lossless on-GPU greedy argmax reduction for penalty-free greedy paths.
-// Preserves std::max_element lowest-index tie-breaking (including -0.0f == +0.0f)
-// and propagates any NaN / +/-Inf entry in a row via nonfinite != 0.
-struct GreedyRow {
-    float score;
-    int id;
-    int nonfinite;
-};
+// Uses canonical 12-byte strata::glimmer::spec::GreedyRow from glimmer_spec_ctrl.hpp.
+// Device helper mirrors strata::glimmer::spec::greedy_merge exactly:
+// lowest-index tie-breaking (including -0.0f == +0.0f) and nonfinite poison.
+using strata::glimmer::spec::GreedyRow;
 
-__host__ __device__ __forceinline__ GreedyRow greedy_merge(GreedyRow a, GreedyRow b) {
+__device__ __forceinline__ GreedyRow greedy_merge_dev(GreedyRow a, GreedyRow b) {
     if (a.nonfinite | b.nonfinite) return {0.f, -1, 1};
     if (a.id < 0) return b;
     if (b.id < 0) return a;
@@ -2472,12 +2470,12 @@ __global__ void k_greedy_argmax(const float* scores, const GreedyRow* parts,
         } else {
             v = parts[(size_t) row * limit + i];
         }
-        best = greedy_merge(best, v);
+        best = greedy_merge_dev(best, v);
     }
     sh[t] = best;
     __syncthreads();
     for (int step = Threads / 2; step > 0; step >>= 1) {
-        if (t < step) sh[t] = greedy_merge(sh[t], sh[t + step]);
+        if (t < step) sh[t] = greedy_merge_dev(sh[t], sh[t + step]);
         __syncthreads();
     }
     if (t == 0) out[(size_t) row * gridDim.x + blockIdx.x] = sh[0];
