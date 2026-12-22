@@ -412,7 +412,23 @@ __device__ __forceinline__ int sw_pow2_mask(int sw_win) {
 }
 
 __device__ __forceinline__ int sw_slot_fast(int abs_pos, int sw_win, int sw_mask) {
-    return sw_mask ? (abs_pos & sw_mask) : (abs_pos % sw_win);
+    if (sw_mask) return abs_pos & sw_mask;
+    if (sw_win == 2560) {
+        return (abs_pos & 511) | (static_cast<int>(static_cast<uint32_t>(abs_pos >> 9) % 5u) << 9);
+    }
+    if (sw_win == 3072) {
+        return (abs_pos & 1023) | (static_cast<int>(static_cast<uint32_t>(abs_pos >> 10) % 3u) << 10);
+    }
+    if (sw_win == 2304) {
+        return (abs_pos & 255) | (static_cast<int>(static_cast<uint32_t>(abs_pos >> 8) % 9u) << 8);
+    }
+    return abs_pos % sw_win;
+}
+
+__device__ __forceinline__ int sw_slot_add(int base_slot, int off, int kv_cap, int kv_mask) {
+    if (kv_mask) return (base_slot + off) & kv_mask;
+    const int s = base_slot + off;
+    return (s >= kv_cap) ? (s - kv_cap) : s;
 }
 
 __device__ __forceinline__ float attn_exp2(float x, bool fast_ex2) {
@@ -4863,6 +4879,30 @@ __global__ void k_apply_penalties_sparse(float* __restrict__ logits, int vocab,
     const int c = counts[idx];
     if (id < 0 || id >= vocab || c <= 0) return;
     const int row = rows[idx];
+    float& v = logits[static_cast<size_t>(row) * vocab + id];
+    if (repeat != 1.0f) v = (v > 0.0f) ? (v / repeat) : (v * repeat);
+    v -= static_cast<float>(c) * freq + present;
+}
+
+// Batched per-row sparse penalty update: eliminates inter-row host syncs while keeping
+// the exact same arithmetic per (row, tok_id, count) entry as k_apply_penalties_sparse.
+__global__ void k_apply_penalties_sparse_per_row(float* __restrict__ logits, int vocab,
+                                                 const int32_t* __restrict__ rows,
+                                                 const int32_t* __restrict__ tok_ids,
+                                                 const int32_t* __restrict__ counts,
+                                                 int n_entries,
+                                                 const float* __restrict__ row_repeat,
+                                                 const float* __restrict__ row_freq,
+                                                 const float* __restrict__ row_present) {
+    const int idx = static_cast<int>(blockIdx.x) * blockDim.x + static_cast<int>(threadIdx.x);
+    if (idx >= n_entries) return;
+    const int id = tok_ids[idx];
+    const int c = counts[idx];
+    if (id < 0 || id >= vocab || c <= 0) return;
+    const int row = rows[idx];
+    const float repeat = row_repeat[row];
+    const float freq = row_freq[row];
+    const float present = row_present[row];
     float& v = logits[static_cast<size_t>(row) * vocab + id];
     if (repeat != 1.0f) v = (v > 0.0f) ? (v / repeat) : (v * repeat);
     v -= static_cast<float>(c) * freq + present;

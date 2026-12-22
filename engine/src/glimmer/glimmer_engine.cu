@@ -515,7 +515,8 @@ struct GlimmerEngine::Impl {
     static constexpr int kMaxDraft = 16;
 
     // Normalized logical sliding windows (0 == full context) and physical ring capacities
-    // (0 == linear addressing without wraparound; >0 == power-of-two ring capacity >= sw_win + max_write_t).
+    // (0 == linear addressing without wraparound; >0 == ring capacity >= sw_win + max_write_t,
+    // power-of-two by default or 256-aligned tight ring when runtime_flags.swa_ring_tight is true).
     int target_sw_win = 0;
     int target_swa_alloc_cap = 0;
     int target_swa_ring_cap = 0;
@@ -526,6 +527,8 @@ struct GlimmerEngine::Impl {
 
     DeviceWorkspace ws[2];
     PinnedBuf<float> h_emb;
+    PinnedBuf<float> h_batch_logits;
+    size_t h_batch_logits_cap = 0;
     PinnedBuf<int32_t> h_out_ids;
     PinnedBuf<int32_t> h_out_acc;
     bool h_emb_busy = false;
@@ -535,6 +538,9 @@ struct GlimmerEngine::Impl {
     int32_t* d_pen_rows = nullptr;
     int32_t* d_pen_ids = nullptr;
     int32_t* d_pen_cnts = nullptr;
+    float* d_pen_rep = nullptr;
+    float* d_pen_freq = nullptr;
+    float* d_pen_pres = nullptr;
     size_t pen_cap = 0;
     std::vector<int32_t> h_pen_rows;
     std::vector<int32_t> h_pen_ids;
@@ -760,7 +766,8 @@ struct GlimmerEngine::Impl {
     }
 
     static void compute_swa_ring_caps(int max_ctx, int sw_win, int max_write_t,
-                                      int& out_alloc_cap, int& out_ring_cap) {
+                                      int& out_alloc_cap, int& out_ring_cap,
+                                      bool tight = false) {
         if (sw_win <= 0 || sw_win >= max_ctx) {
             out_alloc_cap = max_ctx;
             out_ring_cap = 0;
@@ -773,7 +780,12 @@ struct GlimmerEngine::Impl {
             return;
         }
         int64_t cap = 1;
-        while (cap < min_need && cap < max_ctx) cap <<= 1;
+        if (tight) {
+            // Round up to a 256-row multiple so 2048+256=2304, 2048+512=2560, 2048+1024=3072 are exact.
+            cap = ((min_need + 255) / 256) * 256;
+        } else {
+            while (cap < min_need && cap < max_ctx) cap <<= 1;
+        }
         if (cap >= max_ctx) {
             out_alloc_cap = max_ctx;
             out_ring_cap = 0;
@@ -952,7 +964,8 @@ struct GlimmerEngine::Impl {
         const int max_write_t = std::max(kMaxChunk, kMaxDraft);
         target_sw_win = (cfg.sliding_window > 0) ? std::min(max_ctx, cfg.sliding_window) : 0;
         compute_swa_ring_caps(max_ctx, target_sw_win, max_write_t,
-                              target_swa_alloc_cap, target_swa_ring_cap);
+                              target_swa_alloc_cap, target_swa_ring_cap,
+                              runtime_flags.swa_ring_tight);
         slot_global_cap = (max_batch > 1) ? std::max(64, max_ctx / max_batch) : max_ctx;
         slot_swa_cap = target_swa_alloc_cap;
         slot_states.resize(max_batch);
@@ -965,7 +978,8 @@ struct GlimmerEngine::Impl {
                                ? std::min(max_ctx, model.df_cfg.sliding_window)
                                : 0;
             compute_swa_ring_caps(max_ctx, draft_sw_win, max_write_t,
-                                  draft_kv_alloc_cap, draft_kv_ring_cap);
+                                  draft_kv_alloc_cap, draft_kv_ring_cap,
+                                  runtime_flags.swa_ring_tight);
         }
 
         const int H = cfg.n_embd;
@@ -1375,11 +1389,14 @@ struct GlimmerEngine::Impl {
         if (graph_t1) { cudaSetDevice(0); cudaGraphExecDestroy(graph_t1); graph_t1 = nullptr; }
         if (graph_t16) { cudaSetDevice(0); cudaGraphExecDestroy(graph_t16); graph_t16 = nullptr; }
         if (graph_draft) { cudaSetDevice(model.draft_device); cudaGraphExecDestroy(graph_draft); graph_draft = nullptr; }
-        if (d_pen_rows || d_pen_ids || d_pen_cnts) {
+        if (d_pen_rows || d_pen_ids || d_pen_cnts || d_pen_rep || d_pen_freq || d_pen_pres) {
             cudaSetDevice(model.num_gpus - 1);
             if (d_pen_rows) { cudaFree(d_pen_rows); d_pen_rows = nullptr; }
             if (d_pen_ids) { cudaFree(d_pen_ids); d_pen_ids = nullptr; }
             if (d_pen_cnts) { cudaFree(d_pen_cnts); d_pen_cnts = nullptr; }
+            if (d_pen_rep) { cudaFree(d_pen_rep); d_pen_rep = nullptr; }
+            if (d_pen_freq) { cudaFree(d_pen_freq); d_pen_freq = nullptr; }
+            if (d_pen_pres) { cudaFree(d_pen_pres); d_pen_pres = nullptr; }
             pen_cap = 0;
         }
         ev_op0.reset();
@@ -1392,6 +1409,8 @@ struct GlimmerEngine::Impl {
         ev_stage_h2d[1].reset();
         ev_peer_done.reset();
         h_emb.reset();
+        h_batch_logits.reset();
+        h_batch_logits_cap = 0;
         h_out_ids.reset();
         h_out_acc.reset();
         h_stage_res.reset();
@@ -1493,11 +1512,12 @@ struct GlimmerEngine::Impl {
             }
             if (mat.ggml_type == 12 && w.kv_part_o != nullptr && tc16_bm_mode == 0 &&
                 tc16::launch_tc16_q4k_splitk(mat.d_ptr, w.q8_1, y_f32, w.kv_part_o, w.kv_part_o_floats,
-                                             K, N, T, w.stream)) {
+                                             K, N, T, w.stream, 0, 0, runtime_flags.tc16_q4k_gm)) {
                 return;
             }
             if (tc16_bm_mode != 16 &&
-                tc16::launch_tc16_wide(mat.ggml_type, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream, tc16_bm_mode)) {
+                tc16::launch_tc16_wide(mat.ggml_type, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream,
+                                       tc16_bm_mode, runtime_flags.tc16_q4k_gm, runtime_flags.iq_grid_mode)) {
                 return;
             }
             if (mat.ggml_type == 12 &&
@@ -1509,18 +1529,18 @@ struct GlimmerEngine::Impl {
                 return;
             }
             if (mat.ggml_type == 22 &&
-                tc16::launch_tc16_iq2s(mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream)) {
+                tc16::launch_tc16_iq2s(mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream, runtime_flags.iq_grid_mode)) {
                 return;
             }
             if ((mat.ggml_type == 18 || mat.ggml_type == 21) &&
-                tc16::launch_tc16_iq3(mat.ggml_type, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream)) {
+                tc16::launch_tc16_iq3(mat.ggml_type, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream, runtime_flags.iq_grid_mode)) {
                 return;
             }
             if (mat.ggml_type == 8 && mat.n_out <= 1024 && w.kv_part_o != nullptr &&
                 tc16::launch_tc16_q8_0_splitk(mat.d_ptr, w.q8_1, y_f32, w.kv_part_o, K, N, T, w.stream)) {
                 return;
             }
-            if (tc16::launch_tc16_ext(mat.ggml_type, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream)) {
+            if (tc16::launch_tc16_ext(mat.ggml_type, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream, runtime_flags.iq_grid_mode)) {
                 return;
             }
             if (strata::kernels::dense_i8_tc_type_ok(mat.ggml_type) &&
@@ -1765,7 +1785,7 @@ struct GlimmerEngine::Impl {
         }
     }
 
-    void forward_target_body(int T, bool compute_logits, bool capture_taps) {
+    void forward_target_body(int T, bool compute_logits, bool capture_taps, int pos0 = -1) {
         const auto& cfg = model.cfg;
         const int H = cfg.n_embd;
         const int I = cfg.n_ff;
@@ -1873,6 +1893,130 @@ struct GlimmerEngine::Impl {
                         w.cache_k[l], w.cache_v[l], w.d_pos, max_ctx,
                         cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
                 }
+                break;
+            }
+            // Opt-in terminal-layer prefill row pruning: keep all T KV writes 0-ULP bit-exact,
+            // then run Q/attn/gate/O/FFN/norm on row T-1 only (observable parity with T=1 decode).
+            if (runtime_flags.term_prune && !tree_active && last_layer && !is_tap_layer &&
+                compute_logits && !(capture_taps && T <= kMaxDraft) && T > 1 && pos0 >= 0) {
+                const bool use_rope = (cfg.sw_pattern[l] != 0);
+                const int sw_win = use_rope ? target_sw_win : 0;
+                const int kv_cap = use_rope ? target_swa_ring_cap : 0;
+                // Step A: KV-only projection + store for all T rows (0-ULP bit-exact).
+                project(w, lw.wk, w.x_norm, w.k, T, false);
+                project(w, lw.wv, w.x_norm, w.v, T, true);
+                if (kv_mode == KvMode::Q8_0) {
+                    kernels::k_qk_norm_rope_kv8<<<dim3(cfg.n_kv, T), cfg.head_dim / 2, 0, w.stream>>>(
+                        nullptr, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
+                        w.cache_k8[l], w.cache_v8[l], w.d_pos,
+                        cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
+                } else if (kv_mode == KvMode::Q5_0 || kv_mode == KvMode::Q4_0) {
+                    auto* ck = reinterpret_cast<uint8_t*>(w.cache_k8[l]);
+                    auto* cv = reinterpret_cast<uint8_t*>(w.cache_v8[l]);
+                    if (kv_mode == KvMode::Q5_0) {
+                        kernels::k_qk_norm_rope_kvq<true><<<dim3(cfg.n_kv, T), cfg.head_dim / 2, 0, w.stream>>>(
+                            nullptr, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr, ck, cv, w.d_pos,
+                            cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
+                    } else {
+                        kernels::k_qk_norm_rope_kvq<false><<<dim3(cfg.n_kv, T), cfg.head_dim / 2, 0, w.stream>>>(
+                            nullptr, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr, ck, cv, w.d_pos,
+                            cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
+                    }
+                } else {
+                    kernels::k_qk_norm_rope_kv<<<dim3(cfg.n_kv, T), cfg.head_dim / 2, 0, w.stream>>>(
+                        nullptr, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
+                        w.cache_k[l], w.cache_v[l], w.d_pos, max_ctx,
+                        cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
+                }
+                // Step B: row T-1 only (T=1). Advance d_pos to pos0 + T - 1 so RoPE/window match row T-1.
+                kernels::k_set_int<<<1, 1, 0, w.stream>>>(w.d_pos, pos0 + T - 1);
+                const float* x_last = w.x_norm + static_cast<size_t>(T - 1) * H;
+                float* res_last = w.res + static_cast<size_t>(T - 1) * H;
+                float* xnorm_last = w.x_norm + static_cast<size_t>(T - 1) * H;
+                project(w, lw.wq, x_last, w.q, 1, false);
+                project(w, lw.wgate, x_last, w.attn_gate, 1, true);
+                if (kv_mode == KvMode::Q8_0) {
+                    kernels::k_qk_norm_rope_kv8<<<dim3(cfg.n_head, 1), cfg.head_dim / 2, 0, w.stream>>>(
+                        w.q, nullptr, nullptr, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
+                        w.cache_k8[l], w.cache_v8[l], w.d_pos,
+                        cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
+                    if (use_kv_split && w.kv_part_o != nullptr &&
+                        cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
+                        const dim3 g1(cfg.n_kv, 1, kv_splits_t1);
+                        if (use_fast_exp2) {
+                            kernels::k_gqa_attention_q8_split_s1<2, true><<<g1, 256, 0, w.stream>>>(
+                                w.q, w.cache_k8[l], w.cache_v8[l],
+                                w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                                w.d_pos, 1, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, kv_splits_t1);
+                        } else {
+                            kernels::k_gqa_attention_q8_split_s1<2, false><<<g1, 256, 0, w.stream>>>(
+                                w.q, w.cache_k8[l], w.cache_v8[l],
+                                w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                                w.d_pos, 1, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, kv_splits_t1);
+                        }
+                        kernels::k_gqa_attention_q8_split_s2<<<dim3(cfg.n_head, 1), 128, 0, w.stream>>>(
+                            w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
+                            cfg.n_head, cfg.head_dim, kv_splits_t1);
+                    } else {
+                        kernels::k_gqa_attention_q8_w<<<dim3(cfg.n_head, 1), 256, 0, w.stream>>>(
+                            w.q, w.cache_k8[l], w.cache_v8[l], w.attn_out,
+                            w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale);
+                    }
+                } else if (kv_mode == KvMode::Q5_0 || kv_mode == KvMode::Q4_0) {
+                    const bool is_q5 = (kv_mode == KvMode::Q5_0);
+                    auto* ck = reinterpret_cast<uint8_t*>(w.cache_k8[l]);
+                    auto* cv = reinterpret_cast<uint8_t*>(w.cache_v8[l]);
+                    if (is_q5) {
+                        kernels::k_qk_norm_rope_kvq<true><<<dim3(cfg.n_head, 1), cfg.head_dim / 2, 0, w.stream>>>(
+                            w.q, nullptr, nullptr, lw.q_norm.d_ptr, lw.k_norm.d_ptr, ck, cv, w.d_pos,
+                            cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
+                        kernels::k_gqa_attention_kvq_w<true><<<dim3(cfg.n_head, 1), 256, 0, w.stream>>>(
+                            w.q, ck, cv, w.attn_out, w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale);
+                    } else {
+                        kernels::k_qk_norm_rope_kvq<false><<<dim3(cfg.n_head, 1), cfg.head_dim / 2, 0, w.stream>>>(
+                            w.q, nullptr, nullptr, lw.q_norm.d_ptr, lw.k_norm.d_ptr, ck, cv, w.d_pos,
+                            cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
+                        kernels::k_gqa_attention_kvq_w<false><<<dim3(cfg.n_head, 1), 256, 0, w.stream>>>(
+                            w.q, ck, cv, w.attn_out, w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale);
+                    }
+                } else {
+                    kernels::k_qk_norm_rope_kv<<<dim3(cfg.n_head, 1), cfg.head_dim / 2, 0, w.stream>>>(
+                        w.q, nullptr, nullptr, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
+                        w.cache_k[l], w.cache_v[l], w.d_pos, max_ctx,
+                        cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
+                    if (use_kv_split && w.kv_part_o != nullptr &&
+                        cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
+                        const dim3 g1(cfg.n_kv, 1, kv_splits_t1);
+                        if (use_fast_exp2) {
+                            kernels::k_gqa_attention_fp16_split_s1<2, true><<<g1, 256, 0, w.stream>>>(
+                                w.q, w.cache_k[l], w.cache_v[l],
+                                w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                                w.d_pos, 1, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, kv_splits_t1);
+                        } else {
+                            kernels::k_gqa_attention_fp16_split_s1<2, false><<<g1, 256, 0, w.stream>>>(
+                                w.q, w.cache_k[l], w.cache_v[l],
+                                w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                                w.d_pos, 1, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, kv_splits_t1);
+                        }
+                        kernels::k_gqa_attention_q8_split_s2<<<dim3(cfg.n_head, 1), 128, 0, w.stream>>>(
+                            w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
+                            cfg.n_head, cfg.head_dim, kv_splits_t1);
+                    } else {
+                        kernels::k_gqa_attention_fp16_w<<<dim3(cfg.n_head, 1), 256, 0, w.stream>>>(
+                            w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
+                            w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale);
+                    }
+                }
+                kernels::k_attn_gate<<<(q_dim + 255) / 256, 256, 0, w.stream>>>(w.attn_out, w.attn_gate, q_dim);
+                project(w, lw.wo, w.attn_out, w.branch, 1, false);
+                kernels::launch_residual_rmsnorm(
+                    res_last, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, xnorm_last, 1, H, cfg.rms_eps, w.stream);
+                project(w, lw.wffn_gate, xnorm_last, w.ffn_g, 1, false);
+                project(w, lw.wffn_up, xnorm_last, w.ffn_u, 1, true);
+                kernels::k_swiglu_inplace<<<(((I + 3) >> 2) + 255) / 256, 256, 0, w.stream>>>(w.ffn_g, w.ffn_u, I);
+                project(w, lw.wffn_down, w.ffn_act, w.branch, 1, false);
+                kernels::launch_residual_rmsnorm(
+                    res_last, w.branch, lw.post_ffw_norm.d_ptr, model.output_norm.d_ptr, xnorm_last, 1, H, cfg.rms_eps, w.stream);
                 break;
             }
 
@@ -2033,9 +2177,17 @@ struct GlimmerEngine::Impl {
                             w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
                             w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
                     }
-                    kernels::k_gqa_attention_q8_split_s2<<<dim3(cfg.n_head, T), 128, 0, w.stream>>>(
-                        w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
-                        cfg.n_head, cfg.head_dim, splits);
+                    if (runtime_flags.kvq_fuse_s2_gate && use_fuse_s2_gate && can_fuse_wo) {
+                        kernels::k_gqa_attention_split_s2_gate_q8_1<<<dim3(cfg.n_head, T), 128, 0, w.stream>>>(
+                            w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_gate,
+                            reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), cfg.n_head, splits);
+                        w.q8_1_valid = true; w.nc_img_valid = false; w.pf_q8_valid = false; w.x_f16_fmt = ActBufFormat::Invalid;
+                        did_fuse_s2_gate = true;
+                    } else {
+                        kernels::k_gqa_attention_q8_split_s2<<<dim3(cfg.n_head, T), 128, 0, w.stream>>>(
+                            w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
+                            cfg.n_head, cfg.head_dim, splits);
+                    }
                 } else {
                     kernels::k_gqa_attention_kvq_w<true><<<dim3(cfg.n_head, T), 256, 0, w.stream>>>(
                         w.q, ck, cv, w.attn_out, w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale);
@@ -2074,9 +2226,17 @@ struct GlimmerEngine::Impl {
                             w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
                             w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
                     }
-                    kernels::k_gqa_attention_q8_split_s2<<<dim3(cfg.n_head, T), 128, 0, w.stream>>>(
-                        w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
-                        cfg.n_head, cfg.head_dim, splits);
+                    if (runtime_flags.kvq_fuse_s2_gate && use_fuse_s2_gate && can_fuse_wo) {
+                        kernels::k_gqa_attention_split_s2_gate_q8_1<<<dim3(cfg.n_head, T), 128, 0, w.stream>>>(
+                            w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_gate,
+                            reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), cfg.n_head, splits);
+                        w.q8_1_valid = true; w.nc_img_valid = false; w.pf_q8_valid = false; w.x_f16_fmt = ActBufFormat::Invalid;
+                        did_fuse_s2_gate = true;
+                    } else {
+                        kernels::k_gqa_attention_q8_split_s2<<<dim3(cfg.n_head, T), 128, 0, w.stream>>>(
+                            w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
+                            cfg.n_head, cfg.head_dim, splits);
+                    }
                 } else {
                     kernels::k_gqa_attention_kvq_w<false><<<dim3(cfg.n_head, T), 256, 0, w.stream>>>(
                         w.q, ck, cv, w.attn_out, w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale);
@@ -2382,7 +2542,7 @@ struct GlimmerEngine::Impl {
                                            static_cast<size_t>(T) * H * sizeof(float),
                                            cudaMemcpyHostToDevice, ws[0].stream));
         note_target_kv_write(pos0, T);
-        forward_target_body(T, compute_logits, capture_taps);
+        forward_target_body(T, compute_logits, capture_taps, pos0);
     }
 
     void shift_kv_for_slot(int slot, int sign) {
@@ -2439,7 +2599,7 @@ struct GlimmerEngine::Impl {
                 return;
             }
         }
-        forward_target_body(T, compute_logits, capture_taps);
+        forward_target_body(T, compute_logits, capture_taps, pos0);
     }
 
     // One-step multi-slot decode across B <= kMaxDraft active sequences.
@@ -2671,36 +2831,92 @@ struct GlimmerEngine::Impl {
         kernels::k_softcap_scale<<<(B * cfg.vocab_size + 255) / 256, 256, 0, tw.stream>>>(
             tw.logits, B * cfg.vocab_size, cfg.logit_scale, cfg.logit_softcap);
 
-        bool any_sampled = false;
-        int pen_calls = 0;
-        for (int r = 0; r < B; ++r) {
-            if (opts && opts[r]) {
-                if (opts[r]->temperature >= 1e-5f) any_sampled = true;
-                if (opts[r]->penalties_active() && pen_hists && pen_hists[r]) {
-                    if (pen_calls > 0) {
-                        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(tw.stream));
+        if (runtime_flags.batch_sync_consolidate) {
+            bool any_sampled = false;
+            bool any_greedy = false;
+            bool any_pen = false;
+            for (int r = 0; r < B; ++r) {
+                const SampleOptions* ro = (opts && opts[r]) ? opts[r] : nullptr;
+                if (ro && ro->temperature >= 1e-5f) any_sampled = true;
+                else any_greedy = true;
+                if (ro && ro->penalties_active() && pen_hists && pen_hists[r]) any_pen = true;
+            }
+            if (any_pen) {
+                apply_penalties_batch_gpu(opts, pen_hists, B);
+            }
+            if (any_greedy) {
+                if ((cfg.vocab_size & 3) == 0 && tw.topk_part != nullptr) {
+                    const int splits = (B <= 4) ? 32 : 20;
+                    kernels::k_argmax_s1<<<dim3(splits, B), 256, 0, tw.stream>>>(
+                        tw.logits, tw.topk_part, cfg.vocab_size, splits);
+                    kernels::k_argmax_s2<<<B, 32, 0, tw.stream>>>(
+                        tw.topk_part, tw.argmax_ids, splits, cfg.vocab_size);
+                } else {
+                    kernels::k_argmax<<<B, 256, 0, tw.stream>>>(tw.logits, tw.argmax_ids, cfg.vocab_size);
+                }
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    h_out_ids.get(), tw.argmax_ids, static_cast<size_t>(B) * sizeof(int32_t),
+                    cudaMemcpyDeviceToHost, tw.stream));
+            }
+            if (any_sampled) {
+                const size_t need_floats = static_cast<size_t>(B) * static_cast<size_t>(cfg.vocab_size);
+                if (h_batch_logits_cap < need_floats) {
+                    const size_t alloc_floats = static_cast<size_t>(kMaxDraft) * static_cast<size_t>(cfg.vocab_size);
+                    h_batch_logits.alloc(alloc_floats);
+                    h_batch_logits_cap = alloc_floats;
+                }
+                for (int r = 0; r < B; ++r) {
+                    if (opts && opts[r] && opts[r]->temperature >= 1e-5f) {
+                        const size_t off = static_cast<size_t>(r) * static_cast<size_t>(cfg.vocab_size);
+                        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                            h_batch_logits.get() + off,
+                            tw.logits + off,
+                            static_cast<size_t>(cfg.vocab_size) * sizeof(float),
+                            cudaMemcpyDeviceToHost, tw.stream));
                     }
-                    apply_penalties_gpu(r, 1, *pen_hists[r], nullptr, *opts[r]);
-                    ++pen_calls;
                 }
             }
-        }
-        if (!any_sampled) {
-            auto toks = verify_tokens_greedy(B);
-            for (int r = 0; r < B; ++r) out_next[r] = toks[r];
-        } else {
-            auto greedy_toks = verify_tokens_greedy(B);
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(tw.stream));
             for (int r = 0; r < B; ++r) {
                 if (opts && opts[r] && opts[r]->temperature >= 1e-5f) {
-                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                        h_logits.data(),
-                        tw.logits + static_cast<size_t>(r) * cfg.vocab_size,
-                        static_cast<size_t>(cfg.vocab_size) * sizeof(float),
-                        cudaMemcpyDeviceToHost, tw.stream));
-                    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(tw.stream));
-                    out_next[r] = sample_from_logits(h_logits.data(), cfg.vocab_size, *opts[r], *rngs[r]);
+                    const size_t off = static_cast<size_t>(r) * static_cast<size_t>(cfg.vocab_size);
+                    out_next[r] = sample_from_logits(h_batch_logits.get() + off, cfg.vocab_size, *opts[r], *rngs[r]);
                 } else {
-                    out_next[r] = greedy_toks[r];
+                    out_next[r] = h_out_ids.get()[r];
+                }
+            }
+        } else {
+            bool any_sampled = false;
+            int pen_calls = 0;
+            for (int r = 0; r < B; ++r) {
+                if (opts && opts[r]) {
+                    if (opts[r]->temperature >= 1e-5f) any_sampled = true;
+                    if (opts[r]->penalties_active() && pen_hists && pen_hists[r]) {
+                        if (pen_calls > 0) {
+                            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(tw.stream));
+                        }
+                        apply_penalties_gpu(r, 1, *pen_hists[r], nullptr, *opts[r]);
+                        ++pen_calls;
+                    }
+                }
+            }
+            if (!any_sampled) {
+                auto toks = verify_tokens_greedy(B);
+                for (int r = 0; r < B; ++r) out_next[r] = toks[r];
+            } else {
+                auto greedy_toks = verify_tokens_greedy(B);
+                for (int r = 0; r < B; ++r) {
+                    if (opts && opts[r] && opts[r]->temperature >= 1e-5f) {
+                        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                            h_logits.data(),
+                            tw.logits + static_cast<size_t>(r) * cfg.vocab_size,
+                            static_cast<size_t>(cfg.vocab_size) * sizeof(float),
+                            cudaMemcpyDeviceToHost, tw.stream));
+                        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(tw.stream));
+                        out_next[r] = sample_from_logits(h_logits.data(), cfg.vocab_size, *opts[r], *rngs[r]);
+                    } else {
+                        out_next[r] = greedy_toks[r];
+                    }
                 }
             }
         }
@@ -2839,6 +3055,83 @@ struct GlimmerEngine::Impl {
         kernels::k_apply_penalties_sparse<<<(n_entries_i + 255) / 256, 256, 0, w.stream>>>(
             w.logits, vocab, d_pen_rows, d_pen_ids, d_pen_cnts, n_entries_i,
             opts.penalty_repeat, opts.penalty_freq, opts.penalty_present);
+    }
+
+    void ensure_pen_row_params(int td) {
+        if (d_pen_rep && d_pen_freq && d_pen_pres) return;
+        GLIMMER_CUDA_CHECK(cudaSetDevice(td));
+        const size_t bytes = static_cast<size_t>(kMaxDraft) * sizeof(float);
+        struct CudaFloatGuard {
+            float* p = nullptr;
+            ~CudaFloatGuard() { if (p) cudaFree(p); }
+            float* release() { float* out = p; p = nullptr; return out; }
+        };
+        CudaFloatGuard nr, nf, np;
+        GLIMMER_CUDA_CHECK(cudaMalloc(&nr.p, bytes));
+        GLIMMER_CUDA_CHECK(cudaMalloc(&nf.p, bytes));
+        GLIMMER_CUDA_CHECK(cudaMalloc(&np.p, bytes));
+        d_pen_rep = nr.release();
+        d_pen_freq = nf.release();
+        d_pen_pres = np.release();
+    }
+
+    void apply_penalties_batch_gpu(const SampleOptions* const* opts,
+                                   const std::vector<int32_t>* const* hists,
+                                   int B) {
+        const int vocab = model.cfg.vocab_size;
+        float h_rep[kMaxDraft] = {};
+        float h_freq[kMaxDraft] = {};
+        float h_pres[kMaxDraft] = {};
+        h_pen_rows.clear();
+        h_pen_ids.clear();
+        h_pen_cnts.clear();
+        std::unordered_map<int32_t, int32_t> counts;
+        for (int r = 0; r < B; ++r) {
+            h_rep[r] = 1.0f;
+            h_freq[r] = 0.0f;
+            h_pres[r] = 0.0f;
+            if (!opts || !opts[r] || !opts[r]->penalties_active() || !hists || !hists[r]) continue;
+            const auto& ro = *opts[r];
+            validate_penalties(ro);
+            h_rep[r] = ro.penalty_repeat;
+            h_freq[r] = ro.penalty_freq;
+            h_pres[r] = ro.penalty_present;
+            const auto& hist = *hists[r];
+            const int last_n = ro.penalty_last_n;
+            const size_t win_start = (last_n < 0 || static_cast<size_t>(last_n) >= hist.size())
+                                         ? 0
+                                         : (hist.size() - static_cast<size_t>(last_n));
+            counts.clear();
+            counts.reserve(std::min<size_t>(hist.size() - win_start + 16u, 4096u));
+            for (size_t i = win_start; i < hist.size(); ++i) {
+                const int32_t id = hist[i];
+                if (id >= 0 && id < vocab) ++counts[id];
+            }
+            for (const auto& kv : counts) {
+                h_pen_rows.push_back(r);
+                h_pen_ids.push_back(kv.first);
+                h_pen_cnts.push_back(kv.second);
+            }
+        }
+        const size_t n_entries = h_pen_ids.size();
+        if (n_entries == 0) return;
+        const int td = model.num_gpus - 1;
+        auto& w = ws[td];
+        ensure_pen_buf(td, n_entries);
+        ensure_pen_row_params(td);
+        GLIMMER_CUDA_CHECK(cudaSetDevice(td));
+        const size_t bytes = n_entries * sizeof(int32_t);
+        const size_t pbytes = static_cast<size_t>(B) * sizeof(float);
+        const int n_entries_i = static_cast<int>(n_entries);
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_pen_rows, h_pen_rows.data(), bytes, cudaMemcpyHostToDevice, w.stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_pen_ids, h_pen_ids.data(), bytes, cudaMemcpyHostToDevice, w.stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_pen_cnts, h_pen_cnts.data(), bytes, cudaMemcpyHostToDevice, w.stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_pen_rep, h_rep, pbytes, cudaMemcpyHostToDevice, w.stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_pen_freq, h_freq, pbytes, cudaMemcpyHostToDevice, w.stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_pen_pres, h_pres, pbytes, cudaMemcpyHostToDevice, w.stream));
+        kernels::k_apply_penalties_sparse_per_row<<<(n_entries_i + 255) / 256, 256, 0, w.stream>>>(
+            w.logits, vocab, d_pen_rows, d_pen_ids, d_pen_cnts, n_entries_i,
+            d_pen_rep, d_pen_freq, d_pen_pres);
     }
 
     int32_t next_token(int row_idx, const SampleOptions& opts, std::mt19937_64& rng) {
