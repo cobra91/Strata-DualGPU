@@ -58,6 +58,42 @@ struct BatchResult {
     RunStats stats;
 };
 
+#ifndef STRATA_USE_HIP
+struct GlimmerEngineDiagnostics {
+    int max_chunk = 0;
+    int max_k = 0;
+    int target_sw_win = 0;
+    int target_swa_ring_cap = 0;
+    int64_t target_swa_oldest = 0;
+    int64_t kv_valid_end = 0;
+    bool kv_corrupted = false;
+    bool disable_tc16 = false;
+    bool allow_tc16 = false;
+    bool allow_sm61_dp4a = false;
+    bool use_dflash_tree = false;
+    bool use_kv_split = false;
+    bool taps_bf16 = false;
+    bool has_taps_bf16 = false;
+    bool has_taps_f32 = false;
+    bool has_kv_part_o = false;
+    bool has_pf_scratch = false;
+    bool sel_on_host = false;
+    bool logits_aliased = false;
+    bool kv_part_o_aliased = false;
+    size_t model_vram_bytes = 0;
+    size_t ws_alloc_bytes = 0;
+    size_t itemized_sum_bytes = 0;
+    size_t bytes_pf_scratch = 0;
+    size_t bytes_taps = 0;
+    size_t sel_bytes = 0;
+    size_t host_mapped_bytes = 0;
+    size_t nc_deq_elems = 0;
+    int32_t tree_parent_2 = 0;
+    int32_t tree_pos_2 = 0;
+    uint16_t tree_mask_2 = 0;
+};
+#endif
+
 class GlimmerEngine {
 public:
     explicit GlimmerEngine(const GlimmerExecutionPlan& plan);
@@ -130,6 +166,32 @@ public:
 
     // Run one lockstep decode step across active batch slots (sub-batched to the active decode tile width).
     void batch_decode_step(const std::vector<BatchStepSlot>& slots, std::vector<int32_t>& out_next);
+
+#ifndef STRATA_USE_HIP
+    // Typed public diagnostics and test hooks (keeps unit tests free of private-member probes).
+    GlimmerEngineDiagnostics diagnostics(int dev = 0) const;
+    std::vector<int32_t> slot_cached_prompt(int slot) const;
+    bool slot_kv_corrupted(int slot) const;
+    bool is_graph_ready(int bucket_width, int dev = 0) const;
+    void forward_target_for_test(const int32_t* token_ids, int T, int pos0,
+                                 bool compute_logits, bool capture_taps, bool allow_graph);
+    std::vector<float> read_logits_for_test(int vocab_size) const;
+    std::vector<int32_t> draft_propose_for_test(int32_t anchor_id, int df_pos);
+    void set_eos_id_for_test(int32_t eos_id);
+    bool will_consume_q8_1_for_test(int ggml_type, int K, int N, const void* ptr, int T) const;
+    void project_for_test(int ggml_type, const void* d_ptr, int K, int N, size_t bytes,
+                          const float* x_f32, float* y_f32, int T, bool reuse_q8_1,
+                          bool* out_q8_1_valid = nullptr, bool* out_nc_img_valid = nullptr,
+                          int* out_x_f16_fmt = nullptr);
+    void verify_shared_act_disjoint_for_test() const;
+    void set_nc_deq_elems_for_test(size_t elems);
+    void* q8_1_buf_for_test() const;
+    void* stream_for_test() const;
+    void mark_q8_1_valid_for_test(int T);
+    void verify_taps_bf16_compact_for_test() const;
+    static void compute_swa_ring_caps_for_test(int max_ctx, int sw_win, int max_write_t,
+                                               int& out_alloc_cap, int& out_ring_cap, bool tight);
+#endif
 
 private:
     struct Impl;

@@ -20,9 +20,7 @@
 #include <vector>
 #include "../glimmer_vision.hpp"
 #include "../glimmer_model.hpp"
-#define private public
 #include "../glimmer_engine.hpp"
-#undef private
 #include "../glimmer_engine.cu"
 
 #include <cuda_bf16.h>
@@ -88,52 +86,41 @@ static long long current_pid() {
 #endif
 }
 
-static void set_env_var(const char* name, const char* value) {
-#ifdef _WIN32
-    const errno_t rc = _putenv_s(name, value ? value : "");
-    CHECK_EQ(rc, 0, std::string("_putenv_s failed for ") + name);
-#else
-    const int rc = ::setenv(name, value ? value : "", 1);
-    CHECK_EQ(rc, 0, std::string("setenv failed for ") + name);
-#endif
+static GlimmerExecutionPlan make_test_plan(const std::string& target_gguf,
+                                           const std::string& draft_gguf,
+                                           int max_context,
+                                           KvMode kv_mode,
+                                           const GlimmerRuntimeFlags& flags = {},
+                                           bool elastic = false,
+                                           int kv_init_tokens = 0,
+                                           int max_batch = 1) {
+    GlimmerLaunchConfig cfg;
+    cfg.target_gguf = target_gguf;
+    cfg.draft_gguf = draft_gguf;
+    cfg.gpus = 1;
+    cfg.max_context = max_context;
+    cfg.kv_mode = kv_mode;
+    cfg.elastic = elastic;
+    cfg.kv_init_tokens = (kv_init_tokens > 0) ? kv_init_tokens : max_context;
+    cfg.mmproj_keep_ram = true;
+    cfg.image_cache_mib = 0;
+    cfg.image_cache_disk_mib = 0;
+    cfg.image_cache_disk_days = 0;
+    cfg.max_batch = max_batch;
+    return build_cuda_execution_plan(cfg, flags);
 }
 
-static void unset_env_var(const char* name) {
-#ifdef _WIN32
-    const errno_t rc = _putenv_s(name, "");
-    CHECK_EQ(rc, 0, std::string("_putenv_s unset failed for ") + name);
-#else
-    const int rc = ::unsetenv(name);
-    CHECK_EQ(rc, 0, std::string("unsetenv failed for ") + name);
-#endif
+static GlimmerEngine make_test_engine(const std::string& target_gguf,
+                                      const std::string& draft_gguf = "",
+                                      int max_context = 256,
+                                      KvMode kv_mode = KvMode::Fp16,
+                                      const GlimmerRuntimeFlags& flags = {},
+                                      bool elastic = false,
+                                      int kv_init_tokens = 0,
+                                      int max_batch = 1) {
+    return GlimmerEngine(make_test_plan(target_gguf, draft_gguf, max_context, kv_mode,
+                                        flags, elastic, kv_init_tokens, max_batch));
 }
-
-static bool unset_env_var_nothrow(const char* name) {
-#ifdef _WIN32
-    return _putenv_s(name, "") == 0;
-#else
-    return ::unsetenv(name) == 0;
-#endif
-}
-
-struct EnvRestore {
-    const char* name;
-    bool had = false;
-    std::string val;
-    explicit EnvRestore(const char* n) : name(n) {
-        if (const char* v = std::getenv(n)) {
-            had = true;
-            val = v;
-        }
-    }
-    ~EnvRestore() {
-        if (had) {
-            try { set_env_var(name, val.c_str()); } catch (...) {}
-        } else {
-            unset_env_var_nothrow(name);
-        }
-    }
-};
 
 static void check_all_finite(const std::vector<float>& v, const char* label) {
     for (size_t i = 0; i < v.size(); ++i) {
@@ -1013,8 +1000,8 @@ static void test_swa_causal_leak_and_wraparound(const TempDir& tmp) {
     greedy.temperature = 0.0f;
 
     for (KvMode mode : {KvMode::Fp16, KvMode::Q8_0, KvMode::Q5_0, KvMode::Q4_0}) {
-        GlimmerEngine eng_batch(gguf_path.string(), "", 1, 256, mode);
-        GlimmerEngine eng_step(gguf_path.string(), "", 1, 256, mode);
+        GlimmerEngine eng_batch = make_test_engine(gguf_path.string(), "", 256, mode);
+        GlimmerEngine eng_step = make_test_engine(gguf_path.string(), "", 256, mode);
         RunStats st_batch{}, st_step{};
         const auto out_batch = eng_batch.generate(prompt, 8, greedy, false, st_batch);
 
@@ -1043,10 +1030,10 @@ static void test_swa_causal_leak_and_wraparound(const TempDir& tmp) {
         const auto pf = tmp.path / "target_sw_full.gguf";
         write_synthetic_target_gguf(p0, sw0_spec);
         write_synthetic_target_gguf(pf, full_spec);
-        GlimmerEngine eng0(p0.string(), "", 1, 256, KvMode::Fp16);
-        GlimmerEngine engf(pf.string(), "", 1, 256, KvMode::Fp16);
-        CHECK_EQ(eng0.impl_->target_sw_win, 0, "sw_win == 0 must normalize target_sw_win to 0");
-        CHECK_EQ(eng0.impl_->target_swa_ring_cap, 0, "sw_win == 0 must disable ring wraparound");
+        GlimmerEngine eng0 = make_test_engine(p0.string(), "", 256, KvMode::Fp16);
+        GlimmerEngine engf = make_test_engine(pf.string(), "", 256, KvMode::Fp16);
+        CHECK_EQ(eng0.diagnostics().target_sw_win, 0, "sw_win == 0 must normalize target_sw_win to 0");
+        CHECK_EQ(eng0.diagnostics().target_swa_ring_cap, 0, "sw_win == 0 must disable ring wraparound");
         RunStats st0{}, stf{};
         const auto out0 = eng0.generate(prompt, 4, greedy, false, st0);
         const auto outf = engf.generate(prompt, 4, greedy, false, stf);
@@ -1060,7 +1047,7 @@ static void test_swa_causal_leak_and_wraparound(const TempDir& tmp) {
         write_synthetic_target_gguf(p, sw_spec);
         bool threw = false;
         try {
-            GlimmerEngine eng(p.string(), "", 1, 256, KvMode::Fp16);
+            GlimmerEngine eng = make_test_engine(p.string(), "", 256, KvMode::Fp16);
         } catch (const std::exception& e) {
             threw = (std::string(e.what()).find("non-negative target sliding_window") != std::string::npos);
         }
@@ -1089,7 +1076,7 @@ static void test_prefix_eviction_and_loader(const TempDir& tmp) {
         const auto p = tmp.path / "target_evict.gguf";
         write_synthetic_target_gguf(p, spec);
 
-        GlimmerEngine eng(p.string(), "", 1, 2560, KvMode::Fp16);
+        GlimmerEngine eng = make_test_engine(p.string(), "", 2560, KvMode::Fp16);
         SampleOptions greedy;
         greedy.temperature = 0.0f;
 
@@ -1106,7 +1093,7 @@ static void test_prefix_eviction_and_loader(const TempDir& tmp) {
         CHECK_TRUE(st2.cached_tokens > 0, "Prefix reuse within window must have cached_tokens > 0");
 
         // Fresh reference for turn2.
-        GlimmerEngine eng_ref(p.string(), "", 1, 2560, KvMode::Fp16);
+        GlimmerEngine eng_ref = make_test_engine(p.string(), "", 2560, KvMode::Fp16);
         const auto out_fresh = eng_ref.generate(turn2, 4, greedy, false, st_fresh);
         CHECK_TRUE(out_reuse == out_fresh, "Prefix reuse tokens must match fresh prefill");
 
@@ -1148,7 +1135,7 @@ static void test_prefix_eviction_and_loader(const TempDir& tmp) {
     write_synthetic_draft_gguf(dft_path, ds);
 
     {
-        GlimmerEngine eng(tgt_path.string(), dft_path.string(), 1, 2560, KvMode::Fp16);
+        GlimmerEngine eng = make_test_engine(tgt_path.string(), dft_path.string(), 2560, KvMode::Fp16);
         CHECK_TRUE(eng.draft_config().enabled, "Draft engine must be enabled");
         CHECK_EQ(eng.draft_config().selector_rank, 65, "Draft selector_rank must be 65");
 
@@ -1218,7 +1205,7 @@ static void test_prefix_eviction_and_loader(const TempDir& tmp) {
         bad.embd_w_override = 32;
         const auto p = tmp.path / "bad_embd_w.gguf";
         write_synthetic_target_gguf(p, bad);
-        expect_throw([&]() { GlimmerEngine e(p.string(), "", 1, 64, KvMode::Fp16); },
+        expect_throw([&]() { (void)make_test_engine(p.string(), "", 64, KvMode::Fp16); },
                      "token_embd.weight", "mismatched token_embd width");
     }
     // C2: rank-3 token_embd rejected; rank-4 with trailing unit dims {64,64,1,1} accepted.
@@ -1234,7 +1221,7 @@ static void test_prefix_eviction_and_loader(const TempDir& tmp) {
         bad.rank3_embd = true;
         const auto p = tmp.path / "bad_embd_rank3.gguf";
         write_synthetic_target_gguf(p, bad);
-        expect_throw([&]() { GlimmerEngine e(p.string(), "", 1, 64, KvMode::Fp16); },
+        expect_throw([&]() { (void)make_test_engine(p.string(), "", 64, KvMode::Fp16); },
                      "2D matrix", "rank-3 token_embd");
     }
     {
@@ -1251,7 +1238,7 @@ static void test_prefix_eviction_and_loader(const TempDir& tmp) {
         good4.rank4_unit_embd = true;
         const auto p = tmp.path / "good_embd_rank4_unit.gguf";
         write_synthetic_target_gguf(p, good4);
-        GlimmerEngine eng(p.string(), "", 1, 64, KvMode::Fp16);
+        GlimmerEngine eng = make_test_engine(p.string(), "", 64, KvMode::Fp16);
         SampleOptions greedy;
         greedy.temperature = 0.0f;
         RunStats st{};
@@ -1265,7 +1252,7 @@ static void test_prefix_eviction_and_loader(const TempDir& tmp) {
         f16_d.sel_pred_type = 1; // F16 -> BF16
         const auto p = tmp.path / "good_draft_pred_f16.gguf";
         write_synthetic_draft_gguf(p, f16_d);
-        GlimmerEngine e(tgt_path.string(), p.string(), 1, 256, KvMode::Fp16);
+        GlimmerEngine e = make_test_engine(tgt_path.string(), p.string(), 256, KvMode::Fp16);
         (void)e;
     }
     {
@@ -1273,7 +1260,7 @@ static void test_prefix_eviction_and_loader(const TempDir& tmp) {
         f16_d.sel_succ_type = 1; // F16 -> BF16
         const auto p = tmp.path / "good_draft_succ_f16.gguf";
         write_synthetic_draft_gguf(p, f16_d);
-        GlimmerEngine e(tgt_path.string(), p.string(), 1, 256, KvMode::Fp16);
+        GlimmerEngine e = make_test_engine(tgt_path.string(), p.string(), 256, KvMode::Fp16);
         (void)e;
     }
 
@@ -1291,7 +1278,7 @@ static void test_prefix_eviction_and_loader(const TempDir& tmp) {
         wq.mat_type = 1;
         const auto p = tmp.path / "target_wide_q.gguf";
         write_synthetic_target_gguf(p, wq);
-        GlimmerEngine eng(p.string(), "", 1, 128, KvMode::Fp16);
+        GlimmerEngine eng = make_test_engine(p.string(), "", 128, KvMode::Fp16);
         SampleOptions greedy;
         greedy.temperature = 0.0f;
         RunStats st{};
@@ -2071,7 +2058,7 @@ static void test_kernel_cpu_reference_parity(const TempDir& tmp, const cudaDevic
         }
     }
 
-    // 6f. GLIMMER_NO_TC16=1 and ActBufFormat transitions via GlimmerEngine::Impl::project_inner.
+    // 6f. no_tc16=true and ActBufFormat transitions via public projection test hook.
     {
         SynthTargetSpec spec;
         spec.n_layers = 2;
@@ -2090,27 +2077,27 @@ static void test_kernel_cpu_reference_parity(const TempDir& tmp, const cudaDevic
         SampleOptions greedy;
         greedy.temperature = 0.0f;
         RunStats st0{}, st1{};
-        EnvRestore r_no_tc16("GLIMMER_NO_TC16");
-        unset_env_var("GLIMMER_NO_TC16");
+        GlimmerRuntimeFlags f_on;
+        f_on.no_tc16 = false;
         std::vector<int32_t> out_tc16_on;
         {
-            GlimmerEngine eng(p.string(), "", 1, 128, KvMode::Fp16);
+            GlimmerEngine eng = make_test_engine(p.string(), "", 128, KvMode::Fp16, f_on);
+            const auto d0 = eng.diagnostics();
             if (has_tc16) {
-                CHECK_TRUE(!eng.impl_->disable_tc16, "disable_tc16 must be false when GLIMMER_NO_TC16 unset");
-                CHECK_TRUE(eng.impl_->allow_tc16(eng.impl_->ws[0]),
-                           "allow_tc16() must be true on sm_80+ when GLIMMER_NO_TC16 unset");
+                CHECK_TRUE(!d0.disable_tc16, "disable_tc16 must be false when no_tc16=false");
+                CHECK_TRUE(d0.allow_tc16, "allow_tc16 must be true on sm_80+ when no_tc16=false");
             }
             out_tc16_on = eng.generate(prompt, 4, greedy, false, st0);
         }
-        set_env_var("GLIMMER_NO_TC16", "1");
+        GlimmerRuntimeFlags f_off;
+        f_off.no_tc16 = true;
         {
-            GlimmerEngine::Impl impl(p.string(), "", 1, 128, KvMode::Fp16,
-                                     false, 128, "", true, 0, "", 0, 0, 0);
-            CHECK_TRUE(impl.disable_tc16, "GLIMMER_NO_TC16=1 must set disable_tc16");
-            CHECK_TRUE(!impl.allow_tc16(impl.ws[0]), "GLIMMER_NO_TC16=1 must disable allow_tc16()");
+            GlimmerEngine eng_off = make_test_engine(p.string(), "", 128, KvMode::Fp16, f_off);
+            const auto d_off = eng_off.diagnostics();
+            CHECK_TRUE(d_off.disable_tc16, "no_tc16=true must set disable_tc16");
+            CHECK_TRUE(!d_off.allow_tc16, "no_tc16=true must disable allow_tc16");
 
             // ActBufFormat transitions: F16 -> BF16 -> F32 -> Q4_K(T=32, FP8/BF16) -> F16 -> Q4_K(T=8, Invalid).
-            auto& w = impl.ws[0];
             constexpr int K = 256, N = 64;
             std::vector<float> h_x32(32 * K);
             for (float& v : h_x32) v = rng.uniform(-0.5f, 0.5f);
@@ -2144,48 +2131,43 @@ static void test_kernel_cpu_reference_parity(const TempDir& tmp, const cudaDevic
             const GpuMatrix m_f32 = make_gpu_mat(0, b_f32, db_f32);
             const GpuMatrix m_q4k = make_gpu_mat(12, b_q4k, db_q4k);
 
-            impl.project_inner(w, m_f16, d_x.ptr, d_y.ptr, 8, false);
-            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
-            CHECK_TRUE(w.x_f16_fmt == ActBufFormat::Fp16, "Expected ActBufFormat::Fp16");
+            bool q8v = false, ncv = false;
+            int fmt = 0;
+            eng_off.project_for_test(m_f16.ggml_type, m_f16.d_ptr, K, N, m_f16.bytes, d_x.ptr, d_y.ptr, 8, false, &q8v, &ncv, &fmt);
+            CHECK_TRUE(fmt == static_cast<int>(ActBufFormat::Fp16), "Expected ActBufFormat::Fp16");
             check_matmul_parity(f_f16, h_x32, d_y.download(), 8, N, K, 1e-2, 5e-3, "ActBufFormat F16");
 
-            impl.project_inner(w, m_bf16, d_x.ptr, d_y.ptr, 8, false);
-            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
-            CHECK_TRUE(w.x_f16_fmt == ActBufFormat::Bf16, "Expected ActBufFormat::Bf16");
+            eng_off.project_for_test(m_bf16.ggml_type, m_bf16.d_ptr, K, N, m_bf16.bytes, d_x.ptr, d_y.ptr, 8, false, &q8v, &ncv, &fmt);
+            CHECK_TRUE(fmt == static_cast<int>(ActBufFormat::Bf16), "Expected ActBufFormat::Bf16");
             check_matmul_parity(f_bf16, h_x32, d_y.download(), 8, N, K, 5e-2, 2e-2, "ActBufFormat BF16");
 
-            impl.project_inner(w, m_f32, d_x.ptr, d_y.ptr, 8, false);
-            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
-            CHECK_TRUE(w.x_f16_fmt == ActBufFormat::Invalid, "Expected ActBufFormat::Invalid after F32");
+            eng_off.project_for_test(m_f32.ggml_type, m_f32.d_ptr, K, N, m_f32.bytes, d_x.ptr, d_y.ptr, 8, false, &q8v, &ncv, &fmt);
+            CHECK_TRUE(fmt == static_cast<int>(ActBufFormat::Invalid), "Expected ActBufFormat::Invalid after F32");
             check_matmul_parity(f_f32, h_x32, d_y.download(), 8, N, K, 1e-4, 1e-5, "ActBufFormat F32");
 
-            impl.project_inner(w, m_q4k, d_x.ptr, d_y.ptr, 32, false);
-            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
-            if (impl.allow_sm61_dp4a(w)) {
-                CHECK_TRUE(w.x_f16_fmt == ActBufFormat::Invalid && w.q8_1_valid,
+            eng_off.project_for_test(m_q4k.ggml_type, m_q4k.d_ptr, K, N, m_q4k.bytes, d_x.ptr, d_y.ptr, 32, false, &q8v, &ncv, &fmt);
+            if (d_off.allow_sm61_dp4a) {
+                CHECK_TRUE(fmt == static_cast<int>(ActBufFormat::Invalid) && q8v,
                            "Expected ActBufFormat::Invalid and q8_1_valid after Q4_K T=32 (SM61 DP4A)");
             } else {
-                CHECK_TRUE(w.x_f16_fmt == ActBufFormat::Fp8 || w.x_f16_fmt == ActBufFormat::Bf16,
+                CHECK_TRUE(fmt == static_cast<int>(ActBufFormat::Fp8) || fmt == static_cast<int>(ActBufFormat::Bf16),
                            "Expected ActBufFormat::Fp8 or Bf16 after Q4_K T=32");
             }
             check_matmul_parity(f_q4k, h_x32, d_y.download(), 32, N, K, 0.6, 0.12, "ActBufFormat Q4_K T=32");
 
-            impl.project_inner(w, m_f16, d_x.ptr, d_y.ptr, 8, false);
-            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
-            CHECK_TRUE(w.x_f16_fmt == ActBufFormat::Fp16, "Expected ActBufFormat::Fp16 transition back");
+            eng_off.project_for_test(m_f16.ggml_type, m_f16.d_ptr, K, N, m_f16.bytes, d_x.ptr, d_y.ptr, 8, false, &q8v, &ncv, &fmt);
+            CHECK_TRUE(fmt == static_cast<int>(ActBufFormat::Fp16), "Expected ActBufFormat::Fp16 transition back");
             check_matmul_parity(f_f16, h_x32, d_y.download(), 8, N, K, 1e-2, 5e-3, "ActBufFormat F16 return");
 
-            impl.project_inner(w, m_q4k, d_x.ptr, d_y.ptr, 8, false);
-            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
-            CHECK_TRUE(w.x_f16_fmt == ActBufFormat::Invalid, "Expected Invalid after Q4_K T=8 (NO_TC16)");
-            CHECK_TRUE(w.q8_1_valid, "Expected q8_1_valid after Q4_K T=8 native fallback");
+            eng_off.project_for_test(m_q4k.ggml_type, m_q4k.d_ptr, K, N, m_q4k.bytes, d_x.ptr, d_y.ptr, 8, false, &q8v, &ncv, &fmt);
+            CHECK_TRUE(fmt == static_cast<int>(ActBufFormat::Invalid), "Expected Invalid after Q4_K T=8 (NO_TC16)");
+            CHECK_TRUE(q8v, "Expected q8_1_valid after Q4_K T=8 native fallback");
             check_matmul_parity(f_q4k, h_x32, d_y.download(), 8, N, K, 0.25, 0.04, "NO_TC16 Q4_K T=8");
 
-            GlimmerEngine eng_off(p.string(), "", 1, 128, KvMode::Fp16);
             const auto out_tc16_off = eng_off.generate(prompt, 4, greedy, false, st1);
-            CHECK_EQ(out_tc16_off.size(), out_tc16_on.size(), "GLIMMER_NO_TC16=1 output len mismatch");
+            CHECK_EQ(out_tc16_off.size(), out_tc16_on.size(), "no_tc16=true output len mismatch");
             CHECK_TRUE(out_tc16_off == out_tc16_on,
-                       "GLIMMER_NO_TC16=1 greedy output must match TC16-enabled path");
+                       "no_tc16=true greedy output must match TC16-enabled path");
         }
     }
 
@@ -2361,26 +2343,8 @@ static void test_shared_act_non_aliasing_and_coherency(const TempDir& tmp) {
     const auto p = tmp.path / "target_shared_act.gguf";
     write_synthetic_target_gguf(p, spec);
 
-    GlimmerEngine::Impl impl(p.string(), "", 1, 128, KvMode::Fp16,
-                             false, 128, "", true, 0, "", 0, 0, 0);
-    auto& w = impl.ws[0];
-    const size_t q8_blocks = static_cast<size_t>(impl.kMaxChunk) * ((static_cast<size_t>(impl.max_k) + 31u) / 32u);
-    const size_t act_scratch = std::max({
-        q8_blocks * 36u,
-        static_cast<size_t>(impl.kMaxChunk) * impl.max_k * sizeof(__half)});
-    const size_t nc_img_bytes = 6u * strata::nemochonk::nc_act_img_col_bytes(impl.max_k);
-    const uintptr_t act_lo = reinterpret_cast<uintptr_t>(w.q8_1);
-    const uintptr_t act_hi = act_lo + act_scratch;
-    const uintptr_t img_lo = reinterpret_cast<uintptr_t>(w.nc_act_img);
-    const uintptr_t img_hi = img_lo + nc_img_bytes;
-    CHECK_TRUE(w.nc_act_img != nullptr && w.x_f16 != nullptr && w.q8_1 != nullptr,
-               "workspace activation buffers must be allocated");
-    CHECK_TRUE(reinterpret_cast<void*>(w.nc_act_img) != reinterpret_cast<void*>(w.x_f16),
-               "w.nc_act_img must not alias w.x_f16");
-    CHECK_TRUE(reinterpret_cast<void*>(w.nc_act_img) != w.q8_1,
-               "w.nc_act_img must not alias w.q8_1");
-    CHECK_TRUE(img_hi <= act_lo || act_hi <= img_lo,
-               "w.nc_act_img byte range must be disjoint from shared_act");
+    GlimmerEngine eng = make_test_engine(p.string(), "", 128, KvMode::Fp16);
+    eng.verify_shared_act_disjoint_for_test();
 
     SplitMix64 rng(0xABCD1234ULL);
     constexpr int K = 256, N = 64;
@@ -2415,86 +2379,70 @@ static void test_shared_act_non_aliasing_and_coherency(const TempDir& tmp) {
     DeviceBuf<float> d_x(32 * K), d_y(32 * N);
     d_x.upload(h_x32);
 
-    const size_t saved_deq_elems = impl.ws[0].nc_deq_elems;
-    std::unique_ptr<GlimmerEngine::Impl> impl_off_holder;
-    {
-        EnvRestore r_no_tc16("GLIMMER_NO_TC16");
-        set_env_var("GLIMMER_NO_TC16", "1");
-        impl_off_holder = std::make_unique<GlimmerEngine::Impl>(
-            p.string(), "", 1, 128, KvMode::Fp16, false, 128, "", true, 0, "", 0, 0, 0);
-    }
-    auto& impl_off = *impl_off_holder;
-    auto& w_off = impl_off.ws[0];
-    const size_t saved_off_deq_elems = w_off.nc_deq_elems;
+    GlimmerRuntimeFlags f_off;
+    f_off.no_tc16 = true;
+    GlimmerEngine eng_off = make_test_engine(p.string(), "", 128, KvMode::Fp16, f_off);
+    const size_t saved_off_deq_elems = eng_off.diagnostics().nc_deq_elems;
 
+    bool q8v = false, ncv = false;
+    int fmt = 0;
     // Exercise Q4_0, Q4_1, and Q2_K across T=1, 6, 32 (including DP4A 6-row loop at T=32).
     for (int T : {1, 6, 32}) {
         d_y.poison_nan();
-        impl.project_inner(w, m_q4_0, d_x.ptr, d_y.ptr, T, false);
-        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+        eng.project_for_test(m_q4_0.ggml_type, m_q4_0.d_ptr, K, N, m_q4_0.bytes, d_x.ptr, d_y.ptr, T, false, &q8v, &ncv, &fmt);
         if (T > 6) {
-            CHECK_TRUE(!w.nc_img_valid, "T>6 DP4A must leave w.nc_img_valid false");
-            CHECK_TRUE(w.x_f16_fmt == ActBufFormat::Bf16, "T=32 Q4_0 DP4A must set Bf16");
-            CHECK_TRUE(!w.q8_1_valid, "T=32 Q4_0 DP4A must invalidate q8_1");
+            CHECK_TRUE(!ncv, "T>6 DP4A must leave nc_img_valid false");
+            CHECK_TRUE(fmt == static_cast<int>(ActBufFormat::Bf16), "T=32 Q4_0 DP4A must set Bf16");
+            CHECK_TRUE(!q8v, "T=32 Q4_0 DP4A must invalidate q8_1");
         }
         check_matmul_parity(f_q4_0, h_x32, d_y.download(), T, N, K, 0.35, 0.05,
                             (std::string("Q4_0 T=") + std::to_string(T)).c_str());
 
         d_y.poison_nan();
-        impl.project_inner(w, m_q4_1, d_x.ptr, d_y.ptr, T, false);
-        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
-        CHECK_TRUE(w.x_f16_fmt == ActBufFormat::Bf16, "Q4_1 DP4A must hold Bf16");
-        CHECK_TRUE(!w.q8_1_valid, "Q4_1 DP4A must invalidate q8_1");
-        CHECK_TRUE(T <= 6 ? w.nc_img_valid : !w.nc_img_valid, "Q4_1 nc_img_valid mismatch");
+        eng.project_for_test(m_q4_1.ggml_type, m_q4_1.d_ptr, K, N, m_q4_1.bytes, d_x.ptr, d_y.ptr, T, false, &q8v, &ncv, &fmt);
+        CHECK_TRUE(fmt == static_cast<int>(ActBufFormat::Bf16), "Q4_1 DP4A must hold Bf16");
+        CHECK_TRUE(!q8v, "Q4_1 DP4A must invalidate q8_1");
+        CHECK_TRUE(T <= 6 ? ncv : !ncv, "Q4_1 nc_img_valid mismatch");
         check_matmul_parity(f_q4_1, h_x32, d_y.download(), T, N, K, 0.35, 0.05,
                             (std::string("Q4_1 T=") + std::to_string(T)).c_str());
 
-        // Force Q2_K down the DP4A path at all T (NO_TC16 + deq_elems=0 for T=32).
-        if (T > 16) w_off.nc_deq_elems = 0;
+        if (T > 16) eng_off.set_nc_deq_elems_for_test(0);
         d_y.poison_nan();
-        impl_off.project_inner(w_off, m_q2k, d_x.ptr, d_y.ptr, T, false);
-        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w_off.stream));
-        w_off.nc_deq_elems = saved_off_deq_elems;
-        CHECK_TRUE(w_off.x_f16_fmt == ActBufFormat::Bf16, "Q2_K DP4A must hold Bf16");
-        CHECK_TRUE(!w_off.q8_1_valid, "Q2_K DP4A must invalidate q8_1");
+        eng_off.project_for_test(m_q2k.ggml_type, m_q2k.d_ptr, K, N, m_q2k.bytes, d_x.ptr, d_y.ptr, T, false, &q8v, &ncv, &fmt);
+        eng_off.set_nc_deq_elems_for_test(saved_off_deq_elems);
+        CHECK_TRUE(fmt == static_cast<int>(ActBufFormat::Bf16), "Q2_K DP4A must hold Bf16");
+        CHECK_TRUE(!q8v, "Q2_K DP4A must invalidate q8_1");
         check_matmul_parity(f_q2k, h_x32, d_y.download(), T, N, K, 0.35, 0.05,
                             (std::string("Q2_K DP4A T=") + std::to_string(T)).c_str());
     }
-    (void)saved_deq_elems;
 
     // Mixed-quant sibling coherency with reuse_q8_1 = true at T=6.
-    impl_off.project_inner(w_off, m_q4_0, d_x.ptr, d_y.ptr, 6, false);
-    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w_off.stream));
-    CHECK_TRUE(w_off.q8_1_valid && w_off.x_f16_fmt == ActBufFormat::Invalid, "Q4_0 T=6 must populate q8_1 and invalidate x_f16");
+    eng_off.project_for_test(m_q4_0.ggml_type, m_q4_0.d_ptr, K, N, m_q4_0.bytes, d_x.ptr, d_y.ptr, 6, false, &q8v, &ncv, &fmt);
+    CHECK_TRUE(q8v && fmt == static_cast<int>(ActBufFormat::Invalid), "Q4_0 T=6 must populate q8_1 and invalidate x_f16");
     check_matmul_parity(f_q4_0, h_x32, d_y.download(), 6, N, K, 0.35, 0.05, "sibling Q4_0 T=6");
 
-    impl_off.project_inner(w_off, m_q4_1, d_x.ptr, d_y.ptr, 6, true);
-    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w_off.stream));
-    CHECK_TRUE(w_off.x_f16_fmt == ActBufFormat::Bf16 && !w_off.q8_1_valid && w_off.nc_img_valid,
+    eng_off.project_for_test(m_q4_1.ggml_type, m_q4_1.d_ptr, K, N, m_q4_1.bytes, d_x.ptr, d_y.ptr, 6, true, &q8v, &ncv, &fmt);
+    CHECK_TRUE(fmt == static_cast<int>(ActBufFormat::Bf16) && !q8v && ncv,
                "sibling Q4_1 must invalidate q8_1 and set Bf16 + nc_img_valid");
     check_matmul_parity(f_q4_1, h_x32, d_y.download(), 6, N, K, 0.35, 0.05, "sibling Q4_1 T=6");
 
-    impl_off.project_inner(w_off, m_q2k, d_x.ptr, d_y.ptr, 6, true);
-    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w_off.stream));
-    CHECK_TRUE(w_off.x_f16_fmt == ActBufFormat::Bf16 && !w_off.q8_1_valid && w_off.nc_img_valid,
+    eng_off.project_for_test(m_q2k.ggml_type, m_q2k.d_ptr, K, N, m_q2k.bytes, d_x.ptr, d_y.ptr, 6, true, &q8v, &ncv, &fmt);
+    CHECK_TRUE(fmt == static_cast<int>(ActBufFormat::Bf16) && !q8v && ncv,
                "sibling Q2_K reuse must preserve Bf16 + nc_img_valid");
     check_matmul_parity(f_q2k, h_x32, d_y.download(), 6, N, K, 0.35, 0.05, "sibling Q2_K T=6");
 
-    impl_off.project_inner(w_off, m_q4k, d_x.ptr, d_y.ptr, 6, true);
-    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w_off.stream));
-    CHECK_TRUE(w_off.q8_1_valid && w_off.x_f16_fmt == ActBufFormat::Invalid,
+    eng_off.project_for_test(m_q4k.ggml_type, m_q4k.d_ptr, K, N, m_q4k.bytes, d_x.ptr, d_y.ptr, 6, true, &q8v, &ncv, &fmt);
+    CHECK_TRUE(q8v && fmt == static_cast<int>(ActBufFormat::Invalid),
                "sibling Q4_K must populate q8_1 and invalidate x_f16");
     check_matmul_parity(f_q4k, h_x32, d_y.download(), 6, N, K, 0.35, 0.05, "sibling Q4_K T=6");
 
-    impl_off.project_inner(w_off, m_q4_1, d_x.ptr, d_y.ptr, 6, true);
-    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w_off.stream));
-    CHECK_TRUE(!w_off.q8_1_valid && w_off.x_f16_fmt == ActBufFormat::Bf16,
+    eng_off.project_for_test(m_q4_1.ggml_type, m_q4_1.d_ptr, K, N, m_q4_1.bytes, d_x.ptr, d_y.ptr, 6, true, &q8v, &ncv, &fmt);
+    CHECK_TRUE(!q8v && fmt == static_cast<int>(ActBufFormat::Bf16),
                "sibling Q4_1 after Q4_K must re-write Bf16 and invalidate q8_1");
     check_matmul_parity(f_q4_1, h_x32, d_y.download(), 6, N, K, 0.35, 0.05, "sibling Q4_1 after Q4_K");
 
-    impl_off.project_inner(w_off, m_f16, d_x.ptr, d_y.ptr, 6, true);
-    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w_off.stream));
-    CHECK_TRUE(!w_off.q8_1_valid && w_off.x_f16_fmt == ActBufFormat::Fp16,
+    eng_off.project_for_test(m_f16.ggml_type, m_f16.d_ptr, K, N, m_f16.bytes, d_x.ptr, d_y.ptr, 6, true, &q8v, &ncv, &fmt);
+    CHECK_TRUE(!q8v && fmt == static_cast<int>(ActBufFormat::Fp16),
                "sibling F16 must invalidate q8_1 and set Fp16");
     check_matmul_parity(f_f16, h_x32, d_y.download(), 6, N, K, 0.02, 0.005, "sibling F16 T=6");
 
@@ -2515,8 +2463,7 @@ static void test_will_consume_q8_1_and_epilogue_parity(const TempDir& tmp, const
     const auto p = tmp.path / "target_epilogue.gguf";
     write_synthetic_target_gguf(p, spec);
 
-    GlimmerEngine::Impl impl(p.string(), "", 1, 128, KvMode::Fp16,
-                             false, 128, "", true, 0, "", 0, 0, 0);
+    GlimmerEngine eng = make_test_engine(p.string(), "", 128, KvMode::Fp16);
     const bool has_tc16 = (prop.major >= 8);
     constexpr int K = 256, N = 64;
 
@@ -2524,35 +2471,30 @@ static void test_will_consume_q8_1_and_epilogue_parity(const TempDir& tmp, const
     auto mk_dummy = [&](int gt, int k_val = 256, void* ptr = nullptr) {
         return GpuMatrix{ptr ? ptr : aligned_dummy, gt, k_val, N, 0, 0};
     };
-    std::unique_ptr<GlimmerEngine::Impl> impl_off_holder;
-    {
-        EnvRestore r_no_tc16("GLIMMER_NO_TC16");
-        set_env_var("GLIMMER_NO_TC16", "1");
-        impl_off_holder = std::make_unique<GlimmerEngine::Impl>(
-            p.string(), "", 1, 128, KvMode::Fp16, false, 128, "", true, 0, "", 0, 0, 0);
-    }
-    auto& impl_off = *impl_off_holder;
+    GlimmerRuntimeFlags f_off;
+    f_off.no_tc16 = true;
+    GlimmerEngine eng_off = make_test_engine(p.string(), "", 128, KvMode::Fp16, f_off);
 
     for (bool no_tc16 : {false, true}) {
-        auto& im = no_tc16 ? impl_off : impl;
-        auto& wi = im.ws[0];
+        auto& e = no_tc16 ? eng_off : eng;
         const bool tc16_on = has_tc16 && !no_tc16;
         for (int T : {1, 3, 4, 16}) {
-            CHECK_EQ(im.will_consume_q8_1(wi, mk_dummy(12), T), true, "Q4_K must consume Q8_1");
-            CHECK_EQ(im.will_consume_q8_1(wi, mk_dummy(8), T), true, "Q8_0 must consume Q8_1");
-            CHECK_EQ(im.will_consume_q8_1(wi, mk_dummy(10), T), (tc16_on && T >= 4), "Q2_K aligned will_consume_q8_1 mismatch");
-            CHECK_EQ(im.will_consume_q8_1(wi, mk_dummy(29), T), (tc16_on && T >= 4), "IQ1_M aligned will_consume_q8_1 mismatch");
-            CHECK_EQ(im.will_consume_q8_1(wi, mk_dummy(10, 224), T), false, "Q2_K unaligned K must not claim Q8_1");
-            CHECK_EQ(im.will_consume_q8_1(wi, mk_dummy(29, 224), T), false, "IQ1_M unaligned K must not claim Q8_1");
-            CHECK_EQ(im.will_consume_q8_1(wi, mk_dummy(29, K, aligned_dummy + 1), T), false, "IQ1_M unaligned ptr must not claim Q8_1");
-            CHECK_EQ(im.will_consume_q8_1(wi, mk_dummy(20), T), false, "IQ4_NL must not claim Q8_1");
-            CHECK_EQ(im.will_consume_q8_1(wi, mk_dummy(3), T), false, "Q4_1 must not consume Q8_1");
-            CHECK_EQ(im.will_consume_q8_1(wi, mk_dummy(1), T), false, "F16 must not consume Q8_1");
-            CHECK_EQ(im.will_consume_q8_1(wi, mk_dummy(30), T), false, "BF16 must not consume Q8_1");
-            CHECK_EQ(im.will_consume_q8_1(wi, mk_dummy(0), T), false, "F32 must not consume Q8_1");
+            auto chk = [&](const GpuMatrix& m) { return e.will_consume_q8_1_for_test(m.ggml_type, m.n_in, m.n_out, m.d_ptr, T); };
+            CHECK_EQ(chk(mk_dummy(12)), true, "Q4_K must consume Q8_1");
+            CHECK_EQ(chk(mk_dummy(8)), true, "Q8_0 must consume Q8_1");
+            CHECK_EQ(chk(mk_dummy(10)), (tc16_on && T >= 4), "Q2_K aligned will_consume_q8_1 mismatch");
+            CHECK_EQ(chk(mk_dummy(29)), (tc16_on && T >= 4), "IQ1_M aligned will_consume_q8_1 mismatch");
+            CHECK_EQ(chk(mk_dummy(10, 224)), false, "Q2_K unaligned K must not claim Q8_1");
+            CHECK_EQ(chk(mk_dummy(29, 224)), false, "IQ1_M unaligned K must not claim Q8_1");
+            CHECK_EQ(chk(mk_dummy(29, K, aligned_dummy + 1)), false, "IQ1_M unaligned ptr must not claim Q8_1");
+            CHECK_EQ(chk(mk_dummy(20)), false, "IQ4_NL must not claim Q8_1");
+            CHECK_EQ(chk(mk_dummy(3)), false, "Q4_1 must not consume Q8_1");
+            CHECK_EQ(chk(mk_dummy(1)), false, "F16 must not consume Q8_1");
+            CHECK_EQ(chk(mk_dummy(30)), false, "BF16 must not consume Q8_1");
+            CHECK_EQ(chk(mk_dummy(0)), false, "F32 must not consume Q8_1");
         }
-        CHECK_EQ(im.will_consume_q8_1(wi, mk_dummy(12), 0), false, "T=0 must not consume Q8_1");
-        CHECK_EQ(im.will_consume_q8_1(wi, mk_dummy(12), 17), false, "T=17 must not consume Q8_1");
+        CHECK_EQ(e.will_consume_q8_1_for_test(12, K, N, aligned_dummy, 0), false, "T=0 must not consume Q8_1");
+        CHECK_EQ(e.will_consume_q8_1_for_test(12, K, N, aligned_dummy, 17), false, "T=17 must not consume Q8_1");
     }
 
     SplitMix64 rng(0x55AA33CCULL);
@@ -2599,57 +2541,50 @@ static void test_will_consume_q8_1_and_epilogue_parity(const TempDir& tmp, const
     DeviceBuf<float> d_a(16 * K), d_g(16 * K), d_u(16 * K), d_y0(16 * N), d_y1(16 * N);
 
     for (bool no_tc16 : {false, true}) {
-        auto& im = no_tc16 ? impl_off : impl;
-        auto& wi = im.ws[0];
+        auto& e = no_tc16 ? eng_off : eng;
+        cudaStream_t strm = static_cast<cudaStream_t>(e.stream_for_test());
+        auto* q8_ptr = reinterpret_cast<kern::Q81BlockRaw*>(e.q8_1_buf_for_test());
         for (int T : {1, 3, 4, 16}) {
             for (const auto& mc : cases) {
-                const bool fuse = im.will_consume_q8_1(wi, mc.m, T);
-                // Attn gate epilogue parity
+                const bool fuse = e.will_consume_q8_1_for_test(mc.m.ggml_type, mc.m.n_in, mc.m.n_out, mc.m.d_ptr, T);
                 d_a.upload(h_a);
                 d_g.upload(h_g);
                 d_y0.poison_nan();
                 d_y1.poison_nan();
-                kern::k_attn_gate<<<(T * K + 255) / 256, 256, 0, wi.stream>>>(d_a.ptr, d_g.ptr, T * K);
-                im.project_inner(wi, mc.m, d_a.ptr, d_y0.ptr, T, false);
+                kern::k_attn_gate<<<(T * K + 255) / 256, 256, 0, strm>>>(d_a.ptr, d_g.ptr, T * K);
+                e.project_for_test(mc.m.ggml_type, mc.m.d_ptr, K, N, mc.m.bytes, d_a.ptr, d_y0.ptr, T, false);
                 if (fuse) {
-                    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(wi.stream));
                     d_a.upload(h_a);
                     d_g.upload(h_g);
-                    kern::k_attn_gate_quant_q8_1<<<(T * K + 255) / 256, 256, 0, wi.stream>>>(
-                        d_a.ptr, d_g.ptr, reinterpret_cast<kern::Q81BlockRaw*>(wi.q8_1), T * K);
-                    wi.q8_1_valid = true; wi.nc_img_valid = false; wi.pf_q8_valid = false; wi.x_f16_fmt = ActBufFormat::Invalid;
-                    im.project_inner(wi, mc.m, d_a.ptr, d_y1.ptr, T, true);
-                    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(wi.stream));
+                    kern::k_attn_gate_quant_q8_1<<<(T * K + 255) / 256, 256, 0, strm>>>(
+                        d_a.ptr, d_g.ptr, q8_ptr, T * K);
+                    e.mark_q8_1_valid_for_test(T);
+                    e.project_for_test(mc.m.ggml_type, mc.m.d_ptr, K, N, mc.m.bytes, d_a.ptr, d_y1.ptr, T, true);
                     check_vec_parity(d_y0.download(), d_y1.download(), static_cast<size_t>(T) * N, 1e-4, 1e-5,
                                      (std::string("attn_gate fused vs unfused ") + mc.name + " T=" + std::to_string(T)).c_str());
                 } else {
-                    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(wi.stream));
                     std::vector<float> gated(static_cast<size_t>(T) * K);
                     for (int i = 0; i < T * K; ++i) gated[i] = h_a[i] / (1.0f + std::exp(-h_g[i]));
                     check_matmul_parity(*mc.ref, gated, d_y0.download(), T, N, K, mc.max_abs, mc.rmse,
                                         (std::string("attn_gate unfused ref ") + mc.name + " T=" + std::to_string(T)).c_str());
                 }
 
-                // SwiGLU epilogue parity (write_f32=false when fused)
                 d_g.upload(h_g);
                 d_u.upload(h_u);
                 d_y0.poison_nan();
                 d_y1.poison_nan();
-                kern::k_swiglu_inplace<<<(((T * K + 3) >> 2) + 255) / 256, 256, 0, wi.stream>>>(d_g.ptr, d_u.ptr, T * K);
-                im.project_inner(wi, mc.m, d_g.ptr, d_y0.ptr, T, false);
+                kern::k_swiglu_inplace<<<(((T * K + 3) >> 2) + 255) / 256, 256, 0, strm>>>(d_g.ptr, d_u.ptr, T * K);
+                e.project_for_test(mc.m.ggml_type, mc.m.d_ptr, K, N, mc.m.bytes, d_g.ptr, d_y0.ptr, T, false);
                 if (fuse) {
-                    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(wi.stream));
                     d_g.upload(h_g);
                     d_u.upload(h_u);
-                    kern::k_swiglu_quant_q8_1<<<(T * K + 255) / 256, 256, 0, wi.stream>>>(
-                        d_g.ptr, d_u.ptr, reinterpret_cast<kern::Q81BlockRaw*>(wi.q8_1), T * K, false);
-                    wi.q8_1_valid = true; wi.nc_img_valid = false; wi.pf_q8_valid = false; wi.x_f16_fmt = ActBufFormat::Invalid;
-                    im.project_inner(wi, mc.m, d_g.ptr, d_y1.ptr, T, true);
-                    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(wi.stream));
+                    kern::k_swiglu_quant_q8_1<<<(T * K + 255) / 256, 256, 0, strm>>>(
+                        d_g.ptr, d_u.ptr, q8_ptr, T * K, false);
+                    e.mark_q8_1_valid_for_test(T);
+                    e.project_for_test(mc.m.ggml_type, mc.m.d_ptr, K, N, mc.m.bytes, d_g.ptr, d_y1.ptr, T, true);
                     check_vec_parity(d_y0.download(), d_y1.download(), static_cast<size_t>(T) * N, 1e-4, 1e-5,
                                      (std::string("swiglu fused vs unfused ") + mc.name + " T=" + std::to_string(T)).c_str());
                 } else {
-                    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(wi.stream));
                     std::vector<float> sw(static_cast<size_t>(T) * K);
                     for (int i = 0; i < T * K; ++i) sw[i] = (h_g[i] / (1.0f + std::exp(-h_g[i]))) * h_u[i];
                     check_matmul_parity(*mc.ref, sw, d_y0.download(), T, N, K, mc.max_abs, mc.rmse,
@@ -2676,7 +2611,7 @@ static void test_shift_kv_slot_isolation_with_graph(const TempDir& tmp) {
     write_synthetic_target_gguf(p, spec);
 
     for (KvMode kvm : {KvMode::Fp16, KvMode::Q8_0}) {
-        GlimmerEngine eng(p.string(), "", 1, 64, kvm, false, 64, "", false, 0, "", 0, 0, 0, 2);
+        GlimmerEngine eng = make_test_engine(p.string(), "", 64, kvm, {}, false, 64, 2);
         CHECK_EQ(eng.max_batch(), 2, "GlimmerEngine max_batch must be 2");
         auto& im = *eng.impl_;
         auto& w = im.ws[0];
@@ -3695,18 +3630,6 @@ static void test_round3_perf_kernels(const cudaDeviceProp& prop) {
 // ============================================================================
 
 static void test_vram_diet_and_tiled_prefill(const TempDir& tmp, const cudaDeviceProp& prop) {
-    EnvRestore r_i8("GLIMMER_INT8_PREFILL");
-    EnvRestore r_sel("GLIMMER_SELECTOR_HOST");
-    EnvRestore r_taps("GLIMMER_TAPS_BF16");
-    EnvRestore r_lv("GLIMMER_LOW_VRAM");
-    EnvRestore r_deq("GLIMMER_NC_DEQ_MIB");
-
-    unset_env_var("GLIMMER_INT8_PREFILL");
-    set_env_var("GLIMMER_LOW_VRAM", "0");
-    set_env_var("GLIMMER_SELECTOR_HOST", "0");
-    set_env_var("GLIMMER_TAPS_BF16", "0");
-    unset_env_var("GLIMMER_NC_DEQ_MIB");
-
     // 7a. Synthetic target+draft GGUF: compare default (device sel, FP32 taps)
     //     vs host-mapped selectors vs BF16 taps.
     const auto tgt_path = tmp.path / "vram_tgt_5l.gguf";
@@ -3740,14 +3663,9 @@ static void test_vram_diet_and_tiled_prefill(const TempDir& tmp, const cudaDevic
     greedy.temperature = 0.0f;
 
     auto check_itemized_sum = [](const GlimmerEngine& eng, const char* tag) {
-        const auto& w = eng.impl_->ws[0];
-        const size_t sum = w.bytes_lt_ws + w.bytes_res + w.bytes_x_norm +
-                           w.bytes_arena_a + w.bytes_arena_b + w.bytes_shared_act +
-                           w.bytes_pf_scratch + w.bytes_nc_deq + w.bytes_target_kv +
-                           w.bytes_draft_kv + w.bytes_kv_part_o + w.bytes_logits +
-                           w.bytes_taps + w.bytes_draft_scratch + w.bytes_misc;
-        CHECK_EQ(sum, w.alloc_bytes, std::string(tag) + ": itemized sum must equal alloc_bytes");
-        CHECK_EQ(eng.device_bytes(0), eng.impl_->model.vram_bytes[0] + w.alloc_bytes,
+        const auto d = eng.diagnostics(0);
+        CHECK_EQ(d.itemized_sum_bytes, d.ws_alloc_bytes, std::string(tag) + ": itemized sum must equal alloc_bytes");
+        CHECK_EQ(eng.device_bytes(0), d.model_vram_bytes + d.ws_alloc_bytes,
                  std::string(tag) + ": device_bytes must equal model + workspace");
     };
 
@@ -3757,58 +3675,66 @@ static void test_vram_diet_and_tiled_prefill(const TempDir& tmp, const cudaDevic
     std::vector<int32_t> out_base;
     std::vector<int32_t> draft_base;
     {
-        GlimmerEngine eng(tgt_path.string(), dft_path.string(), 1, 128, KvMode::Fp16);
-        auto& impl = *eng.impl_;
-        auto& w = impl.ws[0];
-        CHECK_TRUE(w.pf_scratch == nullptr, "pf_scratch must be null when GLIMMER_INT8_PREFILL unset");
-        CHECK_EQ(w.bytes_pf_scratch, size_t(0), "bytes_pf_scratch must be 0");
-        CHECK_TRUE(w.taps != nullptr && w.taps_bf16 == nullptr, "Expected FP32 taps by default");
-        CHECK_TRUE(!impl.model.sel_on_host, "Expected device selectors when GLIMMER_SELECTOR_HOST=0");
-        CHECK_TRUE(w.logits_aliased && w.logits == w.res, "Expected logits aliased to res at kMaxChunk=1024");
+        GlimmerRuntimeFlags f_base;
+        f_base.int8_prefill = false;
+        f_base.low_vram_override = 0;
+        f_base.selector_host_override = 0;
+        f_base.taps_bf16_override = 0;
+        f_base.nc_deq_mib = -1;
+        GlimmerEngine eng = make_test_engine(tgt_path.string(), dft_path.string(), 128, KvMode::Fp16, f_base);
+        const auto d = eng.diagnostics(0);
+        CHECK_TRUE(!d.has_pf_scratch, "pf_scratch must be null when int8_prefill=false");
+        CHECK_EQ(d.bytes_pf_scratch, size_t(0), "bytes_pf_scratch must be 0");
+        CHECK_TRUE(d.has_taps_f32 && !d.has_taps_bf16, "Expected FP32 taps by default");
+        CHECK_TRUE(!d.sel_on_host, "Expected device selectors when selector_host_override=0");
+        CHECK_TRUE(d.logits_aliased, "Expected logits aliased to res at kMaxChunk=1024");
         check_itemized_sum(eng, "baseline");
         base_dev_bytes = eng.device_bytes(0);
-        base_taps_bytes = w.bytes_taps;
-        sel_bytes = impl.model.df_sel_pred.bytes + impl.model.df_sel_succ.bytes;
+        base_taps_bytes = d.bytes_taps;
+        sel_bytes = d.sel_bytes;
         RunStats st;
         out_base = eng.generate(prompt, 8, greedy, false, st);
-        draft_base = impl.draft_propose(out_base.back(), 32);
+        draft_base = eng.draft_propose_for_test(out_base.back(), 32);
     }
 
     // 7b. Host-mapped selectors: exact VRAM delta and bit-identical draft/output IDs.
     {
-        set_env_var("GLIMMER_SELECTOR_HOST", "1");
-        GlimmerEngine eng(tgt_path.string(), dft_path.string(), 1, 128, KvMode::Fp16);
-        auto& impl = *eng.impl_;
+        GlimmerRuntimeFlags f_sel;
+        f_sel.low_vram_override = 0;
+        f_sel.selector_host_override = 1;
+        f_sel.taps_bf16_override = 0;
+        GlimmerEngine eng = make_test_engine(tgt_path.string(), dft_path.string(), 128, KvMode::Fp16, f_sel);
+        const auto d = eng.diagnostics(0);
         check_itemized_sum(eng, "selector_host");
-        if (impl.model.sel_on_host) {
+        if (d.sel_on_host) {
             CHECK_EQ(eng.device_bytes(0) + sel_bytes, base_dev_bytes,
                      "Host-mapped selectors must reduce device_bytes by exact selector table size");
-            CHECK_EQ(impl.model.host_mapped_bytes, sel_bytes,
+            CHECK_EQ(d.host_mapped_bytes, sel_bytes,
                      "host_mapped_bytes must match selector table size");
         }
         RunStats st;
         const auto out_h = eng.generate(prompt, 8, greedy, false, st);
-        const auto draft_h = impl.draft_propose(out_h.back(), 32);
+        const auto draft_h = eng.draft_propose_for_test(out_h.back(), 32);
         CHECK_TRUE(out_h == out_base, "Host-mapped selector greedy output mismatch");
         CHECK_TRUE(draft_h == draft_base, "Host-mapped selector draft_propose IDs mismatch");
-        set_env_var("GLIMMER_SELECTOR_HOST", "0");
     }
 
     // 7c. BF16 taps: exact half tap bytes, parity with FP32 taps.
     {
-        set_env_var("GLIMMER_TAPS_BF16", "1");
-        GlimmerEngine eng(tgt_path.string(), dft_path.string(), 1, 128, KvMode::Fp16);
-        auto& impl = *eng.impl_;
-        auto& w = impl.ws[0];
+        GlimmerRuntimeFlags f_tb;
+        f_tb.low_vram_override = 0;
+        f_tb.selector_host_override = 0;
+        f_tb.taps_bf16_override = 1;
+        GlimmerEngine eng = make_test_engine(tgt_path.string(), dft_path.string(), 128, KvMode::Fp16, f_tb);
+        const auto d = eng.diagnostics(0);
         check_itemized_sum(eng, "taps_bf16");
-        CHECK_TRUE(w.taps == nullptr && w.taps_bf16 != nullptr, "Expected BF16 taps when GLIMMER_TAPS_BF16=1");
-        CHECK_EQ(w.bytes_taps * 2u, base_taps_bytes, "BF16 taps must use half the bytes of FP32 taps");
+        CHECK_TRUE(!d.has_taps_f32 && d.has_taps_bf16, "Expected BF16 taps when taps_bf16_override=1");
+        CHECK_EQ(d.bytes_taps * 2u, base_taps_bytes, "BF16 taps must use half the bytes of FP32 taps");
         CHECK_EQ(eng.device_bytes(0) + (base_taps_bytes / 2u), base_dev_bytes,
                  "BF16 taps must reduce device_bytes by exact half of tap buffer");
         RunStats st;
         const auto out_bf = eng.generate(prompt, 8, greedy, false, st);
         CHECK_TRUE(out_bf == out_base, "BF16 taps greedy output mismatch");
-        set_env_var("GLIMMER_TAPS_BF16", "0");
     }
 
     // 7d. Tiled-N FP8 TC and BF16 TC direct parity + sentinel bounds check.
@@ -4136,15 +4062,14 @@ void test_batch_multislot_sampling_and_isolation(const TempDir& tmp) {
     for (KvMode kv : {KvMode::Fp16, KvMode::Q8_0}) {
         std::vector<std::vector<int32_t>> ref(4);
         {
-            GlimmerEngine single(p.string(), "", 1, 512, kv);
+            GlimmerEngine single = make_test_engine(p.string(), "", 512, kv);
             for (int i = 0; i < 4; ++i) {
                 RunStats st{};
                 ref[i] = single.generate(prompts[i], max_new, opts[i], false, st);
             }
         }
 
-        GlimmerEngine batch(p.string(), "", 1, 512, kv,
-                            false, 512, "", true, 0, "", 0, 0, 0, /*max_batch=*/4);
+        GlimmerEngine batch = make_test_engine(p.string(), "", 512, kv, {}, false, 512, 4);
         CHECK_EQ(batch.max_batch(), 4, "batch.max_batch() mismatch");
         CHECK_EQ(batch.slot_capacity(), 128, "batch.slot_capacity() mismatch");
 
@@ -4354,13 +4279,10 @@ static void test_bugsquash_regressions(const TempDir& tmp, const cudaDeviceProp&
     const auto tree_tgt = tmp.path / "bs_lowvram_tgt.gguf";
     const auto tree_dft = tmp.path / "bs_lowvram_dft.gguf";
     {
-        EnvRestore r_lv("GLIMMER_LOW_VRAM");
-        EnvRestore r_ch("GLIMMER_PREFILL_CHUNK");
-        EnvRestore r_tb("GLIMMER_TAPS_BF16");
-        EnvRestore r_tr("GLIMMER_DFLASH_TREE");
-        set_env_var("GLIMMER_LOW_VRAM", "1");
-        unset_env_var("GLIMMER_PREFILL_CHUNK");
-        unset_env_var("GLIMMER_TAPS_BF16");
+        GlimmerRuntimeFlags f_lv;
+        f_lv.low_vram_override = 1;
+        f_lv.prefill_chunk = 0;
+        f_lv.taps_bf16_override = -1;
         SynthTargetSpec ts;
         ts.n_layers = 5; ts.n_embd = 6656; ts.n_ff = 256; ts.n_head = 32; ts.n_kv = 2;
         ts.head_dim = 128; ts.vocab = 64; ts.sw_win = 16; ts.mat_type = 12;
@@ -4370,66 +4292,36 @@ static void test_bugsquash_regressions(const TempDir& tmp, const cudaDeviceProp&
         ds.head_dim = 128; ds.vocab = 64; ds.sw_win = 16; ds.selector_rank = 256;
         write_synthetic_draft_gguf(tree_dft, ds);
 
-        unset_env_var("GLIMMER_DFLASH_TREE");
-        GlimmerEngine eng_lin(tree_tgt.string(), tree_dft.string(), 1, 128, KvMode::Fp16);
-        CHECK_EQ(eng_lin.impl_->kMaxChunk, 256, "GLIMMER_LOW_VRAM=1 must select chunk=256");
-        CHECK_TRUE(eng_lin.impl_->taps_bf16 && eng_lin.impl_->ws[0].taps_bf16 != nullptr && eng_lin.impl_->ws[0].taps == nullptr,
-                   "GLIMMER_LOW_VRAM=1 must enable BF16 taps");
+        f_lv.dflash_tree = false;
+        GlimmerEngine eng_lin = make_test_engine(tree_tgt.string(), tree_dft.string(), 128, KvMode::Fp16, f_lv);
+        const auto d_lin = eng_lin.diagnostics();
+        CHECK_EQ(d_lin.max_chunk, 256, "low_vram=1 must select chunk=256");
+        CHECK_TRUE(d_lin.taps_bf16 && d_lin.has_taps_bf16 && !d_lin.has_taps_f32,
+                   "low_vram=1 must enable BF16 taps");
         std::vector<int32_t> pr = {1, 2, 3, 4, 5, 6, 7, 8};
         SampleOptions g; g.temperature = 0.0f;
         RunStats st_lin{};
         const auto out_lin = eng_lin.generate(pr, 8, g, false, st_lin);
         CHECK_EQ(out_lin.size(), size_t(8), "linear BF16 taps output len mismatch");
 
-        set_env_var("GLIMMER_DFLASH_TREE", "1");
-        GlimmerEngine eng_tree(tree_tgt.string(), tree_dft.string(), 1, 128, KvMode::Fp16);
-        CHECK_TRUE(eng_tree.impl_->use_dflash_tree && eng_tree.impl_->use_kv_split &&
-                   eng_tree.impl_->ws[0].kv_part_o != nullptr && eng_tree.impl_->taps_bf16,
+        f_lv.dflash_tree = true;
+        GlimmerEngine eng_tree = make_test_engine(tree_tgt.string(), tree_dft.string(), 128, KvMode::Fp16, f_lv);
+        const auto d_tree0 = eng_tree.diagnostics();
+        CHECK_TRUE(d_tree0.use_dflash_tree && d_tree0.use_kv_split &&
+                   d_tree0.has_kv_part_o && d_tree0.taps_bf16,
                    "tree BF16 engine must have split-KV and BF16 taps active");
         RunStats st_tree{};
         const auto out_tree = eng_tree.generate(pr, 8, g, false, st_tree);
-        CHECK_EQ(out_tree.size(), size_t(8), "GLIMMER_DFLASH_TREE=1 + GLIMMER_TAPS_BF16=1 output len mismatch");
-        CHECK_TRUE(eng_tree.impl_->h_tree_parent[2] == 0 && eng_tree.impl_->h_tree_pos[2] == 1 &&
-                   eng_tree.impl_->h_tree_mask[2] == 0x5u,
-                   "GLIMMER_DFLASH_TREE=1 regression test must actually execute a tree round");
+        CHECK_EQ(out_tree.size(), size_t(8), "dflash_tree=true + taps_bf16=true output len mismatch");
+        const auto d_tree1 = eng_tree.diagnostics();
+        CHECK_TRUE(d_tree1.tree_parent_2 == 0 && d_tree1.tree_pos_2 == 1 && d_tree1.tree_mask_2 == 0x5u,
+                   "dflash_tree=true regression test must actually execute a tree round");
         for (size_t i = 0; i < out_lin.size(); ++i) {
             CHECK_EQ(out_tree[i], out_lin[i], "tree BF16 output must match linear BF16 at token " + std::to_string(i));
         }
 
-        // Force non-identity compaction path {0, 2, 5} on engine's real ws[0].taps_bf16 and verify committed rows.
-        auto& tw = eng_tree.impl_->ws[0];
-        const int H = eng_tree.impl_->model.cfg.n_embd;
-        const int row_elems = 5 * H;
-        std::vector<__nv_bfloat16> h_src(static_cast<size_t>(16) * row_elems);
-        for (int r = 0; r < 16; ++r) {
-            const float val = static_cast<float>(r + 1) * 0.25f;
-            const __nv_bfloat16 bval = __float2bfloat16(val);
-            for (int c = 0; c < row_elems; c += 128) {
-                h_src[static_cast<size_t>(r) * row_elems + c] = bval;
-            }
-        }
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(tw.taps_bf16, h_src.data(), h_src.size() * sizeof(__nv_bfloat16),
-                                           cudaMemcpyHostToDevice, tw.stream));
-        const int32_t nonid_path[3] = {0, 2, 5};
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(tw.d_tree_path, nonid_path, sizeof(nonid_path),
-                                           cudaMemcpyHostToDevice, tw.stream));
-        const unsigned n_vec = static_cast<unsigned>(row_elems >> 3);
-        kern::k_compact_tree_taps_bf16<<<(n_vec + 255u) / 256u, 256, 0, tw.stream>>>(
-            tw.taps_bf16, tw.d_tree_path, H, 3);
-        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(tw.stream));
-        std::vector<__nv_bfloat16> h_got(static_cast<size_t>(3) * row_elems);
-        GLIMMER_CUDA_CHECK(cudaMemcpy(h_got.data(), tw.taps_bf16, h_got.size() * sizeof(__nv_bfloat16),
-                                      cudaMemcpyDeviceToHost));
-        for (int i = 0; i < 3; ++i) {
-            const int src_r = nonid_path[i];
-            for (int c = 0; c < row_elems; c += 128) {
-                const uint16_t exp_b = *reinterpret_cast<const uint16_t*>(&h_src[static_cast<size_t>(src_r) * row_elems + c]);
-                const uint16_t got_b = *reinterpret_cast<const uint16_t*>(&h_got[static_cast<size_t>(i) * row_elems + c]);
-                CHECK_EQ(got_b, exp_b, "engine BF16 non-identity tap compaction mismatch");
-            }
-        }
+        eng_tree.verify_taps_bf16_compact_for_test();
 
-        // (g) DFlash mid-speculation cancellation: returning false from on_delta emits zero tail-loop tokens.
         int delta_calls = 0;
         size_t emitted_total = 0;
         RunStats st_cancel{};
@@ -4438,15 +4330,14 @@ static void test_bugsquash_regressions(const TempDir& tmp, const cudaDeviceProp&
             [&](const std::vector<int32_t>& chunk) -> bool {
                 ++delta_calls;
                 emitted_total += chunk.size();
-                return delta_calls < 2; // cancel on first speculative step
+                return delta_calls < 2;
             });
         CHECK_EQ(delta_calls, 2, "DFlash cancel test expected exactly 2 on_delta calls");
         CHECK_EQ(out_cancel.size(), emitted_total, "DFlash cancel must not emit extra tail-loop tokens");
         CHECK_TRUE(out_cancel.size() < 24, "DFlash cancel must stop before max_tokens");
 
-        // (i1) Solo ignore_eos=1 on DFlash path continues past EOS/EOT
-        const int orig_eos = eng_tree.impl_->model.cfg.eos_id;
-        eng_tree.impl_->model.cfg.eos_id = out_lin[0];
+        const int orig_eos = eng_tree.config().eos_id;
+        eng_tree.set_eos_id_for_test(out_lin[0]);
         SampleOptions g_stop = g; g_stop.ignore_eos = false;
         RunStats st_e0{};
         const auto out_e0 = eng_tree.generate(pr, 8, g_stop, false, st_e0);
@@ -4455,10 +4346,9 @@ static void test_bugsquash_regressions(const TempDir& tmp, const cudaDeviceProp&
         RunStats st_e1{};
         const auto out_e1 = eng_tree.generate(pr, 8, g_ign, false, st_e1);
         CHECK_EQ(out_e1.size(), size_t(8), "DFlash ignore_eos=1 must generate full max_tokens past EOS");
-        eng_tree.impl_->model.cfg.eos_id = orig_eos;
+        eng_tree.set_eos_id_for_test(orig_eos);
     }
 
-    // (e) Non-divisible capacity/batch KV safety + generate_batch mid-batch error isolation + load_vec rejection
     const auto ndiv_tgt = tmp.path / "bs_ndiv_tgt.gguf";
     {
         SynthTargetSpec ts;
@@ -4466,48 +4356,42 @@ static void test_bugsquash_regressions(const TempDir& tmp, const cudaDeviceProp&
         ts.head_dim = 128; ts.vocab = 64; ts.sw_win = 16; ts.mat_type = 1;
         write_synthetic_target_gguf(ndiv_tgt, ts);
 
-        GlimmerEngine eng(ndiv_tgt.string(), "", 1, /*max_context=*/500, KvMode::Fp16,
-                          false, 500, "", true, 0, "", 0, 0, 0, /*max_batch=*/6);
-        // 500 / 6 = 83 -> 83*6 = 498 < 500; must allocate >= 500 full-attention rows.
+        GlimmerEngine eng = make_test_engine(ndiv_tgt.string(), "", 500, KvMode::Fp16, {}, false, 500, 6);
         std::vector<int32_t> big_prompt(499, 1);
         SampleOptions g; g.temperature = 0.0f;
         RunStats st{};
         const auto out = eng.generate(big_prompt, 1, g, false, st);
         CHECK_EQ(out.size(), size_t(1), "non-divisible capacity/batch single-request 499+1 failed");
 
-        // (i2) Solo ignore_eos=1 on non-DFlash path
-        const int orig_eos = eng.impl_->model.cfg.eos_id;
+        const int orig_eos = eng.config().eos_id;
         std::vector<int32_t> sp = {1, 2, 3, 4};
         RunStats st_probe{};
         const auto probe = eng.generate(sp, 6, g, false, st_probe);
-        eng.impl_->model.cfg.eos_id = probe[0];
+        eng.set_eos_id_for_test(probe[0]);
         SampleOptions g_stop = g; g_stop.ignore_eos = false;
         const auto s_e0 = eng.generate(sp, 6, g_stop, false, st_probe);
         CHECK_EQ(s_e0.size(), size_t(1), "solo ignore_eos=0 must stop on EOS");
         SampleOptions g_ign = g; g_ign.ignore_eos = true;
         const auto s_e1 = eng.generate(sp, 6, g_ign, false, st_probe);
         CHECK_EQ(s_e1.size(), size_t(6), "solo ignore_eos=1 must generate full max_tokens past EOS");
-        eng.impl_->model.cfg.eos_id = orig_eos;
+        eng.set_eos_id_for_test(orig_eos);
 
-        // generate_batch mid-batch error isolation: oversized req 1 must fail before touching slot 0 cache
         std::mt19937_64 rng0(7);
         std::vector<int32_t> ph0;
         int32_t t0 = 0; int c0 = 0, f0 = 0; double pp0 = 0.0;
         std::vector<int32_t> p0 = {3, 4, 5, 6, 7};
         CHECK_TRUE(eng.prefill_slot(0, p0, 2, g, false, rng0, ph0, t0, c0, f0, pp0), "initial slot 0 prefill");
-        const auto saved_p0 = eng.impl_->slot_states[0].cached_prompt;
+        const auto saved_p0 = eng.slot_cached_prompt(0);
         std::vector<BatchReq> bad_reqs(2);
         bad_reqs[0].slot = 0; bad_reqs[0].prompt_ids = {9, 10, 11}; bad_reqs[0].max_tokens = 2; bad_reqs[0].opts = g;
         bad_reqs[1].slot = 1; bad_reqs[1].prompt_ids = std::vector<int32_t>(200, 1); bad_reqs[1].max_tokens = 2; bad_reqs[1].opts = g;
         bool threw = false;
         try { (void)eng.generate_batch(bad_reqs); } catch (const std::exception&) { threw = true; }
         CHECK_TRUE(threw, "generate_batch must throw on oversized second request");
-        CHECK_TRUE(eng.impl_->slot_states[0].cached_prompt == saved_p0 && !eng.impl_->slot_states[0].kv_corrupted,
+        CHECK_TRUE(eng.slot_cached_prompt(0) == saved_p0 && !eng.slot_kv_corrupted(0),
                    "generate_batch preflight must leave slot 0 cache intact on mid-batch error");
 
-        // (h) Explicit pos0 gap rejection & cross-slot invalidation
-        GlimmerEngine eng_p0(ndiv_tgt.string(), "", 1, /*max_context=*/256, KvMode::Fp16,
-                             false, 256, "", true, 0, "", 0, 0, 0, /*max_batch=*/2);
+        GlimmerEngine eng_p0 = make_test_engine(ndiv_tgt.string(), "", 256, KvMode::Fp16, {}, false, 256, 2);
         std::vector<int32_t> short_p = {1, 2};
         eng_p0.prefill_tokens(short_p.data(), static_cast<int>(short_p.size()), 0);
         bool gap_threw = false;
@@ -4537,7 +4421,7 @@ static void test_bugsquash_regressions(const TempDir& tmp, const cudaDeviceProp&
         bts.short_attn_norm = true;
         write_synthetic_target_gguf(bad_vec, bts);
         bool vec_threw = false;
-        try { GlimmerEngine bad_eng(bad_vec.string(), "", 1, 128, KvMode::Fp16); } catch (const std::exception&) { vec_threw = true; }
+        try { (void)make_test_engine(bad_vec.string(), "", 128, KvMode::Fp16); } catch (const std::exception&) { vec_threw = true; }
         CHECK_TRUE(vec_threw, "load_vec must reject short attn_norm.weight");
     }
 
@@ -4585,8 +4469,8 @@ static void test_bugsquash_regressions(const TempDir& tmp, const cudaDeviceProp&
 }
 
 static void test_swa_resume_ring_window(const TempDir& tmp) {
-    EnvRestore r_ch("GLIMMER_PREFILL_CHUNK");
-    set_env_var("GLIMMER_PREFILL_CHUNK", "256");
+    GlimmerRuntimeFlags f_ch;
+    f_ch.prefill_chunk = 256;
 
     const auto tgt_path = tmp.path / "swa_resume_tgt.gguf";
     SynthTargetSpec ts;
@@ -4602,11 +4486,11 @@ static void test_swa_resume_ring_window(const TempDir& tmp) {
     ts.seed = 0x51A00151ULL;
     write_synthetic_target_gguf(tgt_path, ts);
 
-    GlimmerEngine eng(tgt_path.string(), "", 1, /*max_context=*/1024, KvMode::Fp16);
-    CHECK_EQ(eng.impl_->kMaxChunk, 256, "swa_resume expects kMaxChunk=256");
-    CHECK_EQ(eng.impl_->target_sw_win, 64, "swa_resume expects target_sw_win=64");
-    CHECK_TRUE(eng.impl_->target_swa_ring_cap > 0, "swa_resume expects active SWA ring");
-    CHECK_EQ(eng.impl_->target_swa_ring_cap, 512, "swa_resume expects ring cap 512 for win=64 chunk=256 ctx=1024");
+    GlimmerEngine eng = make_test_engine(tgt_path.string(), "", 1024, KvMode::Fp16, f_ch);
+    CHECK_EQ(eng.diagnostics().max_chunk, 256, "swa_resume expects max_chunk=256");
+    CHECK_EQ(eng.diagnostics().target_sw_win, 64, "swa_resume expects target_sw_win=64");
+    CHECK_TRUE(eng.diagnostics().target_swa_ring_cap > 0, "swa_resume expects active SWA ring");
+    CHECK_EQ(eng.diagnostics().target_swa_ring_cap, 512, "swa_resume expects ring cap 512 for win=64 chunk=256 ctx=1024");
 
     std::vector<int32_t> p600(600);
     for (size_t i = 0; i < p600.size(); ++i) {
@@ -4621,39 +4505,31 @@ static void test_swa_resume_ring_window(const TempDir& tmp) {
     g.temperature = 0.0f;
     RunStats st{};
 
-    // Pre-eviction (target_swa_oldest == 0): pos0 inside 1..sw_win-2 must NOT falsely throw.
     eng.prefill_tokens(p600.data(), 20, 0);
-    CHECK_EQ(eng.impl_->target_swa_oldest, int64_t(0), "pre-eviction oldest must be 0");
+    CHECK_EQ(eng.diagnostics().target_swa_oldest, int64_t(0), "pre-eviction oldest must be 0");
     eng.prefill_tokens(p600.data() + 20, 10, 20);
-    CHECK_EQ(eng.impl_->target_swa_oldest, int64_t(0), "pre-eviction prefill pos0=20 keeps oldest=0");
+    CHECK_EQ(eng.diagnostics().target_swa_oldest, int64_t(0), "pre-eviction prefill pos0=20 keeps oldest=0");
     eng.ingest_embeddings(emb.data(), 4, 30);
-    CHECK_EQ(eng.impl_->target_swa_oldest, int64_t(0), "pre-eviction ingest pos0=30 keeps oldest=0");
+    CHECK_EQ(eng.diagnostics().target_swa_oldest, int64_t(0), "pre-eviction ingest pos0=30 keeps oldest=0");
     (void)eng.generate({p600[34], p600[35]}, 2, g, false, st, nullptr, /*pos0_override=*/34);
     eng.prefill_tokens(p600.data(), 62, 0);
-    CHECK_EQ(eng.impl_->target_swa_oldest, int64_t(0), "pre-eviction pos0=62 keeps oldest=0");
+    CHECK_EQ(eng.diagnostics().target_swa_oldest, int64_t(0), "pre-eviction pos0=62 keeps oldest=0");
     (void)eng.generate({p600[62]}, 1, g, false, st, nullptr, /*pos0_override=*/62);
 
     auto download_last_logits = [&]() -> std::vector<float> {
-        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(eng.impl_->ws[0].stream));
-        std::vector<float> logits(static_cast<size_t>(ts.vocab));
-        GLIMMER_CUDA_CHECK(cudaMemcpy(logits.data(), eng.impl_->ws[0].logits,
-                                      logits.size() * sizeof(float), cudaMemcpyDeviceToHost));
-        return logits;
+        return eng.read_logits_for_test(ts.vocab);
     };
 
-    // Cold baseline logits for full 600-token prompt.
     RunStats st_cold{};
     const auto cold_tok = eng.generate(p600, 1, g, false, st_cold);
     CHECK_EQ(cold_tok.size(), size_t(1), "cold generate returned wrong length");
     const auto cold_logits = download_last_logits();
     check_all_finite(cold_logits, "swa_resume cold logits");
 
-    // Post-eviction: 600 tokens over a 512-cell ring leaves target_swa_oldest = 88.
     eng.prefill_tokens(p600.data(), static_cast<int>(p600.size()), 0);
-    CHECK_EQ(eng.impl_->target_swa_ring_cap, 512, "post-eviction ring cap");
-    CHECK_EQ(eng.impl_->target_swa_oldest, int64_t(88), "post-eviction oldest must be 88");
-    CHECK_EQ(eng.impl_->kv_valid_end, 600, "post-eviction kv_valid_end must be 600");
+    CHECK_EQ(eng.diagnostics().target_swa_ring_cap, 512, "post-eviction ring cap");
+    CHECK_EQ(eng.diagnostics().target_swa_oldest, int64_t(88), "post-eviction oldest must be 88");
+    CHECK_EQ(eng.diagnostics().kv_valid_end, int64_t(600), "post-eviction kv_valid_end must be 600");
 
     // Out-of-window resume (pos0 = 150 -> earliest = 150 + 1 - 64 = 87 < 88) must throw.
     {
@@ -4701,7 +4577,7 @@ static void test_swa_resume_ring_window(const TempDir& tmp) {
 
     // Exact boundary pos0=151 (earliest = 151 + 1 - 64 = 88 >= 88) must succeed for all three entry points.
     eng.prefill_tokens(p600.data(), static_cast<int>(p600.size()), 0);
-    CHECK_EQ(eng.impl_->target_swa_oldest, int64_t(88), "re-prefill oldest must be 88");
+    CHECK_EQ(eng.diagnostics().target_swa_oldest, int64_t(88), "re-prefill oldest must be 88");
     eng.prefill_tokens(p600.data() + 151, 1, 151);
     eng.ingest_embeddings(emb.data(), 1, 151);
     RunStats st_edge{};
@@ -4739,13 +4615,7 @@ static int argmax_logit(const std::vector<float>& logits) {
 }
 
 static std::vector<float> download_engine_logits(GlimmerEngine& eng, int vocab_size) {
-    auto& w = eng.impl_->ws[0];
-    GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
-    std::vector<float> logits(static_cast<size_t>(vocab_size));
-    GLIMMER_CUDA_CHECK(cudaMemcpy(logits.data(), w.logits,
-                                  logits.size() * sizeof(float), cudaMemcpyDeviceToHost));
-    return logits;
+    return eng.read_logits_for_test(vocab_size);
 }
 
 static void test_zero_ulp_determinism_and_graph_parity(const TempDir& tmp) {
@@ -4769,11 +4639,10 @@ static void test_zero_ulp_determinism_and_graph_parity(const TempDir& tmp) {
 
     auto run_eager_once = [&](GlimmerEngine& eng) -> std::vector<float> {
         eng.prefill_tokens(prefix.data(), static_cast<int>(prefix.size()), 0);
-        eng.impl_->forward_target(&tok_next, 1, pos_next, true, false, /*allow_graph=*/false);
+        eng.forward_target_for_test(&tok_next, 1, pos_next, true, false, /*allow_graph=*/false);
         return download_engine_logits(eng, spec.vocab);
     };
 
-    // Subcheck A: Run-to-run 0-ULP determinism across two fresh engines (Fp16).
     std::vector<float> ref_static_fp16;
     {
         GlimmerLaunchConfig cfg;
@@ -4788,15 +4657,13 @@ static void test_zero_ulp_determinism_and_graph_parity(const TempDir& tmp) {
         check_zero_ulp_bits(logits_a, logits_b, "run-to-run determinism (Fp16)");
         ref_static_fp16 = logits_a;
 
-        // Subcheck D: GlimmerLaunchConfig ctor vs legacy positional ctor (0-ULP).
-        GlimmerEngine eng_legacy(p.string(), "", 1, 256, KvMode::Fp16);
-        const auto logits_legacy = run_eager_once(eng_legacy);
-        check_zero_ulp_bits(logits_a, logits_legacy, "GlimmerLaunchConfig vs legacy ctor (Fp16)");
-        CHECK_EQ(argmax_logit(logits_a), argmax_logit(logits_legacy),
-                 "GlimmerLaunchConfig vs legacy ctor argmax mismatch");
+        GlimmerEngine eng_plan = make_test_engine(p.string(), "", 256, KvMode::Fp16);
+        const auto logits_plan = run_eager_once(eng_plan);
+        check_zero_ulp_bits(logits_a, logits_plan, "GlimmerLaunchConfig vs GlimmerExecutionPlan ctor (Fp16)");
+        CHECK_EQ(argmax_logit(logits_a), argmax_logit(logits_plan),
+                 "GlimmerLaunchConfig vs GlimmerExecutionPlan ctor argmax mismatch");
     }
 
-    // Subcheck B: Eager vs CUDA Graph graph_t1 capture & replay 0-ULP parity (Fp16 + Q8_0).
     for (KvMode kvm : {KvMode::Fp16, KvMode::Q8_0}) {
         const std::string tag = (kvm == KvMode::Fp16) ? "Fp16" : "Q8_0";
         GlimmerLaunchConfig cfg;
@@ -4806,19 +4673,19 @@ static void test_zero_ulp_determinism_and_graph_parity(const TempDir& tmp) {
         cfg.kv_mode = kvm;
         GlimmerEngine eng(cfg);
         eng.prefill_tokens(prefix.data(), static_cast<int>(prefix.size()), 0);
-        eng.impl_->forward_target(&tok_next, 1, pos_next, true, false, /*allow_graph=*/false);
+        eng.forward_target_for_test(&tok_next, 1, pos_next, true, false, /*allow_graph=*/false);
         const auto logits_eager = download_engine_logits(eng, spec.vocab);
 
-        eng.impl_->forward_target(&tok_next, 1, pos_next, true, false, /*allow_graph=*/true);
-        CHECK_TRUE(eng.impl_->graph_t1 != nullptr,
-                   "graph_t1 must be captured for 0-ULP parity (" + tag + ")");
+        eng.forward_target_for_test(&tok_next, 1, pos_next, true, false, /*allow_graph=*/true);
+        CHECK_TRUE(eng.is_graph_ready(1, 0),
+                   "graph T=1 must be captured for 0-ULP parity (" + tag + ")");
         const auto logits_cap = download_engine_logits(eng, spec.vocab);
 
-        eng.impl_->forward_target(&tok_next, 1, pos_next, true, false, /*allow_graph=*/true);
+        eng.forward_target_for_test(&tok_next, 1, pos_next, true, false, /*allow_graph=*/true);
         const auto logits_rep = download_engine_logits(eng, spec.vocab);
 
-        check_zero_ulp_bits(logits_eager, logits_cap, "eager vs graph_t1 capture (" + tag + ")");
-        check_zero_ulp_bits(logits_eager, logits_rep, "eager vs graph_t1 replay (" + tag + ")");
+        check_zero_ulp_bits(logits_eager, logits_cap, "eager vs graph T=1 capture (" + tag + ")");
+        check_zero_ulp_bits(logits_eager, logits_rep, "eager vs graph T=1 replay (" + tag + ")");
     }
 
     // Subcheck C: Static KV vs Elastic VMM 0-ULP parity (Fp16).
@@ -4868,13 +4735,13 @@ static void test_swa_ring_tight_boundaries(const TempDir& tmp) {
     // 1) Ring capacity math: tight 256-row multiple vs default pow2.
     {
         int a = 0, r = 0;
-        GlimmerEngine::Impl::compute_swa_ring_caps(32768, 2048, 256, a, r, false);
+        GlimmerEngine::compute_swa_ring_caps_for_test(32768, 2048, 256, a, r, false);
         CHECK_EQ(r, 4096, "default pow2 ring cap for chunk=256");
-        GlimmerEngine::Impl::compute_swa_ring_caps(32768, 2048, 256, a, r, true);
+        GlimmerEngine::compute_swa_ring_caps_for_test(32768, 2048, 256, a, r, true);
         CHECK_EQ(r, 2304, "tight ring cap for chunk=256");
-        GlimmerEngine::Impl::compute_swa_ring_caps(32768, 2048, 512, a, r, true);
+        GlimmerEngine::compute_swa_ring_caps_for_test(32768, 2048, 512, a, r, true);
         CHECK_EQ(r, 2560, "tight ring cap for chunk=512");
-        GlimmerEngine::Impl::compute_swa_ring_caps(32768, 2048, 1024, a, r, true);
+        GlimmerEngine::compute_swa_ring_caps_for_test(32768, 2048, 1024, a, r, true);
         CHECK_EQ(r, 3072, "tight ring cap for chunk=1024");
     }
 
@@ -4902,10 +4769,9 @@ static void test_swa_ring_tight_boundaries(const TempDir& tmp) {
         }
     }
 
-    // 3) End-to-end 0-ULP parity across 2047/2048/2049/2559/2560/4096 prompts (chunk=512 -> cap=2560 vs 4096).
-    EnvRestore r_ch("GLIMMER_PREFILL_CHUNK");
-    EnvRestore r_tight("GLIMMER_SWA_RING_TIGHT");
-    set_env_var("GLIMMER_PREFILL_CHUNK", "512");
+    GlimmerRuntimeFlags f_pow2;
+    f_pow2.prefill_chunk = 512;
+    f_pow2.swa_ring_tight = false;
 
     SynthTargetSpec spec;
     spec.n_layers = 4;
@@ -4920,13 +4786,13 @@ static void test_swa_ring_tight_boundaries(const TempDir& tmp) {
     const auto p = tmp.path / "swa_tight_4l.gguf";
     write_synthetic_target_gguf(p, spec);
 
-    set_env_var("GLIMMER_SWA_RING_TIGHT", "0");
-    GlimmerEngine eng_pow2(p.string(), "", 1, 8192, KvMode::Fp16);
-    CHECK_EQ(eng_pow2.impl_->target_swa_ring_cap, 4096, "baseline ring_cap must be 4096");
+    GlimmerEngine eng_pow2 = make_test_engine(p.string(), "", 8192, KvMode::Fp16, f_pow2);
+    CHECK_EQ(eng_pow2.diagnostics().target_swa_ring_cap, 4096, "baseline ring_cap must be 4096");
 
-    set_env_var("GLIMMER_SWA_RING_TIGHT", "1");
-    GlimmerEngine eng_tight(p.string(), "", 1, 8192, KvMode::Fp16);
-    CHECK_EQ(eng_tight.impl_->target_swa_ring_cap, 2560, "tight ring_cap must be 2560 at chunk=512");
+    GlimmerRuntimeFlags f_tight = f_pow2;
+    f_tight.swa_ring_tight = true;
+    GlimmerEngine eng_tight = make_test_engine(p.string(), "", 8192, KvMode::Fp16, f_tight);
+    CHECK_EQ(eng_tight.diagnostics().target_swa_ring_cap, 2560, "tight ring_cap must be 2560 at chunk=512");
 
     for (int plen : {2047, 2048, 2049, 2559, 2560, 4096}) {
         std::vector<int32_t> prompt(plen);
@@ -4934,8 +4800,8 @@ static void test_swa_ring_tight_boundaries(const TempDir& tmp) {
         eng_pow2.prefill_tokens(prompt.data(), plen, 0);
         eng_tight.prefill_tokens(prompt.data(), plen, 0);
         const int32_t probe = 11;
-        eng_pow2.impl_->forward_target(&probe, 1, plen, true, false, false);
-        eng_tight.impl_->forward_target(&probe, 1, plen, true, false, false);
+        eng_pow2.forward_target_for_test(&probe, 1, plen, true, false, false);
+        eng_tight.forward_target_for_test(&probe, 1, plen, true, false, false);
         const auto l_pow2 = download_engine_logits(eng_pow2, spec.vocab);
         const auto l_tight = download_engine_logits(eng_tight, spec.vocab);
         check_zero_ulp_bits(l_pow2, l_tight, "SWA tight 2560 vs pow2 4096 plen=" + std::to_string(plen));
@@ -5043,18 +4909,17 @@ static void test_kvq_fuse_and_batch_sync_consolidate(const TempDir& tmp) {
         opts[2].temperature = 0.0f; opts[2].penalty_repeat = 1.4f; opts[2].penalty_freq = 0.25f; opts[2].penalty_present = 0.15f; opts[2].penalty_last_n = 16; opts[2].seed = 77;
         opts[3].temperature = 0.7f; opts[3].top_k = 32; opts[3].penalty_repeat = 1.3f; opts[3].penalty_last_n = 8; opts[3].seed = 999;
 
-        EnvRestore r_bs("GLIMMER_BATCH_SYNC_CONSOLIDATE");
         for (KvMode kv : {KvMode::Fp16, KvMode::Q8_0}) {
             std::vector<BatchReq> reqs(4);
             for (int i = 0; i < 4; ++i) {
                 reqs[i].slot = i; reqs[i].prompt_ids = prompts[i];
                 reqs[i].max_tokens = 8; reqs[i].opts = opts[i]; reqs[i].reuse_prefix = false;
             }
-            set_env_var("GLIMMER_BATCH_SYNC_CONSOLIDATE", "0");
-            GlimmerEngine eng_ref(p.string(), "", 1, 512, kv, false, 512, "", true, 0, "", 0, 0, 0, 4);
+            GlimmerRuntimeFlags f_ref; f_ref.batch_sync_consolidate = false;
+            GlimmerEngine eng_ref = make_test_engine(p.string(), "", 512, kv, f_ref, false, 512, 4);
             const auto res_ref = eng_ref.generate_batch(reqs);
-            set_env_var("GLIMMER_BATCH_SYNC_CONSOLIDATE", "1");
-            GlimmerEngine eng_opt(p.string(), "", 1, 512, kv, false, 512, "", true, 0, "", 0, 0, 0, 4);
+            GlimmerRuntimeFlags f_opt; f_opt.batch_sync_consolidate = true;
+            GlimmerEngine eng_opt = make_test_engine(p.string(), "", 512, kv, f_opt, false, 512, 4);
             const auto res_opt = eng_opt.generate_batch(reqs);
             for (int i = 0; i < 4; ++i) {
                 CHECK_TRUE(res_ref[i].ids == res_opt[i].ids, "batch_sync_consolidate mismatch slot " + std::to_string(i));
@@ -5062,7 +4927,6 @@ static void test_kvq_fuse_and_batch_sync_consolidate(const TempDir& tmp) {
         }
     }
 
-    // 2) Q4_0/Q5_0 fused S2/gate parity vs unfused (exact Q8_1 path).
     {
         SynthTargetSpec spec;
         spec.n_layers = 4;
@@ -5073,24 +4937,23 @@ static void test_kvq_fuse_and_batch_sync_consolidate(const TempDir& tmp) {
         spec.head_dim = 128;
         spec.vocab = 64;
         spec.sw_win = 32;
-        spec.mat_type = 12; // Q4_K so can_fuse_wo is eligible
+        spec.mat_type = 12;
         const auto p = tmp.path / "kvq_s2_4l.gguf";
         write_synthetic_target_gguf(p, spec);
         std::vector<int32_t> prompt(24);
         for (int i = 0; i < 24; ++i) prompt[i] = (i * 3 + 1) % spec.vocab;
-        EnvRestore r_kf("GLIMMER_KVQ_FUSE_S2_GATE");
         for (KvMode kv : {KvMode::Q5_0, KvMode::Q4_0}) {
-            set_env_var("GLIMMER_KVQ_FUSE_S2_GATE", "0");
-            GlimmerEngine eng_ref(p.string(), "", 1, 256, kv);
+            GlimmerRuntimeFlags f_ref; f_ref.kvq_fuse_s2_gate = false;
+            GlimmerEngine eng_ref = make_test_engine(p.string(), "", 256, kv, f_ref);
             eng_ref.prefill_tokens(prompt.data(), static_cast<int>(prompt.size()), 0);
             const int32_t probe[4] = {1, 2, 3, 4};
-            eng_ref.impl_->forward_target(probe, 4, 24, true, false, false);
+            eng_ref.forward_target_for_test(probe, 4, 24, true, false, false);
             const auto l_ref = download_engine_logits(eng_ref, spec.vocab);
 
-            set_env_var("GLIMMER_KVQ_FUSE_S2_GATE", "1");
-            GlimmerEngine eng_opt(p.string(), "", 1, 256, kv);
+            GlimmerRuntimeFlags f_opt; f_opt.kvq_fuse_s2_gate = true;
+            GlimmerEngine eng_opt = make_test_engine(p.string(), "", 256, kv, f_opt);
             eng_opt.prefill_tokens(prompt.data(), static_cast<int>(prompt.size()), 0);
-            eng_opt.impl_->forward_target(probe, 4, 24, true, false, false);
+            eng_opt.forward_target_for_test(probe, 4, 24, true, false, false);
             const auto l_opt = download_engine_logits(eng_opt, spec.vocab);
             check_zero_ulp_bits(l_ref, l_opt, std::string("kvq_fuse_s2_gate ") + (kv == KvMode::Q5_0 ? "Q5_0" : "Q4_0"));
         }
@@ -5271,9 +5134,6 @@ static void test_kvq_tc_split_s1_parity(const cudaDeviceProp& prop) {
     write_synthetic_target_gguf(p, spec);
     std::vector<int32_t> prompt(24);
     for (int i = 0; i < 24; ++i) prompt[i] = (i * 3 + 1) % spec.vocab;
-    EnvRestore r_q8tc("GLIMMER_KV_TC_SPLIT");
-    EnvRestore r_tc("GLIMMER_KVQ_TC_SPLIT");
-    EnvRestore r_kf("GLIMMER_KVQ_FUSE_S2_GATE");
     auto log_obs_stats = [](const std::vector<float>& ref, const std::vector<float>& got, const char* tag) {
         double max_abs = 0.0, sq = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
         for (size_t i = 0; i < ref.size(); ++i) {
@@ -5292,37 +5152,35 @@ static void test_kvq_tc_split_s1_parity(const cudaDeviceProp& prop) {
                     tag, max_abs, rms, cos, argmax_logit(ref), argmax_logit(got));
     };
     {
-        set_env_var("GLIMMER_KV_TC_SPLIT", "0");
-        set_env_var("GLIMMER_KVQ_TC_SPLIT", "0");
-        set_env_var("GLIMMER_KVQ_FUSE_S2_GATE", "0");
-        GlimmerEngine eng_ref(p.string(), "", 1, 256, KvMode::Q8_0);
+        GlimmerRuntimeFlags f_ref;
+        f_ref.kv_tc_split = false; f_ref.kvq_tc_split = false; f_ref.kvq_fuse_s2_gate = false;
+        GlimmerEngine eng_ref = make_test_engine(p.string(), "", 256, KvMode::Q8_0, f_ref);
         eng_ref.prefill_tokens(prompt.data(), static_cast<int>(prompt.size()), 0);
         const int32_t probe[4] = {1, 2, 3, 4};
-        eng_ref.impl_->forward_target(probe, 4, 24, true, false, false);
+        eng_ref.forward_target_for_test(probe, 4, 24, true, false, false);
         const auto l_ref = download_engine_logits(eng_ref, spec.vocab);
 
-        set_env_var("GLIMMER_KV_TC_SPLIT", "1");
-        GlimmerEngine eng_opt(p.string(), "", 1, 256, KvMode::Q8_0);
+        GlimmerRuntimeFlags f_opt = f_ref; f_opt.kv_tc_split = true;
+        GlimmerEngine eng_opt = make_test_engine(p.string(), "", 256, KvMode::Q8_0, f_opt);
         eng_opt.prefill_tokens(prompt.data(), static_cast<int>(prompt.size()), 0);
-        eng_opt.impl_->forward_target(probe, 4, 24, true, false, false);
+        eng_opt.forward_target_for_test(probe, 4, 24, true, false, false);
         const auto l_opt = download_engine_logits(eng_opt, spec.vocab);
         log_obs_stats(l_ref, l_opt, "Q8_0_ship_tc");
     }
-    set_env_var("GLIMMER_KV_TC_SPLIT", "1");
     for (KvMode kv : {KvMode::Q5_0, KvMode::Q4_0}) {
-        set_env_var("GLIMMER_KVQ_TC_SPLIT", "0");
-        set_env_var("GLIMMER_KVQ_FUSE_S2_GATE", "0");
-        GlimmerEngine eng_ref(p.string(), "", 1, 256, kv);
+        GlimmerRuntimeFlags f_ref;
+        f_ref.kv_tc_split = true; f_ref.kvq_tc_split = false; f_ref.kvq_fuse_s2_gate = false;
+        GlimmerEngine eng_ref = make_test_engine(p.string(), "", 256, kv, f_ref);
         eng_ref.prefill_tokens(prompt.data(), static_cast<int>(prompt.size()), 0);
         const int32_t probe[4] = {1, 2, 3, 4};
-        eng_ref.impl_->forward_target(probe, 4, 24, true, false, false);
+        eng_ref.forward_target_for_test(probe, 4, 24, true, false, false);
         const auto l_ref = download_engine_logits(eng_ref, spec.vocab);
 
-        set_env_var("GLIMMER_KVQ_TC_SPLIT", "1");
-        set_env_var("GLIMMER_KVQ_FUSE_S2_GATE", "1");
-        GlimmerEngine eng_opt(p.string(), "", 1, 256, kv);
+        GlimmerRuntimeFlags f_opt = f_ref;
+        f_opt.kvq_tc_split = true; f_opt.kvq_fuse_s2_gate = true;
+        GlimmerEngine eng_opt = make_test_engine(p.string(), "", 256, kv, f_opt);
         eng_opt.prefill_tokens(prompt.data(), static_cast<int>(prompt.size()), 0);
-        eng_opt.impl_->forward_target(probe, 4, 24, true, false, false);
+        eng_opt.forward_target_for_test(probe, 4, 24, true, false, false);
         const auto l_opt = download_engine_logits(eng_opt, spec.vocab);
         const char* tag = (kv == KvMode::Q5_0) ? "Q5_0_kvq_tc" : "Q4_0_kvq_tc";
         log_obs_stats(l_ref, l_opt, tag);
@@ -5502,7 +5360,15 @@ static void test_vision_gpu_parity(const TempDir& tmp, const cudaDeviceProp& pro
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    std::string filter;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--filter") == 0 && i + 1 < argc) {
+            filter = argv[++i];
+        } else if (std::strncmp(argv[i], "--filter=", 9) == 0) {
+            filter = argv[i] + 9;
+        }
+    }
     try {
         int dev_count = 0;
         const cudaError_t err = cudaGetDeviceCount(&dev_count);
@@ -5520,33 +5386,43 @@ int main() {
         std::printf("[glimmer_unit_tests] GPU: %s (sm_%d%d)\n", prop.name, prop.major, prop.minor);
 
         TempDir tmp("run");
-        test_swa_causal_leak_and_wraparound(tmp);
-        test_prefix_eviction_and_loader(tmp);
-        test_selector_and_topk16_edges();
-        test_verify_parity_with_and_without_drafts();
-        test_kernel_cpu_reference_parity(tmp, prop);
-        test_shared_act_non_aliasing_and_coherency(tmp);
-        test_will_consume_q8_1_and_epilogue_parity(tmp, prop);
-        test_shift_kv_slot_isolation_with_graph(tmp);
-        test_kv_flash_fp32_prefill_parity();
-        test_dp4a_t16_parity(prop);
-        test_dp4a_pp_parity(prop);
-        test_prefill_q8t_async_kernels_parity(prop);
-        test_vision_multidim_bounds_check(tmp);
-        test_round3_perf_kernels(prop);
-        test_vram_diet_and_tiled_prefill(tmp, prop);
-        test_batch_split_kv_attention_parity();
-        test_batch_multislot_sampling_and_isolation(tmp);
-        test_bugsquash_regressions(tmp, prop);
-        test_swa_resume_ring_window(tmp);
-        test_zero_ulp_determinism_and_graph_parity(tmp);
-        test_swa_ring_tight_boundaries(tmp);
-        test_q4k_gm_zero_ulp(prop);
-        test_kvq_fuse_and_batch_sync_consolidate(tmp);
-        test_kvq_tc_split_s1_parity(prop);
-        test_vision_gpu_parity(tmp, prop);
+        int ran = 0;
+        auto run_if = [&](const char* name, auto&& fn) {
+            if (!filter.empty() && std::string(name).find(filter) == std::string::npos) return;
+            ++ran;
+            fn();
+        };
+        run_if("test_swa_causal_leak_and_wraparound", [&]() { test_swa_causal_leak_and_wraparound(tmp); });
+        run_if("test_prefix_eviction_and_loader", [&]() { test_prefix_eviction_and_loader(tmp); });
+        run_if("test_selector_and_topk16_edges", [&]() { test_selector_and_topk16_edges(); });
+        run_if("test_verify_parity_with_and_without_drafts", [&]() { test_verify_parity_with_and_without_drafts(); });
+        run_if("test_kernel_cpu_reference_parity", [&]() { test_kernel_cpu_reference_parity(tmp, prop); });
+        run_if("test_shared_act_non_aliasing_and_coherency", [&]() { test_shared_act_non_aliasing_and_coherency(tmp); });
+        run_if("test_will_consume_q8_1_and_epilogue_parity", [&]() { test_will_consume_q8_1_and_epilogue_parity(tmp, prop); });
+        run_if("test_shift_kv_slot_isolation_with_graph", [&]() { test_shift_kv_slot_isolation_with_graph(tmp); });
+        run_if("test_kv_flash_fp32_prefill_parity", [&]() { test_kv_flash_fp32_prefill_parity(); });
+        run_if("test_dp4a_t16_parity", [&]() { test_dp4a_t16_parity(prop); });
+        run_if("test_dp4a_pp_parity", [&]() { test_dp4a_pp_parity(prop); });
+        run_if("test_prefill_q8t_async_kernels_parity", [&]() { test_prefill_q8t_async_kernels_parity(prop); });
+        run_if("test_vision_multidim_bounds_check", [&]() { test_vision_multidim_bounds_check(tmp); });
+        run_if("test_round3_perf_kernels", [&]() { test_round3_perf_kernels(prop); });
+        run_if("test_vram_diet_and_tiled_prefill", [&]() { test_vram_diet_and_tiled_prefill(tmp, prop); });
+        run_if("test_batch_split_kv_attention_parity", [&]() { test_batch_split_kv_attention_parity(); });
+        run_if("test_batch_multislot_sampling_and_isolation", [&]() { test_batch_multislot_sampling_and_isolation(tmp); });
+        run_if("test_bugsquash_regressions", [&]() { test_bugsquash_regressions(tmp, prop); });
+        run_if("test_swa_resume_ring_window", [&]() { test_swa_resume_ring_window(tmp); });
+        run_if("test_zero_ulp_determinism_and_graph_parity", [&]() { test_zero_ulp_determinism_and_graph_parity(tmp); });
+        run_if("test_swa_ring_tight_boundaries", [&]() { test_swa_ring_tight_boundaries(tmp); });
+        run_if("test_q4k_gm_zero_ulp", [&]() { test_q4k_gm_zero_ulp(prop); });
+        run_if("test_kvq_fuse_and_batch_sync_consolidate", [&]() { test_kvq_fuse_and_batch_sync_consolidate(tmp); });
+        run_if("test_kvq_tc_split_s1_parity", [&]() { test_kvq_tc_split_s1_parity(prop); });
+        run_if("test_vision_gpu_parity", [&]() { test_vision_gpu_parity(tmp, prop); });
 
-        std::printf("[glimmer_unit_tests] ALL TESTS PASSED\n");
+        if (!filter.empty() && ran == 0) {
+            std::fprintf(stderr, "[glimmer_unit_tests] no tests matched --filter '%s'\n", filter.c_str());
+            return 1;
+        }
+        std::printf("[glimmer_unit_tests] ALL %d SELECTED TESTS PASSED\n", ran);
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[glimmer_unit_tests] %s\n", e.what());

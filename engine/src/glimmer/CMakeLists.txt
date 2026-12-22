@@ -167,6 +167,24 @@ if(STRATA_ENABLE_HIP AND STRATA_BUILD_TESTS)
 endif()
 
 if(STRATA_BUILD_TESTS)
+  foreach(_glimmer_host_test dispatch spec_ctrl kv_ledger artifact workspace_layout protocol)
+    set(_tgt "glimmer_${_glimmer_host_test}_test")
+    if(TARGET ${_tgt})
+      set(_tgt "glimmer_${_glimmer_host_test}_host_test")
+    endif()
+    add_executable(${_tgt} "${CMAKE_SOURCE_DIR}/tests/glimmer_${_glimmer_host_test}_test.cpp")
+    target_include_directories(${_tgt} PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}
+      ${CMAKE_SOURCE_DIR}/include
+    )
+    if(MSVC)
+      target_compile_options(${_tgt} PRIVATE /UNDEBUG)
+    else()
+      target_compile_options(${_tgt} PRIVATE -UNDEBUG)
+    endif()
+    add_test(NAME ${_tgt} COMMAND ${_tgt})
+  endforeach()
+
   add_executable(glimmer_vision_ref_test
     "${CMAKE_SOURCE_DIR}/tests/glimmer_vision_ref_test.cpp"
     glimmer_vision.cpp

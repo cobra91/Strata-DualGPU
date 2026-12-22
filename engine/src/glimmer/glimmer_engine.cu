@@ -3978,4 +3978,184 @@ std::vector<BatchResult> GlimmerEngine::generate_batch(const std::vector<BatchRe
     return results;
 }
 
+#ifndef STRATA_USE_HIP
+GlimmerEngineDiagnostics GlimmerEngine::diagnostics(int dev) const {
+    const auto& im = *impl_;
+    const auto& w = im.ws[dev];
+    GlimmerEngineDiagnostics d{};
+    d.max_chunk = im.kMaxChunk;
+    d.max_k = im.max_k;
+    d.target_sw_win = im.target_sw_win;
+    d.target_swa_ring_cap = im.target_swa_ring_cap;
+    d.target_swa_oldest = im.ledger->target_swa_oldest();
+    d.kv_valid_end = im.ledger->kv_valid_end();
+    d.kv_corrupted = im.ledger->kv_corrupted();
+    d.disable_tc16 = im.disable_tc16;
+    d.allow_tc16 = im.allow_tc16(w);
+    d.allow_sm61_dp4a = im.allow_sm61_dp4a(w);
+    d.use_dflash_tree = im.use_dflash_tree;
+    d.use_kv_split = im.use_kv_split;
+    d.taps_bf16 = im.taps_bf16;
+    d.has_taps_bf16 = (w.taps_bf16 != nullptr);
+    d.has_taps_f32 = (w.taps != nullptr);
+    d.has_kv_part_o = (w.kv_part_o != nullptr);
+    d.has_pf_scratch = (w.pf_scratch != nullptr);
+    d.sel_on_host = im.model.sel_on_host;
+    d.logits_aliased = w.logits_aliased;
+    d.kv_part_o_aliased = w.kv_part_o_aliased;
+    d.model_vram_bytes = im.model.vram_bytes[dev];
+    d.ws_alloc_bytes = w.alloc_bytes;
+    d.itemized_sum_bytes = w.bytes_lt_ws + w.bytes_res + w.bytes_x_norm +
+                           w.bytes_arena_a + w.bytes_arena_b + w.bytes_shared_act +
+                           w.bytes_pf_scratch + w.bytes_nc_deq + w.bytes_target_kv +
+                           w.bytes_draft_kv + w.bytes_kv_part_o + w.bytes_logits +
+                           w.bytes_taps + w.bytes_draft_scratch + w.bytes_misc;
+    d.bytes_pf_scratch = w.bytes_pf_scratch;
+    d.bytes_taps = w.bytes_taps;
+    d.sel_bytes = im.model.df_cfg.enabled
+        ? (im.model.df_sel_pred.bytes + im.model.df_sel_succ.bytes)
+        : 0u;
+    d.host_mapped_bytes = im.model.host_mapped_bytes;
+    d.nc_deq_elems = w.nc_deq_elems;
+    if (im.h_tree_parent.size() > 2) d.tree_parent_2 = im.h_tree_parent[2];
+    if (im.h_tree_pos.size() > 2) d.tree_pos_2 = im.h_tree_pos[2];
+    if (im.h_tree_mask.size() > 2) d.tree_mask_2 = im.h_tree_mask[2];
+    return d;
+}
+
+std::vector<int32_t> GlimmerEngine::slot_cached_prompt(int slot) const {
+    return impl_->ledger->slot_state(slot).cached_prompt;
+}
+
+bool GlimmerEngine::slot_kv_corrupted(int slot) const {
+    return impl_->ledger->slot_state(slot).kv_corrupted;
+}
+
+bool GlimmerEngine::is_graph_ready(int bucket_width, int dev) const {
+    return impl_->graph_cache.has_ready(bucket_width, dev);
+}
+
+void GlimmerEngine::forward_target_for_test(const int32_t* token_ids, int T, int pos0,
+                                            bool compute_logits, bool capture_taps, bool allow_graph) {
+    impl_->forward_target(token_ids, T, pos0, compute_logits, capture_taps, allow_graph, 0);
+}
+
+std::vector<float> GlimmerEngine::read_logits_for_test(int vocab_size) const {
+    const auto& w = impl_->ws[0];
+    GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+    std::vector<float> logits(static_cast<size_t>(vocab_size));
+    GLIMMER_CUDA_CHECK(cudaMemcpy(logits.data(), w.logits,
+                                  logits.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    return logits;
+}
+
+std::vector<int32_t> GlimmerEngine::draft_propose_for_test(int32_t anchor_id, int df_pos) {
+    return impl_->draft_propose(anchor_id, df_pos);
+}
+
+void GlimmerEngine::set_eos_id_for_test(int32_t eos_id) {
+    impl_->model.cfg.eos_id = eos_id;
+}
+
+bool GlimmerEngine::will_consume_q8_1_for_test(int ggml_type, int K, int N,
+                                               const void* ptr, int T) const {
+    GpuMatrix m{const_cast<void*>(ptr), ggml_type, K, N, 0, 0};
+    return impl_->will_consume_q8_1(impl_->ws[0], m, T);
+}
+
+void GlimmerEngine::project_for_test(int ggml_type, const void* d_ptr, int K, int N, size_t bytes,
+                                     const float* x_f32, float* y_f32, int T, bool reuse_q8_1,
+                                     bool* out_q8_1_valid, bool* out_nc_img_valid,
+                                     int* out_x_f16_fmt) {
+    auto& w = impl_->ws[0];
+    GpuMatrix m{const_cast<void*>(d_ptr), ggml_type, K, N, bytes, 0};
+    impl_->project_inner(w, m, x_f32, y_f32, T, reuse_q8_1);
+    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+    if (out_q8_1_valid) *out_q8_1_valid = w.act_state.q8_1_valid;
+    if (out_nc_img_valid) *out_nc_img_valid = w.act_state.nc_img_valid;
+    if (out_x_f16_fmt) *out_x_f16_fmt = static_cast<int>(w.act_state.x_f16_fmt);
+}
+
+void GlimmerEngine::verify_shared_act_disjoint_for_test() const {
+    const auto& im = *impl_;
+    const auto& w = im.ws[0];
+    const size_t q8_blocks = static_cast<size_t>(im.kMaxChunk) * ((static_cast<size_t>(im.max_k) + 31u) / 32u);
+    const size_t act_scratch = std::max({
+        q8_blocks * 36u,
+        static_cast<size_t>(im.kMaxChunk) * im.max_k * sizeof(__half)});
+    const size_t nc_img_bytes = 6u * strata::nemochonk::nc_act_img_col_bytes(im.max_k);
+    const uintptr_t act_lo = reinterpret_cast<uintptr_t>(w.q8_1);
+    const uintptr_t act_hi = act_lo + act_scratch;
+    const uintptr_t img_lo = reinterpret_cast<uintptr_t>(w.nc_act_img);
+    const uintptr_t img_hi = img_lo + nc_img_bytes;
+    if (w.nc_act_img == nullptr || w.x_f16 == nullptr || w.q8_1 == nullptr) {
+        throw std::runtime_error("workspace activation buffers must be allocated");
+    }
+    if (reinterpret_cast<void*>(w.nc_act_img) == reinterpret_cast<void*>(w.x_f16) ||
+        reinterpret_cast<void*>(w.nc_act_img) == w.q8_1 ||
+        !(img_hi <= act_lo || act_hi <= img_lo)) {
+        throw std::runtime_error("w.nc_act_img aliases or overlaps shared_act");
+    }
+}
+
+void GlimmerEngine::set_nc_deq_elems_for_test(size_t elems) {
+    impl_->ws[0].nc_deq_elems = elems;
+}
+
+void* GlimmerEngine::q8_1_buf_for_test() const {
+    return impl_->ws[0].q8_1;
+}
+
+void* GlimmerEngine::stream_for_test() const {
+    return static_cast<void*>(impl_->ws[0].stream);
+}
+
+void GlimmerEngine::mark_q8_1_valid_for_test(int T) {
+    impl_->ws[0].apply_act(ActBufAction::FusedS2GateQ8_1, T);
+}
+
+void GlimmerEngine::verify_taps_bf16_compact_for_test() const {
+    const auto& tw = impl_->ws[0];
+    const int H = impl_->model.cfg.n_embd;
+    const int row_elems = 5 * H;
+    std::vector<__nv_bfloat16> h_src(static_cast<size_t>(16) * row_elems);
+    for (int r = 0; r < 16; ++r) {
+        const float val = static_cast<float>(r + 1) * 0.25f;
+        const __nv_bfloat16 bval = __float2bfloat16(val);
+        for (int c = 0; c < row_elems; c += 128) {
+            h_src[static_cast<size_t>(r) * row_elems + c] = bval;
+        }
+    }
+    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(tw.taps_bf16, h_src.data(),
+                                       h_src.size() * sizeof(__nv_bfloat16),
+                                       cudaMemcpyHostToDevice, tw.stream));
+    const int32_t nonid_path[3] = {0, 2, 5};
+    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(tw.d_tree_path, nonid_path, sizeof(nonid_path),
+                                       cudaMemcpyHostToDevice, tw.stream));
+    const unsigned n_vec = static_cast<unsigned>(row_elems >> 3);
+    kernels::k_compact_tree_taps_bf16<<<(n_vec + 255u) / 256u, 256, 0, tw.stream>>>(
+        tw.taps_bf16, tw.d_tree_path, H, 3);
+    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(tw.stream));
+    std::vector<__nv_bfloat16> h_got(static_cast<size_t>(3) * row_elems);
+    GLIMMER_CUDA_CHECK(cudaMemcpy(h_got.data(), tw.taps_bf16,
+                                  h_got.size() * sizeof(__nv_bfloat16),
+                                  cudaMemcpyDeviceToHost));
+    for (int i = 0; i < 3; ++i) {
+        const int src_r = nonid_path[i];
+        for (int c = 0; c < row_elems; c += 128) {
+            const uint16_t exp_b = *reinterpret_cast<const uint16_t*>(&h_src[static_cast<size_t>(src_r) * row_elems + c]);
+            const uint16_t got_b = *reinterpret_cast<const uint16_t*>(&h_got[static_cast<size_t>(i) * row_elems + c]);
+            if (got_b != exp_b) {
+                throw std::runtime_error("engine BF16 non-identity tap compaction mismatch");
+            }
+        }
+    }
+}
+void GlimmerEngine::compute_swa_ring_caps_for_test(int max_ctx, int sw_win, int max_write_t,
+                                                   int& out_alloc_cap, int& out_ring_cap, bool tight) {
+    Impl::compute_swa_ring_caps(max_ctx, sw_win, max_write_t, out_alloc_cap, out_ring_cap, tight);
+}
+#endif
+
 } // namespace strata::glimmer
