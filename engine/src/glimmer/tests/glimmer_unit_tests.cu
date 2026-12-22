@@ -4935,9 +4935,9 @@ static void test_swa_ring_tight_boundaries(const TempDir& tmp) {
     std::printf("[PASS] test_swa_ring_tight_boundaries (0-ULP bit-exact)\n");
 }
 
-static void test_q4k_gm_and_iq_grid_modes(const cudaDeviceProp& prop) {
+static void test_q4k_gm_zero_ulp(const cudaDeviceProp& prop) {
     if (prop.major < 8) {
-        std::printf("[SKIP] test_q4k_gm_and_iq_grid_modes (requires sm_80+)\n");
+        std::printf("[SKIP] test_q4k_gm_zero_ulp (requires sm_80+)\n");
         return;
     }
     constexpr int K = 512, N = 256, T_max = 16;
@@ -4978,9 +4978,9 @@ static void test_q4k_gm_and_iq_grid_modes(const cudaDeviceProp& prop) {
         for (int T : {4, 8, 12, 16}) {
             for (int bm : {32, 64}) {
                 y_ref.poison_nan(); y_got.poison_nan();
-                CHECK_TRUE(tc16::launch_tc16_wide(12, dw.ptr, dq.ptr, y_ref.ptr, K, N, T, 0, bm, false, 0),
+                CHECK_TRUE(tc16::launch_tc16_wide(12, dw.ptr, dq.ptr, y_ref.ptr, K, N, T, 0, bm, false),
                            "q4k wide baseline launch failed");
-                CHECK_TRUE(tc16::launch_tc16_wide(12, dw.ptr, dq.ptr, y_got.ptr, K, N, T, 0, bm, true, 0),
+                CHECK_TRUE(tc16::launch_tc16_wide(12, dw.ptr, dq.ptr, y_got.ptr, K, N, T, 0, bm, true),
                            "q4k wide gm launch failed");
                 GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
                 auto ref_h = y_ref.download();
@@ -5003,61 +5003,7 @@ static void test_q4k_gm_and_iq_grid_modes(const cudaDeviceProp& prop) {
         }
     }
 
-    // 2) IQ2_XXS(16), IQ2_XS(17), IQ3_XXS(18), IQ3_S(21), IQ2_S(22): grid modes 0 vs 1 vs 2 (0-ULP).
-    struct IqCase { int gt; size_t blk_bytes; };
-    const IqCase iq_cases[] = { {16, 66}, {17, 74}, {18, 98}, {21, 110}, {22, 82} };
-    for (const auto& ic : iq_cases) {
-        const size_t wbytes = static_cast<size_t>(N) * (K / 256) * ic.blk_bytes;
-        std::vector<uint8_t> hw(wbytes);
-        fill_rand_bytes(hw);
-        for (size_t off = 0; off < wbytes; off += ic.blk_bytes) {
-            const uint16_t d = 0x2C00u; // 0.0625
-            std::memcpy(hw.data() + off, &d, 2);
-        }
-        DeviceBuf<uint8_t> dw(wbytes);
-        dw.upload(hw);
-        DeviceBuf<float> y_ref(static_cast<size_t>(T_max) * N);
-        DeviceBuf<float> y_got(static_cast<size_t>(T_max) * N);
-        auto launch_iq_bm16 = [&](int mode, int T, float* out) -> bool {
-            if (ic.gt == 22) return tc16::launch_tc16_iq2s(dw.ptr, dq.ptr, out, K, N, T, 0, mode);
-            if (ic.gt == 18 || ic.gt == 21) return tc16::launch_tc16_iq3(ic.gt, dw.ptr, dq.ptr, out, K, N, T, 0, mode);
-            return tc16::launch_tc16_ext(ic.gt, dw.ptr, dq.ptr, out, K, N, T, 0, mode);
-        };
-        for (int T : {8, 16}) {
-            y_ref.poison_nan();
-            CHECK_TRUE(launch_iq_bm16(0, T, y_ref.ptr), "iq bm16 mode=0 launch failed");
-            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
-            auto ref_h = y_ref.download();
-            ref_h.resize(static_cast<size_t>(T) * N);
-            for (int mode : {1, 2}) {
-                y_got.poison_nan();
-                CHECK_TRUE(launch_iq_bm16(mode, T, y_got.ptr), "iq bm16 launch failed");
-                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
-                auto got_h = y_got.download();
-                got_h.resize(static_cast<size_t>(T) * N);
-                check_zero_ulp_bits(ref_h, got_h,
-                                    "iq_bm16 gt=" + std::to_string(ic.gt) + " mode=" + std::to_string(mode) + " T=" + std::to_string(T));
-            }
-            // Wide BM=32
-            y_ref.poison_nan();
-            CHECK_TRUE(tc16::launch_tc16_wide(ic.gt, dw.ptr, dq.ptr, y_ref.ptr, K, N, T, 0, 32, false, 0),
-                       "iq wide mode=0 launch failed");
-            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
-            auto ref_w = y_ref.download();
-            ref_w.resize(static_cast<size_t>(T) * N);
-            for (int mode : {1, 2}) {
-                y_got.poison_nan();
-                CHECK_TRUE(tc16::launch_tc16_wide(ic.gt, dw.ptr, dq.ptr, y_got.ptr, K, N, T, 0, 32, false, mode),
-                           "iq wide launch failed");
-                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
-                auto got_w = y_got.download();
-                got_w.resize(static_cast<size_t>(T) * N);
-                check_zero_ulp_bits(ref_w, got_w,
-                                    "iq_wide gt=" + std::to_string(ic.gt) + " mode=" + std::to_string(mode) + " T=" + std::to_string(T));
-            }
-        }
-    }
-    std::printf("[PASS] test_q4k_gm_and_iq_grid_modes (0-ULP bit-exact)\n");
+    std::printf("[PASS] test_q4k_gm_zero_ulp (0-ULP bit-exact)\n");
 }
 
 static void test_kvq_fuse_and_batch_sync_consolidate(const TempDir& tmp) {
@@ -5185,7 +5131,7 @@ int main() {
         test_swa_resume_ring_window(tmp);
         test_zero_ulp_determinism_and_graph_parity(tmp);
         test_swa_ring_tight_boundaries(tmp);
-        test_q4k_gm_and_iq_grid_modes(prop);
+        test_q4k_gm_zero_ulp(prop);
         test_kvq_fuse_and_batch_sync_consolidate(tmp);
 
         std::printf("[glimmer_unit_tests] ALL TESTS PASSED\n");

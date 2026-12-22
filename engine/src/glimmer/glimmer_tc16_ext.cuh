@@ -139,7 +139,7 @@ __device__ __forceinline__ void reduce_and_store_16r(
 }
 
 // ---- IQ2_XS (17, 74 B / 256w, 16-elem sub-scales -> m16n8k16) ----
-template <int NTILES, int GRID_MODE = 0>
+template <int NTILES>
 __global__ void __launch_bounds__(256) k_tc16_iq2xs_2stage(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int n_in, int n_out, int T) {
@@ -155,9 +155,7 @@ __global__ void __launch_bounds__(256) k_tc16_iq2xs_2stage(
     const size_t rbytes = static_cast<size_t>(chunks) * CHUNK_BYTES;
 
     __shared__ alignas(16) uint32_t sw[2][16][20];
-    __shared__ alignas(16) uint64_t s_grid[GRID_MODE == 0 ? 512 : 1];
-    __shared__ alignas(16) uint32_t s_grid_lo[GRID_MODE == 1 ? 512 : 1];
-    __shared__ alignas(16) uint32_t s_grid_hi[GRID_MODE == 1 ? 512 : 1];
+    __shared__ alignas(16) uint64_t s_grid[512];
     __shared__ union {
         struct {
             alignas(16) int8_t xq[2][BN][272];
@@ -166,26 +164,7 @@ __global__ void __launch_bounds__(256) k_tc16_iq2xs_2stage(
         float red[8][BN][17];
     } u;
 
-    if constexpr (GRID_MODE == 0) {
-        for (int i = tid; i < 512; i += 256) s_grid[i] = strata::nemochonk::iq::c_iq2xs_grid[i];
-    } else if constexpr (GRID_MODE == 1) {
-        for (int i = tid; i < 512; i += 256) {
-            const uint64_t gv = strata::nemochonk::iq::c_iq2xs_grid[i];
-            s_grid_lo[i] = static_cast<uint32_t>(gv);
-            s_grid_hi[i] = static_cast<uint32_t>(gv >> 32);
-        }
-    }
-    auto load_iq2xs_u32 = [&](uint32_t idx, int hi_w) -> uint32_t {
-        if constexpr (GRID_MODE == 0) {
-            const uint64_t gv = s_grid[idx];
-            return static_cast<uint32_t>(hi_w ? (gv >> 32) : gv);
-        } else if constexpr (GRID_MODE == 1) {
-            return hi_w ? s_grid_hi[idx] : s_grid_lo[idx];
-        } else {
-            const uint32_t* p32 = reinterpret_cast<const uint32_t*>(&strata::nemochonk::iq::c_iq2xs_grid[idx]);
-            return __ldg(p32 + hi_w);
-        }
-    };
+    for (int i = tid; i < 512; i += 256) s_grid[i] = strata::nemochonk::iq::c_iq2xs_grid[i];
 
     const int w_row = tid >> 4, w_col = tid & 15;
     const bool w_ok = (m0 + w_row) < n_out;
@@ -221,10 +200,12 @@ __global__ void __launch_bounds__(256) k_tc16_iq2xs_2stage(
             const float dw1 = v1 ? (d1_all * (0.5f + static_cast<float>(h16 ? (scb1 >> 4) : (scb1 & 0xFu)))) : 0.0f;
             const uint16_t q0 = v0 ? smem_u16_a2(blk0 + 2 + (4 * b + l) * 2) : 0u;
             const uint16_t q1 = v1 ? smem_u16_a2(blk1 + 2 + (4 * b + l) * 2) : 0u;
+            const uint64_t g0 = v0 ? s_grid[q0 & 511u] : 0ULL;
+            const uint64_t g1 = v1 ? s_grid[q1 & 511u] : 0ULL;
             const uint8_t s0 = v0 ? ksigns_iq2xs(q0 >> 9) : 0u;
             const uint8_t s1 = v1 ? ksigns_iq2xs(q1 >> 9) : 0u;
-            const uint32_t a0 = v0 ? apply_sign_nib4(load_iq2xs_u32(q0 & 511u, half_w), half_w ? (s0 >> 4) : (s0 & 0xFu)) : 0u;
-            const uint32_t a1 = v1 ? apply_sign_nib4(load_iq2xs_u32(q1 & 511u, half_w), half_w ? (s1 >> 4) : (s1 & 0xFu)) : 0u;
+            const uint32_t a0 = v0 ? apply_sign_nib4(static_cast<uint32_t>(half_w ? (g0 >> 32) : g0), half_w ? (s0 >> 4) : (s0 & 0xFu)) : 0u;
+            const uint32_t a1 = v1 ? apply_sign_nib4(static_cast<uint32_t>(half_w ? (g1 >> 32) : g1), half_w ? (s1 >> 4) : (s1 & 0xFu)) : 0u;
 #pragma unroll
             for (int nt = 0; nt < NTILES; ++nt) {
                 const int tg = nt * 8 + g;
@@ -248,7 +229,7 @@ __global__ void __launch_bounds__(256) k_tc16_iq2xs_2stage(
 }
 
 // ---- IQ2_XXS (16, 66 B / 256w, 32-elem scales -> m16n8k32) ----
-template <int NTILES, int GRID_MODE = 0>
+template <int NTILES>
 __global__ void __launch_bounds__(256) k_tc16_iq2xxs_2stage(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int n_in, int n_out, int T) {
@@ -264,9 +245,7 @@ __global__ void __launch_bounds__(256) k_tc16_iq2xxs_2stage(
     const size_t rbytes = static_cast<size_t>(chunks) * CHUNK_BYTES;
 
     __shared__ alignas(16) uint32_t sw[2][16][18];
-    __shared__ alignas(16) uint64_t s_grid[GRID_MODE == 0 ? 256 : 1];
-    __shared__ alignas(16) uint32_t s_grid_lo[GRID_MODE == 1 ? 256 : 1];
-    __shared__ alignas(16) uint32_t s_grid_hi[GRID_MODE == 1 ? 256 : 1];
+    __shared__ alignas(16) uint64_t s_grid[256];
     __shared__ union {
         struct {
             alignas(16) int8_t xq[2][BN][272];
@@ -275,26 +254,7 @@ __global__ void __launch_bounds__(256) k_tc16_iq2xxs_2stage(
         float red[8][BN][17];
     } u;
 
-    if constexpr (GRID_MODE == 0) {
-        for (int i = tid; i < 256; i += 256) s_grid[i] = strata::nemochonk::iq::c_iq2xxs_grid[i];
-    } else if constexpr (GRID_MODE == 1) {
-        for (int i = tid; i < 256; i += 256) {
-            const uint64_t gv = strata::nemochonk::iq::c_iq2xxs_grid[i];
-            s_grid_lo[i] = static_cast<uint32_t>(gv);
-            s_grid_hi[i] = static_cast<uint32_t>(gv >> 32);
-        }
-    }
-    auto load_iq2xxs_u32 = [&](uint32_t idx, int hi_w) -> uint32_t {
-        if constexpr (GRID_MODE == 0) {
-            const uint64_t gv = s_grid[idx];
-            return static_cast<uint32_t>(hi_w ? (gv >> 32) : gv);
-        } else if constexpr (GRID_MODE == 1) {
-            return hi_w ? s_grid_hi[idx] : s_grid_lo[idx];
-        } else {
-            const uint32_t* p32 = reinterpret_cast<const uint32_t*>(&strata::nemochonk::iq::c_iq2xxs_grid[idx]);
-            return __ldg(p32 + hi_w);
-        }
-    };
+    for (int i = tid; i < 256; i += 256) s_grid[i] = strata::nemochonk::iq::c_iq2xxs_grid[i];
 
     const int w_row = tid >> 4, w_col = tid & 15;
     const bool w_ok = (m0 + w_row) < n_out;
@@ -327,14 +287,18 @@ __global__ void __launch_bounds__(256) k_tc16_iq2xxs_2stage(
         const float dw0 = v0 ? (d0_all * (0.5f + static_cast<float>(aux1_0 >> 28))) : 0.0f;
         const float dw1 = v1 ? (d1_all * (0.5f + static_cast<float>(aux1_1 >> 28))) : 0.0f;
 
+        const uint64_t g0l = v0 ? s_grid[(aux0_0 >> (8 * l_lo)) & 0xFFu] : 0ULL;
+        const uint64_t g0h = v0 ? s_grid[(aux0_0 >> (8 * l_hi)) & 0xFFu] : 0ULL;
+        const uint64_t g1l = v1 ? s_grid[(aux0_1 >> (8 * l_lo)) & 0xFFu] : 0ULL;
+        const uint64_t g1h = v1 ? s_grid[(aux0_1 >> (8 * l_hi)) & 0xFFu] : 0ULL;
         const uint8_t s0l = v0 ? ksigns_iq2xs((aux1_0 >> (7 * l_lo)) & 127u) : 0u;
         const uint8_t s0h = v0 ? ksigns_iq2xs((aux1_0 >> (7 * l_hi)) & 127u) : 0u;
         const uint8_t s1l = v1 ? ksigns_iq2xs((aux1_1 >> (7 * l_lo)) & 127u) : 0u;
         const uint8_t s1h = v1 ? ksigns_iq2xs((aux1_1 >> (7 * l_hi)) & 127u) : 0u;
-        const uint32_t a0 = v0 ? apply_sign_nib4(load_iq2xxs_u32((aux0_0 >> (8 * l_lo)) & 0xFFu, half_w), half_w ? (s0l >> 4) : (s0l & 0xFu)) : 0u;
-        const uint32_t a2 = v0 ? apply_sign_nib4(load_iq2xxs_u32((aux0_0 >> (8 * l_hi)) & 0xFFu, half_w), half_w ? (s0h >> 4) : (s0h & 0xFu)) : 0u;
-        const uint32_t a1 = v1 ? apply_sign_nib4(load_iq2xxs_u32((aux0_1 >> (8 * l_lo)) & 0xFFu, half_w), half_w ? (s1l >> 4) : (s1l & 0xFu)) : 0u;
-        const uint32_t a3 = v1 ? apply_sign_nib4(load_iq2xxs_u32((aux0_1 >> (8 * l_hi)) & 0xFFu, half_w), half_w ? (s1h >> 4) : (s1h & 0xFu)) : 0u;
+        const uint32_t a0 = v0 ? apply_sign_nib4(static_cast<uint32_t>(half_w ? (g0l >> 32) : g0l), half_w ? (s0l >> 4) : (s0l & 0xFu)) : 0u;
+        const uint32_t a2 = v0 ? apply_sign_nib4(static_cast<uint32_t>(half_w ? (g0h >> 32) : g0h), half_w ? (s0h >> 4) : (s0h & 0xFu)) : 0u;
+        const uint32_t a1 = v1 ? apply_sign_nib4(static_cast<uint32_t>(half_w ? (g1l >> 32) : g1l), half_w ? (s1l >> 4) : (s1l & 0xFu)) : 0u;
+        const uint32_t a3 = v1 ? apply_sign_nib4(static_cast<uint32_t>(half_w ? (g1h >> 32) : g1h), half_w ? (s1h >> 4) : (s1h & 0xFu)) : 0u;
 
 #pragma unroll
         for (int nt = 0; nt < NTILES; ++nt) {
@@ -1175,7 +1139,7 @@ inline bool launch_tc16_q8_0_splitk(const void* weights, const void* x_q8_1, flo
 }
 
 inline bool launch_tc16_ext(int ggml_type, const void* weights, const void* x_q8_1, float* y,
-                            int K, int N, int T, cudaStream_t s, int iq_grid_mode = 0) {
+                            int K, int N, int T, cudaStream_t s) {
     if ((K & 255) != 0 || T <= 0 || T > 16 || (reinterpret_cast<uintptr_t>(weights) & 3u) != 0) return false;
     const bool even_chunks = (((static_cast<size_t>(N) * (K >> 8)) & 1u) == 0);
     const unsigned grid = static_cast<unsigned>((N + 15) / 16);
@@ -1199,29 +1163,13 @@ inline bool launch_tc16_ext(int ggml_type, const void* weights, const void* x_q8
         return cudaGetLastError() == cudaSuccess;
     case 16: // IQ2_XXS
         if (!even_chunks) return false;
-        if (iq_grid_mode == 1) {
-            if (t8) ext::k_tc16_iq2xxs_2stage<1, 1><<<grid, 256, 0, s>>>(w, x, y, K, N, T);
-            else    ext::k_tc16_iq2xxs_2stage<2, 1><<<grid, 256, 0, s>>>(w, x, y, K, N, T);
-        } else if (iq_grid_mode == 2) {
-            if (t8) ext::k_tc16_iq2xxs_2stage<1, 2><<<grid, 256, 0, s>>>(w, x, y, K, N, T);
-            else    ext::k_tc16_iq2xxs_2stage<2, 2><<<grid, 256, 0, s>>>(w, x, y, K, N, T);
-        } else {
-            if (t8) ext::k_tc16_iq2xxs_2stage<1, 0><<<grid, 256, 0, s>>>(w, x, y, K, N, T);
-            else    ext::k_tc16_iq2xxs_2stage<2, 0><<<grid, 256, 0, s>>>(w, x, y, K, N, T);
-        }
+        if (t8) ext::k_tc16_iq2xxs_2stage<1><<<grid, 256, 0, s>>>(w, x, y, K, N, T);
+        else    ext::k_tc16_iq2xxs_2stage<2><<<grid, 256, 0, s>>>(w, x, y, K, N, T);
         return cudaGetLastError() == cudaSuccess;
     case 17: // IQ2_XS
         if (!even_chunks) return false;
-        if (iq_grid_mode == 1) {
-            if (t8) ext::k_tc16_iq2xs_2stage<1, 1><<<grid, 256, 0, s>>>(w, x, y, K, N, T);
-            else    ext::k_tc16_iq2xs_2stage<2, 1><<<grid, 256, 0, s>>>(w, x, y, K, N, T);
-        } else if (iq_grid_mode == 2) {
-            if (t8) ext::k_tc16_iq2xs_2stage<1, 2><<<grid, 256, 0, s>>>(w, x, y, K, N, T);
-            else    ext::k_tc16_iq2xs_2stage<2, 2><<<grid, 256, 0, s>>>(w, x, y, K, N, T);
-        } else {
-            if (t8) ext::k_tc16_iq2xs_2stage<1, 0><<<grid, 256, 0, s>>>(w, x, y, K, N, T);
-            else    ext::k_tc16_iq2xs_2stage<2, 0><<<grid, 256, 0, s>>>(w, x, y, K, N, T);
-        }
+        if (t8) ext::k_tc16_iq2xs_2stage<1><<<grid, 256, 0, s>>>(w, x, y, K, N, T);
+        else    ext::k_tc16_iq2xs_2stage<2><<<grid, 256, 0, s>>>(w, x, y, K, N, T);
         return cudaGetLastError() == cudaSuccess;
     case 19: // IQ1_S
         if (!even_chunks) return false;

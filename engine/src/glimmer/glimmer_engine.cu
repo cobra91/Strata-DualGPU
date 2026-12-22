@@ -1517,7 +1517,7 @@ struct GlimmerEngine::Impl {
             }
             if (tc16_bm_mode != 16 &&
                 tc16::launch_tc16_wide(mat.ggml_type, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream,
-                                       tc16_bm_mode, runtime_flags.tc16_q4k_gm, runtime_flags.iq_grid_mode)) {
+                                       tc16_bm_mode, runtime_flags.tc16_q4k_gm)) {
                 return;
             }
             if (mat.ggml_type == 12 &&
@@ -1529,18 +1529,18 @@ struct GlimmerEngine::Impl {
                 return;
             }
             if (mat.ggml_type == 22 &&
-                tc16::launch_tc16_iq2s(mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream, runtime_flags.iq_grid_mode)) {
+                tc16::launch_tc16_iq2s(mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream)) {
                 return;
             }
             if ((mat.ggml_type == 18 || mat.ggml_type == 21) &&
-                tc16::launch_tc16_iq3(mat.ggml_type, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream, runtime_flags.iq_grid_mode)) {
+                tc16::launch_tc16_iq3(mat.ggml_type, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream)) {
                 return;
             }
             if (mat.ggml_type == 8 && mat.n_out <= 1024 && w.kv_part_o != nullptr &&
                 tc16::launch_tc16_q8_0_splitk(mat.d_ptr, w.q8_1, y_f32, w.kv_part_o, K, N, T, w.stream)) {
                 return;
             }
-            if (tc16::launch_tc16_ext(mat.ggml_type, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream, runtime_flags.iq_grid_mode)) {
+            if (tc16::launch_tc16_ext(mat.ggml_type, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream)) {
                 return;
             }
             if (strata::kernels::dense_i8_tc_type_ok(mat.ggml_type) &&
@@ -1895,131 +1895,6 @@ struct GlimmerEngine::Impl {
                 }
                 break;
             }
-            // Opt-in terminal-layer prefill row pruning: keep all T KV writes 0-ULP bit-exact,
-            // then run Q/attn/gate/O/FFN/norm on row T-1 only (observable parity with T=1 decode).
-            if (runtime_flags.term_prune && !tree_active && last_layer && !is_tap_layer &&
-                compute_logits && !(capture_taps && T <= kMaxDraft) && T > 1 && pos0 >= 0) {
-                const bool use_rope = (cfg.sw_pattern[l] != 0);
-                const int sw_win = use_rope ? target_sw_win : 0;
-                const int kv_cap = use_rope ? target_swa_ring_cap : 0;
-                // Step A: KV-only projection + store for all T rows (0-ULP bit-exact).
-                project(w, lw.wk, w.x_norm, w.k, T, false);
-                project(w, lw.wv, w.x_norm, w.v, T, true);
-                if (kv_mode == KvMode::Q8_0) {
-                    kernels::k_qk_norm_rope_kv8<<<dim3(cfg.n_kv, T), cfg.head_dim / 2, 0, w.stream>>>(
-                        nullptr, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
-                        w.cache_k8[l], w.cache_v8[l], w.d_pos,
-                        cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
-                } else if (kv_mode == KvMode::Q5_0 || kv_mode == KvMode::Q4_0) {
-                    auto* ck = reinterpret_cast<uint8_t*>(w.cache_k8[l]);
-                    auto* cv = reinterpret_cast<uint8_t*>(w.cache_v8[l]);
-                    if (kv_mode == KvMode::Q5_0) {
-                        kernels::k_qk_norm_rope_kvq<true><<<dim3(cfg.n_kv, T), cfg.head_dim / 2, 0, w.stream>>>(
-                            nullptr, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr, ck, cv, w.d_pos,
-                            cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
-                    } else {
-                        kernels::k_qk_norm_rope_kvq<false><<<dim3(cfg.n_kv, T), cfg.head_dim / 2, 0, w.stream>>>(
-                            nullptr, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr, ck, cv, w.d_pos,
-                            cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
-                    }
-                } else {
-                    kernels::k_qk_norm_rope_kv<<<dim3(cfg.n_kv, T), cfg.head_dim / 2, 0, w.stream>>>(
-                        nullptr, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
-                        w.cache_k[l], w.cache_v[l], w.d_pos, max_ctx,
-                        cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
-                }
-                // Step B: row T-1 only (T=1). Advance d_pos to pos0 + T - 1 so RoPE/window match row T-1.
-                kernels::k_set_int<<<1, 1, 0, w.stream>>>(w.d_pos, pos0 + T - 1);
-                const float* x_last = w.x_norm + static_cast<size_t>(T - 1) * H;
-                float* res_last = w.res + static_cast<size_t>(T - 1) * H;
-                float* xnorm_last = w.x_norm + static_cast<size_t>(T - 1) * H;
-                project(w, lw.wq, x_last, w.q, 1, false);
-                project(w, lw.wgate, x_last, w.attn_gate, 1, true);
-                if (kv_mode == KvMode::Q8_0) {
-                    kernels::k_qk_norm_rope_kv8<<<dim3(cfg.n_head, 1), cfg.head_dim / 2, 0, w.stream>>>(
-                        w.q, nullptr, nullptr, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
-                        w.cache_k8[l], w.cache_v8[l], w.d_pos,
-                        cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
-                    if (use_kv_split && w.kv_part_o != nullptr &&
-                        cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
-                        const dim3 g1(cfg.n_kv, 1, kv_splits_t1);
-                        if (use_fast_exp2) {
-                            kernels::k_gqa_attention_q8_split_s1<2, true><<<g1, 256, 0, w.stream>>>(
-                                w.q, w.cache_k8[l], w.cache_v8[l],
-                                w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                                w.d_pos, 1, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, kv_splits_t1);
-                        } else {
-                            kernels::k_gqa_attention_q8_split_s1<2, false><<<g1, 256, 0, w.stream>>>(
-                                w.q, w.cache_k8[l], w.cache_v8[l],
-                                w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                                w.d_pos, 1, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, kv_splits_t1);
-                        }
-                        kernels::k_gqa_attention_q8_split_s2<<<dim3(cfg.n_head, 1), 128, 0, w.stream>>>(
-                            w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
-                            cfg.n_head, cfg.head_dim, kv_splits_t1);
-                    } else {
-                        kernels::k_gqa_attention_q8_w<<<dim3(cfg.n_head, 1), 256, 0, w.stream>>>(
-                            w.q, w.cache_k8[l], w.cache_v8[l], w.attn_out,
-                            w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale);
-                    }
-                } else if (kv_mode == KvMode::Q5_0 || kv_mode == KvMode::Q4_0) {
-                    const bool is_q5 = (kv_mode == KvMode::Q5_0);
-                    auto* ck = reinterpret_cast<uint8_t*>(w.cache_k8[l]);
-                    auto* cv = reinterpret_cast<uint8_t*>(w.cache_v8[l]);
-                    if (is_q5) {
-                        kernels::k_qk_norm_rope_kvq<true><<<dim3(cfg.n_head, 1), cfg.head_dim / 2, 0, w.stream>>>(
-                            w.q, nullptr, nullptr, lw.q_norm.d_ptr, lw.k_norm.d_ptr, ck, cv, w.d_pos,
-                            cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
-                        kernels::k_gqa_attention_kvq_w<true><<<dim3(cfg.n_head, 1), 256, 0, w.stream>>>(
-                            w.q, ck, cv, w.attn_out, w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale);
-                    } else {
-                        kernels::k_qk_norm_rope_kvq<false><<<dim3(cfg.n_head, 1), cfg.head_dim / 2, 0, w.stream>>>(
-                            w.q, nullptr, nullptr, lw.q_norm.d_ptr, lw.k_norm.d_ptr, ck, cv, w.d_pos,
-                            cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
-                        kernels::k_gqa_attention_kvq_w<false><<<dim3(cfg.n_head, 1), 256, 0, w.stream>>>(
-                            w.q, ck, cv, w.attn_out, w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale);
-                    }
-                } else {
-                    kernels::k_qk_norm_rope_kv<<<dim3(cfg.n_head, 1), cfg.head_dim / 2, 0, w.stream>>>(
-                        w.q, nullptr, nullptr, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
-                        w.cache_k[l], w.cache_v[l], w.d_pos, max_ctx,
-                        cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
-                    if (use_kv_split && w.kv_part_o != nullptr &&
-                        cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
-                        const dim3 g1(cfg.n_kv, 1, kv_splits_t1);
-                        if (use_fast_exp2) {
-                            kernels::k_gqa_attention_fp16_split_s1<2, true><<<g1, 256, 0, w.stream>>>(
-                                w.q, w.cache_k[l], w.cache_v[l],
-                                w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                                w.d_pos, 1, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, kv_splits_t1);
-                        } else {
-                            kernels::k_gqa_attention_fp16_split_s1<2, false><<<g1, 256, 0, w.stream>>>(
-                                w.q, w.cache_k[l], w.cache_v[l],
-                                w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                                w.d_pos, 1, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, kv_splits_t1);
-                        }
-                        kernels::k_gqa_attention_q8_split_s2<<<dim3(cfg.n_head, 1), 128, 0, w.stream>>>(
-                            w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
-                            cfg.n_head, cfg.head_dim, kv_splits_t1);
-                    } else {
-                        kernels::k_gqa_attention_fp16_w<<<dim3(cfg.n_head, 1), 256, 0, w.stream>>>(
-                            w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
-                            w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale);
-                    }
-                }
-                kernels::k_attn_gate<<<(q_dim + 255) / 256, 256, 0, w.stream>>>(w.attn_out, w.attn_gate, q_dim);
-                project(w, lw.wo, w.attn_out, w.branch, 1, false);
-                kernels::launch_residual_rmsnorm(
-                    res_last, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, xnorm_last, 1, H, cfg.rms_eps, w.stream);
-                project(w, lw.wffn_gate, xnorm_last, w.ffn_g, 1, false);
-                project(w, lw.wffn_up, xnorm_last, w.ffn_u, 1, true);
-                kernels::k_swiglu_inplace<<<(((I + 3) >> 2) + 255) / 256, 256, 0, w.stream>>>(w.ffn_g, w.ffn_u, I);
-                project(w, lw.wffn_down, w.ffn_act, w.branch, 1, false);
-                kernels::launch_residual_rmsnorm(
-                    res_last, w.branch, lw.post_ffw_norm.d_ptr, model.output_norm.d_ptr, xnorm_last, 1, H, cfg.rms_eps, w.stream);
-                break;
-            }
-
             // Q, K, V, Gate (reuse x_norm quantization; fuse uniform Q4_K into 1 launch when T in 4..16 on sm_80+)
             prof_op_cat = 0;
             if (allow_tc16(w) && T >= 4 && T <= 16 &&
