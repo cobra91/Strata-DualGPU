@@ -32,6 +32,7 @@ struct GlimmerLaunchConfig {
     int split_layer = 0;
     int max_batch = 1;
     HipOptions hip{};
+    bool vision_gpu = false;
 };
 
 struct GlimmerTensorContract {
@@ -253,6 +254,17 @@ inline int parse_tc16_bm(const char* val) noexcept {
     return 0;
 }
 
+inline int parse_iq_grid_mode(const char* val) noexcept {
+    if (val == nullptr || val[0] == '\0') {
+        return 0;
+    }
+    const std::string_view sv(val);
+    if (sv == "0") return 0;
+    if (sv == "1") return 1;
+    if (sv == "2") return 2;
+    return 0;
+}
+
 inline bool penalty_counts_prompt(const char* env_val) noexcept {
     // Matches glimmer_engine.cu and hip/glimmer_hip.cu: default is false unless explicitly enabled.
     return parse_env_bool(env_val, false);
@@ -269,6 +281,14 @@ struct GlimmerRuntimeFlags {
     bool pf_q8_q8tile = true;
     bool pf_kvq_q8tile = true;
     bool pf_q8tile = true;
+    bool vision_gpu = false;          // opt-in CUDA BF16 ViT path (default off: CPU path unchanged)
+    bool vision_gpu_resident = false; // opt-in full-tower VRAM residency when vision_gpu is true
+    bool swa_ring_tight = false;      // opt-in right-sized SWA KV ring (default off)
+    bool tc16_q4k_gm = false;         // opt-in exact group-major Q4_K TC16 metadata (default off)
+    int iq_grid_mode = 0;             // 0 = staged baseline, 1 = split hi/lo u32 SMEM, 2 = direct global
+    bool kvq_fuse_s2_gate = false;    // opt-in exact fused Q4_0/Q5_0 S2+gate (default off)
+    bool term_prune = false;          // opt-in terminal prefill row pruning (default off)
+    bool batch_sync_consolidate = false; // opt-in sampled-batch host-sync consolidation (default off)
 
     template <typename Lookup>
     static GlimmerRuntimeFlags from_lookup(Lookup&& lookup) {
@@ -283,6 +303,14 @@ struct GlimmerRuntimeFlags {
         flags.pf_q8_q8tile = parse_env_bool(lookup("GLIMMER_PF_Q8_Q8TILE"), true);
         flags.pf_kvq_q8tile = parse_env_bool(lookup("GLIMMER_PF_KVQ_Q8TILE"), true);
         flags.pf_q8tile = parse_env_bool(lookup("GLIMMER_PF_Q8TILE"), true);
+        flags.vision_gpu = parse_env_bool(lookup("GLIMMER_VISION_GPU"), false);
+        flags.vision_gpu_resident = parse_env_bool(lookup("GLIMMER_VISION_GPU_RESIDENT"), false);
+        flags.swa_ring_tight = parse_env_bool(lookup("GLIMMER_SWA_RING_TIGHT"), false);
+        flags.tc16_q4k_gm = parse_env_bool(lookup("GLIMMER_TC16_Q4K_GM"), false);
+        flags.iq_grid_mode = parse_iq_grid_mode(lookup("GLIMMER_IQ_GRID_MODE"));
+        flags.kvq_fuse_s2_gate = parse_env_bool(lookup("GLIMMER_KVQ_FUSE_S2_GATE"), false);
+        flags.term_prune = parse_env_bool(lookup("GLIMMER_TERM_PRUNE"), false);
+        flags.batch_sync_consolidate = parse_env_bool(lookup("GLIMMER_BATCH_SYNC_CONSOLIDATE"), false);
         return flags;
     }
 };

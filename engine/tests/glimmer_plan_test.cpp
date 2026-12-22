@@ -22,6 +22,7 @@ using strata::glimmer::image_placeholder_error;
 using strata::glimmer::kMuseGlimmerDescriptor;
 using strata::glimmer::parse_env_bool;
 using strata::glimmer::parse_env_tristate;
+using strata::glimmer::parse_iq_grid_mode;
 using strata::glimmer::parse_tc16_bm;
 using strata::glimmer::penalty_counts_prompt;
 using strata::glimmer::validate_batch_policy;
@@ -227,6 +228,7 @@ static void check_batch_policy() {
 static void check_launch_and_hip_options() {
     GlimmerLaunchConfig cfg;
     cfg.target_gguf = "Muse-Glimmer-1.5-30B.gguf";
+    assert(cfg.vision_gpu == false);
     assert(static_cast<bool>(validate_launch_config(cfg)));
 
 #if __cplusplus >= 202002L
@@ -361,6 +363,16 @@ static void check_env_flags() {
     assert(parse_tc16_bm("128") == 0);
     assert(parse_tc16_bm("32x") == 0);
 
+    // parse_iq_grid_mode checks.
+    assert(parse_iq_grid_mode(nullptr) == 0);
+    assert(parse_iq_grid_mode("") == 0);
+    assert(parse_iq_grid_mode("0") == 0);
+    assert(parse_iq_grid_mode("1") == 1);
+    assert(parse_iq_grid_mode("2") == 2);
+    assert(parse_iq_grid_mode("3") == 0);
+    assert(parse_iq_grid_mode("-1") == 0);
+    assert(parse_iq_grid_mode("1x") == 0);
+
     // GlimmerRuntimeFlags::from_lookup deterministic map checks.
     struct EnvEntry {
         const char* key;
@@ -388,6 +400,14 @@ static void check_env_flags() {
         assert(defaults.pf_q8_q8tile == true);
         assert(defaults.pf_kvq_q8tile == true);
         assert(defaults.pf_q8tile == true);
+        assert(defaults.vision_gpu == false);
+        assert(defaults.vision_gpu_resident == false);
+        assert(defaults.swa_ring_tight == false);
+        assert(defaults.tc16_q4k_gm == false);
+        assert(defaults.iq_grid_mode == 0);
+        assert(defaults.kvq_fuse_s2_gate == false);
+        assert(defaults.term_prune == false);
+        assert(defaults.batch_sync_consolidate == false);
     }
     {
         const EnvEntry overrides[] = {
@@ -401,9 +421,17 @@ static void check_env_flags() {
             {"GLIMMER_PF_Q8_Q8TILE", "0"},
             {"GLIMMER_PF_KVQ_Q8TILE", "false"},
             {"GLIMMER_PF_Q8TILE", "off"},
+            {"GLIMMER_VISION_GPU", "1"},
+            {"GLIMMER_VISION_GPU_RESIDENT", "true"},
+            {"GLIMMER_SWA_RING_TIGHT", "1"},
+            {"GLIMMER_TC16_Q4K_GM", "true"},
+            {"GLIMMER_IQ_GRID_MODE", "2"},
+            {"GLIMMER_KVQ_FUSE_S2_GATE", "on"},
+            {"GLIMMER_TERM_PRUNE", "yes"},
+            {"GLIMMER_BATCH_SYNC_CONSOLIDATE", "1"},
         };
         const GlimmerRuntimeFlags flags =
-            GlimmerRuntimeFlags::from_lookup(make_lookup(overrides, 10));
+            GlimmerRuntimeFlags::from_lookup(make_lookup(overrides, 18));
         assert(flags.penalty_prompt == true);
         assert(flags.bf16_prefill == true);
         assert(flags.fuse_q8_epi == false);
@@ -414,6 +442,14 @@ static void check_env_flags() {
         assert(flags.pf_q8_q8tile == false);
         assert(flags.pf_kvq_q8tile == false);
         assert(flags.pf_q8tile == false);
+        assert(flags.vision_gpu == true);
+        assert(flags.vision_gpu_resident == true);
+        assert(flags.swa_ring_tight == true);
+        assert(flags.tc16_q4k_gm == true);
+        assert(flags.iq_grid_mode == 2);
+        assert(flags.kvq_fuse_s2_gate == true);
+        assert(flags.term_prune == true);
+        assert(flags.batch_sync_consolidate == true);
     }
     {
         const EnvEntry mixed[] = {
@@ -424,9 +460,10 @@ static void check_env_flags() {
             {"GLIMMER_PROFILE", "on"},
             {"GLIMMER_LOW_VRAM", "0"},
             {"GLIMMER_TC16_BM", "64"},
+            {"GLIMMER_IQ_GRID_MODE", "1"},
         };
         const GlimmerRuntimeFlags flags =
-            GlimmerRuntimeFlags::from_lookup(make_lookup(mixed, 7));
+            GlimmerRuntimeFlags::from_lookup(make_lookup(mixed, 8));
         assert(flags.penalty_prompt == true);
         assert(flags.bf16_prefill == false);
         assert(flags.fuse_q8_epi == false);
@@ -437,6 +474,14 @@ static void check_env_flags() {
         assert(flags.pf_q8_q8tile == true);
         assert(flags.pf_kvq_q8tile == true);
         assert(flags.pf_q8tile == true);
+        assert(flags.vision_gpu == false);
+        assert(flags.vision_gpu_resident == false);
+        assert(flags.swa_ring_tight == false);
+        assert(flags.tc16_q4k_gm == false);
+        assert(flags.iq_grid_mode == 1);
+        assert(flags.kvq_fuse_s2_gate == false);
+        assert(flags.term_prune == false);
+        assert(flags.batch_sync_consolidate == false);
     }
 }
 
