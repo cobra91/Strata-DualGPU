@@ -119,6 +119,8 @@ public:
     // release_gpu_cache(), mode change, reload, or destruction.
     void set_gpu_mode(VisionGpuMode mode);
     void set_gpu_options(bool enabled, bool resident = false);
+    void set_num_threads(int n_threads);
+    int num_threads() const { return num_threads_; }
     VisionGpuMode gpu_mode() const { return gpu_mode_; }
     bool gpu_enabled() const { return gpu_mode_ != VisionGpuMode::Off; }
     bool gpu_resident() const { return gpu_mode_ == VisionGpuMode::Resident; }
@@ -137,6 +139,7 @@ private:
     bool loaded_ = false;
     bool gpu_opt_explicit_ = false;
     VisionGpuMode gpu_mode_ = VisionGpuMode::Off;
+    int num_threads_ = 0; // 0 = auto (hardware_concurrency)
     int proj_dim_ = 0;
     int image_size_ = kMuseGlimmerDescriptor.default_image_size;
     int patch_size_ = kMuseGlimmerDescriptor.default_patch_size;

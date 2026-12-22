@@ -60,21 +60,12 @@ struct BatchResult {
 
 class GlimmerEngine {
 public:
+    explicit GlimmerEngine(const GlimmerExecutionPlan& plan);
     explicit GlimmerEngine(const GlimmerLaunchConfig& cfg);
-
-    GlimmerEngine(const std::string& target_gguf, const std::string& draft_gguf,
-                  int gpus, int max_context, KvMode kv_mode = KvMode::Fp16,
-                  bool elastic = false, int kv_init_tokens = 4096,
-                  const std::string& mmproj_path = "", bool mmproj_keep_ram = true,
-                  int image_cache_mib = 512,
-                  const std::string& image_cache_dir = "",
-                  int image_cache_disk_mib = 2048,
-                  int image_cache_disk_days = 30,
-                  int split_layer = 0,
-                  int max_batch = 1,
-                  HipOptions hip = {});
+    static std::unique_ptr<GlimmerEngine> create(const GlimmerExecutionPlan& plan);
     ~GlimmerEngine();
 
+    const GlimmerExecutionPlan& plan() const;
     const GlimmerConfig& config() const;
     const DFlashConfig& draft_config() const;
     int max_batch() const;
@@ -137,7 +128,7 @@ public:
                       const std::function<bool(int done, int total, double elapsed_ms)>& on_chunk = nullptr,
                       const std::vector<int32_t>* penalty_prompt_override = nullptr);
 
-    // Run one lockstep decode step across active batch slots (sub-batched up to kMaxDraft=16).
+    // Run one lockstep decode step across active batch slots (sub-batched to the active decode tile width).
     void batch_decode_step(const std::vector<BatchStepSlot>& slots, std::vector<int32_t>& out_next);
 
 private:

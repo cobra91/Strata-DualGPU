@@ -409,9 +409,47 @@ int32_t sample_from_logits(const float* logits, int vocab, const SampleOptions& 
     return last_pos;
 }
 
+inline DeviceProfile query_cuda_device_profile(int dev) {
+    DeviceProfile p{};
+    p.backend = Backend::cuda;
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+        p.sm_major = prop.major;
+        p.sm_minor = prop.minor;
+        p.sm_count = prop.multiProcessorCount;
+        p.memory_bus_width_bits = prop.memoryBusWidth;
+        p.warp_size = prop.warpSize > 0 ? prop.warpSize : 32;
+        p.clock_khz = prop.clockRate;
+        p.can_map_host_memory = (prop.canMapHostMemory != 0);
+        p.unified_memory = (prop.unifiedAddressing != 0);
+    }
+    size_t free_b = 0, total_b = 0;
+    if (cudaSetDevice(dev) == cudaSuccess && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+        p.free_vram_bytes = static_cast<std::uint64_t>(free_b);
+        p.total_vram_bytes = static_cast<std::uint64_t>(total_b);
+    }
+    return p;
+}
+
+inline GlimmerExecutionPlan build_cuda_execution_plan(const GlimmerLaunchConfig& cfg,
+                                                      const GlimmerRuntimeFlags& flags) {
+    GlimmerExecutionBuilder b;
+    b.with_launch(cfg).with_flags(flags);
+    b.with_primary_device(query_cuda_device_profile(0));
+    if (cfg.gpus == 2) {
+        b.with_secondary_device(query_cuda_device_profile(1));
+    }
+    const GlimmerBuildResult res = b.build();
+    if (!res) {
+        throw std::invalid_argument(res.reason ? res.reason : "Invalid GlimmerExecutionPlan");
+    }
+    return res.plan;
+}
+
 } // namespace
 
 struct GlimmerEngine::Impl {
+    GlimmerExecutionPlan plan;
     GlimmerModelData model;
     int max_batch = 1;
     int slot_global_cap = 4096;
@@ -430,80 +468,33 @@ struct GlimmerEngine::Impl {
     bool mmproj_keep_ram = true;
     std::unique_ptr<GlimmerVision> vision;
     NcImageCache image_cache;
-    static bool init_low_vram(int low_vram_override) {
-        if (low_vram_override >= 0) return low_vram_override != 0;
-        size_t free_b = 0, total_b = 0;
-        if (cudaSetDevice(0) == cudaSuccess && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
-            constexpr size_t k17GiB = 17ull * 1024ull * 1024ull * 1024ull;
-            return total_b <= k17GiB;
-        }
-        return false;
-    }
-    static int init_max_chunk(int low_vram_override) {
-        const char* e = std::getenv("GLIMMER_PREFILL_CHUNK");
-        if (e && *e) return std::max(256, std::min(8192, std::atoi(e)));
-        if (low_vram_override >= 0) return (low_vram_override != 0) ? 256 : 1024;
-        size_t free_b = 0, total_b = 0;
-        if (cudaSetDevice(0) == cudaSuccess && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
-            constexpr size_t k13GiB = 13ull * 1024ull * 1024ull * 1024ull;
-            constexpr size_t k17GiB = 17ull * 1024ull * 1024ull * 1024ull;
-            if (total_b <= k13GiB) return 256;
-            if (total_b <= k17GiB) return 512;
-        }
-        return 1024;
-    }
-    const bool low_vram = init_low_vram(runtime_flags.low_vram_override);
-    const bool use_int8_pf = runtime_flags.int8_prefill;
-    const bool taps_bf16 = [this]() {
-        const char* e = std::getenv("GLIMMER_TAPS_BF16");
-        if (e && *e) return std::atoi(e) != 0;
-        return low_vram;
-    }();
-    const bool vram_report = (std::getenv("GLIMMER_VRAM_REPORT") != nullptr &&
-                              std::atoi(std::getenv("GLIMMER_VRAM_REPORT")) != 0);
-    const int kMaxChunk = init_max_chunk(runtime_flags.low_vram_override);
-    const int kv_splits_t1 = []() {
-        const char* e = std::getenv("GLIMMER_KV_SPLITS_T1");
-        return (e && *e) ? std::max(1, std::min(DeviceWorkspace::kMaxKvSplits, std::atoi(e))) : 64;
-    }();
-    const int kv_splits_t16 = []() {
-        const char* e = std::getenv("GLIMMER_KV_SPLITS_T16");
-        return (e && *e) ? std::max(1, std::min(DeviceWorkspace::kMaxKvSplits, std::atoi(e))) : 0;
-    }();
-    const bool use_fuse_s2_gate = (std::getenv("GLIMMER_FUSE_S2_GATE") == nullptr ||
-                                   std::atoi(std::getenv("GLIMMER_FUSE_S2_GATE")) != 0);
-    const bool use_fuse_ffn_gu = (std::getenv("GLIMMER_FUSE_FFN_GU") == nullptr ||
-                                  std::atoi(std::getenv("GLIMMER_FUSE_FFN_GU")) != 0);
-    const bool use_kv_tc_split = (std::getenv("GLIMMER_KV_TC_SPLIT") == nullptr ||
-                                  std::atoi(std::getenv("GLIMMER_KV_TC_SPLIT")) != 0);
-    const bool use_fast_exp2 = (std::getenv("GLIMMER_FAST_EXP2") != nullptr &&
-                                std::atoi(std::getenv("GLIMMER_FAST_EXP2")) != 0);
-    const bool disable_tc16 = (std::getenv("GLIMMER_NO_TC16") != nullptr &&
-                               std::atoi(std::getenv("GLIMMER_NO_TC16")) != 0);
-    const bool tap_pinned = (std::getenv("GLIMMER_TAP_PINNED") != nullptr &&
-                             std::atoi(std::getenv("GLIMMER_TAP_PINNED")) != 0);
-    const bool enable_kv_flash_fp32 = (std::getenv("GLIMMER_KV_FLASH_FP32") != nullptr &&
-                                       std::atoi(std::getenv("GLIMMER_KV_FLASH_FP32")) != 0);
-    const bool enable_sm61_dp4a = (std::getenv("GLIMMER_SM61_DP4A") != nullptr &&
-                                   std::atoi(std::getenv("GLIMMER_SM61_DP4A")) != 0);
+    const bool low_vram = false;
+    const bool use_int8_pf = false;
+    const bool taps_bf16 = false;
+    const bool vram_report = false;
+    const int kMaxChunk = 1024;
+    const int kv_splits_t1 = 64;
+    const int kv_splits_t16 = 0;
+    const bool use_fuse_s2_gate = true;
+    const bool use_fuse_ffn_gu = true;
+    const bool use_kv_tc_split = true;
+    const bool use_fast_exp2 = false;
+    const bool disable_tc16 = false;
+    const bool tap_pinned = false;
+    const bool enable_kv_flash_fp32 = false;
+    const bool enable_sm61_dp4a = false;
     bool allow_sm61_dp4a(const DeviceWorkspace& w) const {
         return enable_sm61_dp4a && ((w.sm_major == 6 && w.sm_minor >= 1) || w.sm_major >= 7);
     }
-    const bool use_suffix = (std::getenv("GLIMMER_SUFFIX") != nullptr &&
-                             std::atoi(std::getenv("GLIMMER_SUFFIX")) != 0);
-    const bool use_ze_spec = []() {
-        const char* e = std::getenv("GLIMMER_SPEC_MODE");
-        return e && (std::strcmp(e, "ze") == 0 || std::strcmp(e, "ZE") == 0);
-    }();
-    const bool use_dflash_tree = (std::getenv("GLIMMER_DFLASH_TREE") != nullptr &&
-                                  std::atoi(std::getenv("GLIMMER_DFLASH_TREE")) != 0);
+    const bool use_suffix = false;
+    const bool use_ze_spec = false;
+    const bool use_dflash_tree = false;
     bool tree_active = false;
     int32_t h_tree_parent[16] = {};
     int32_t h_tree_pos[16] = {};
     uint16_t h_tree_mask[16] = {};
     SuffixDrafter suffix;
-    const bool prof_ops = (std::getenv("GLIMMER_PROFILE_OPS") != nullptr &&
-                           std::atoi(std::getenv("GLIMMER_PROFILE_OPS")) != 0);
+    const bool prof_ops = false;
     struct OpStat { double ms = 0.0; uint64_t calls = 0; double bytes = 0.0; };
     OpStat op_stats[8];          // 0=qkvg, 1=attn, 2=wo, 3=ffn_gu, 4=ffn_dn, 5=lm_head, 6=norm_misc, 7=draft
     OpStat qtype_stats[64];      // indexed by ggml_type (0..63)
@@ -795,44 +786,69 @@ struct GlimmerEngine::Impl {
         }
     }
 
-    Impl(const std::string& target_gguf, const std::string& draft_gguf, int gpus, int max_context,
-         KvMode kv, bool use_elastic, int init_tokens, const std::string& mmproj, bool mmproj_ram,
-         int image_cache_mib, const std::string& image_cache_dir,
-         int image_cache_disk_mib, int image_cache_disk_days, int split_override, int batch_n = 1)
-        : max_batch(std::max(1, std::min(64, batch_n))),
-          max_ctx(std::max(64, max_context)), kv_mode(kv),
-          elastic(use_elastic),
-          use_kv_split(std::getenv("GLIMMER_KV_SPLIT") == nullptr ||
-                       std::atoi(std::getenv("GLIMMER_KV_SPLIT")) != 0),
-          runtime_flags(GlimmerRuntimeFlags::from_lookup([](const char* k) { return std::getenv(k); })),
-          kv_init_tokens(std::max(256, std::min(max_ctx, init_tokens))),
-          mmproj_path(mmproj), mmproj_keep_ram(mmproj_ram) {
-        const PlanCheck batch_chk = validate_batch_policy(batch_n, kv, use_elastic);
+    explicit Impl(const GlimmerExecutionPlan& exec_plan)
+        : plan(exec_plan),
+          max_batch(std::max(1, std::min(64, exec_plan.launch.max_batch))),
+          max_ctx(std::max(64, exec_plan.launch.max_context)),
+          kv_mode(exec_plan.launch.kv_mode),
+          elastic(exec_plan.launch.elastic),
+          use_kv_split(exec_plan.flags.kv_split),
+          runtime_flags(exec_plan.flags),
+          kv_init_tokens(std::max(256, std::min(max_ctx, exec_plan.launch.kv_init_tokens))),
+          mmproj_path(exec_plan.launch.mmproj_path),
+          mmproj_keep_ram(exec_plan.launch.mmproj_keep_ram),
+          low_vram(exec_plan.low_vram),
+          use_int8_pf(exec_plan.flags.int8_prefill),
+          taps_bf16(exec_plan.taps_bf16),
+          vram_report(exec_plan.flags.vram_report),
+          kMaxChunk(std::max(256, std::min(8192, exec_plan.prefill_chunk))),
+          kv_splits_t1(std::max(1, std::min(DeviceWorkspace::kMaxKvSplits, exec_plan.effective_kv_splits_t1))),
+          kv_splits_t16(exec_plan.effective_kv_splits_t16 > 0
+                            ? std::max(1, std::min(DeviceWorkspace::kMaxKvSplits, exec_plan.effective_kv_splits_t16))
+                            : 0),
+          use_fuse_s2_gate(exec_plan.flags.fuse_s2_gate),
+          use_fuse_ffn_gu(exec_plan.flags.fuse_ffn_gu),
+          use_kv_tc_split(exec_plan.flags.kv_tc_split),
+          use_fast_exp2(exec_plan.flags.fast_exp2),
+          disable_tc16(exec_plan.flags.no_tc16),
+          tap_pinned(exec_plan.flags.tap_pinned),
+          enable_kv_flash_fp32(exec_plan.flags.kv_flash_fp32),
+          enable_sm61_dp4a(exec_plan.flags.sm61_dp4a),
+          use_suffix(exec_plan.flags.suffix),
+          use_ze_spec(exec_plan.flags.ze_spec()),
+          use_dflash_tree(exec_plan.flags.dflash_tree),
+          prof_ops(exec_plan.flags.profile_ops) {
+        const auto& cfg_l = exec_plan.launch;
+        const PlanCheck batch_chk = validate_batch_policy(cfg_l.max_batch, cfg_l.kv_mode, cfg_l.elastic);
         if (!batch_chk) {
             throw std::invalid_argument(batch_chk.reason);
         }
-        if (image_cache_mib > 0) {
-            image_cache.budget = static_cast<size_t>(image_cache_mib) * 1024ULL * 1024ULL;
+        if (cfg_l.image_cache_mib > 0) {
+            image_cache.budget = static_cast<size_t>(cfg_l.image_cache_mib) * 1024ULL * 1024ULL;
         }
         if (!mmproj_path.empty()) {
             vision = std::make_unique<GlimmerVision>();
+            vision->set_gpu_mode(plan.vision_gpu_mode);
+            if (runtime_flags.ncxv_threads > 0) {
+                vision->set_num_threads(runtime_flags.ncxv_threads);
+            }
             std::string verr;
             if (!vision->load(mmproj_path, verr)) {
                 throw std::runtime_error("Failed to load --mmproj: " + verr);
             }
             std::fprintf(stderr, "[glimmer] vision mmproj loaded on CPU/RAM: %s (image_size=%d, proj_dim=%d)\n",
                          mmproj_path.c_str(), vision->image_size(), vision->proj_dim());
-            if (!image_cache_dir.empty() && image_cache_disk_mib > 0) {
+            if (!cfg_l.image_cache_dir.empty() && cfg_l.image_cache_disk_mib > 0) {
                 const uint64_t ident = NcImageDiskCache::identity(
                     mmproj_path, vision->image_size(), 16, 2, vision->proj_dim());
                 const std::string log_line = nc_image_disk().open(
-                    image_cache_dir, ident,
-                    static_cast<size_t>(image_cache_disk_mib) * 1024ULL * 1024ULL,
-                    image_cache_disk_days, vision->proj_dim());
+                    cfg_l.image_cache_dir, ident,
+                    static_cast<size_t>(cfg_l.image_cache_disk_mib) * 1024ULL * 1024ULL,
+                    cfg_l.image_cache_disk_days, vision->proj_dim());
                 std::fprintf(stderr, "[glimmer] %s\n", log_line.c_str());
             }
         }
-        model.load(target_gguf, draft_gguf, gpus, split_override);
+        model.load(cfg_l.target_gguf, cfg_l.draft_gguf, cfg_l.gpus, cfg_l.split_layer, runtime_flags, &plan);
 
         const auto& cfg = model.cfg;
         if (cfg.n_layers <= 0 ||
@@ -1020,8 +1036,7 @@ struct GlimmerEngine::Impl {
             ev_peer_done.create(1, cudaEventDisableTiming);
             GLIMMER_CUDA_CHECK(cudaSetDevice(0));
             h_stage_res.alloc(static_cast<size_t>(kMaxChunk) * H);
-            const char* env_pds = std::getenv("STRATA_PEER_DIRECT_SIGNAL");
-            peer_direct_signal = (env_pds != nullptr && std::atoi(env_pds) != 0);
+            peer_direct_signal = runtime_flags.peer_direct_signal;
             if (peer_direct_signal) {
                 h_peer_res.alloc(static_cast<size_t>(kMaxChunk) * H);
                 h_peer_flag.alloc(1);
@@ -1170,14 +1185,9 @@ struct GlimmerEngine::Impl {
             // Tiled-N prefill scratch: GLIMMER_NC_DEQ_MIB=0 keeps full I*H*2 B; default 64 MiB (48 MiB in low_vram).
             const size_t full_deq_elems = static_cast<size_t>(I) * H;
             size_t target_deq_elems = full_deq_elems;
-            if (const char* e_deq = std::getenv("GLIMMER_NC_DEQ_MIB")) {
-                const int mib = std::atoi(e_deq);
-                if (mib > 0) {
-                    target_deq_elems = static_cast<size_t>(mib) * 1024u * 1024u / sizeof(__nv_bfloat16);
-                }
-            } else {
-                const size_t default_mib = low_vram ? 48u : 64u;
-                target_deq_elems = default_mib * 1024u * 1024u / sizeof(__nv_bfloat16);
+            if (plan.effective_nc_deq_mib > 0) {
+                target_deq_elems = static_cast<size_t>(plan.effective_nc_deq_mib) * 1024u * 1024u /
+                                   sizeof(__nv_bfloat16);
             }
             w.nc_deq_elems = std::min(full_deq_elems, std::max(target_deq_elems, kv_part_o_need * 2u));
             b0 = w.alloc_bytes;
@@ -3496,32 +3506,24 @@ struct GlimmerEngine::Impl {
     }
 };
 
-GlimmerEngine::GlimmerEngine(const GlimmerLaunchConfig& cfg) {
-    const PlanCheck chk = validate_launch_config(cfg);
+GlimmerEngine::GlimmerEngine(const GlimmerExecutionPlan& plan) {
+    const PlanCheck chk = validate_launch_config(plan.launch);
     if (!chk) {
         throw std::invalid_argument(chk.reason);
     }
-    impl_ = std::make_unique<Impl>(cfg.target_gguf, cfg.draft_gguf, cfg.gpus, cfg.max_context, cfg.kv_mode,
-                                   cfg.elastic, cfg.kv_init_tokens, cfg.mmproj_path, cfg.mmproj_keep_ram,
-                                   cfg.image_cache_mib, cfg.image_cache_dir,
-                                   cfg.image_cache_disk_mib, cfg.image_cache_disk_days, cfg.split_layer,
-                                   cfg.max_batch);
+    impl_ = std::make_unique<Impl>(plan);
 }
 
-GlimmerEngine::GlimmerEngine(const std::string& target_gguf, const std::string& draft_gguf,
-                             int gpus, int max_context, KvMode kv_mode,
-                             bool elastic, int kv_init_tokens,
-                             const std::string& mmproj_path, bool mmproj_keep_ram,
-                             int image_cache_mib, const std::string& image_cache_dir,
-                             int image_cache_disk_mib, int image_cache_disk_days, int split_layer,
-                             int max_batch, HipOptions hip)
-    : GlimmerEngine(GlimmerLaunchConfig{
-          target_gguf, draft_gguf, gpus, max_context, kv_mode, elastic, kv_init_tokens,
-          mmproj_path, mmproj_keep_ram, image_cache_mib, image_cache_dir,
-          image_cache_disk_mib, image_cache_disk_days, split_layer, max_batch, hip}) {}
+GlimmerEngine::GlimmerEngine(const GlimmerLaunchConfig& cfg)
+    : GlimmerEngine(build_cuda_execution_plan(cfg, GlimmerRuntimeFlags::from_process_env())) {}
+
+std::unique_ptr<GlimmerEngine> GlimmerEngine::create(const GlimmerExecutionPlan& plan) {
+    return std::make_unique<GlimmerEngine>(plan);
+}
 
 GlimmerEngine::~GlimmerEngine() = default;
 
+const GlimmerExecutionPlan& GlimmerEngine::plan() const { return impl_->plan; }
 const GlimmerConfig& GlimmerEngine::config() const { return impl_->model.cfg; }
 const DFlashConfig& GlimmerEngine::draft_config() const { return impl_->model.df_cfg; }
 int GlimmerEngine::max_batch() const { return impl_->max_batch; }

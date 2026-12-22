@@ -188,16 +188,9 @@ public:
         host_allocs_.clear();
     }
 
-    static bool selector_host_pref(int dev) {
-        const char* env = std::getenv("GLIMMER_SELECTOR_HOST");
-        if (env && *env) {
-            if (std::strcmp(env, "1") == 0 || std::strcmp(env, "on") == 0 || std::strcmp(env, "true") == 0) {
-                return true;
-            }
-            if (std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0 || std::strcmp(env, "false") == 0) {
-                return false;
-            }
-        }
+    static bool selector_host_pref(int dev, SelectorPlacement pref = SelectorPlacement::Auto) {
+        if (pref == SelectorPlacement::HostPinned) return true;
+        if (pref == SelectorPlacement::Gpu) return false;
         // auto: map selectors to pinned host memory when GPU VRAM is tight (<= 17 GiB total or <= 4 GiB free).
         size_t free_b = 0, total_b = 0;
         if (cudaSetDevice(dev) == cudaSuccess && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
@@ -409,7 +402,10 @@ public:
         return m;
     }
 
-    void load(const std::string& target_gguf, const std::string& draft_gguf, int gpus, int split_override = 0) {
+    void load(const std::string& target_gguf, const std::string& draft_gguf, int gpus,
+              int split_override = 0,
+              const GlimmerRuntimeFlags& flags = {},
+              const GlimmerExecutionPlan* plan = nullptr) {
         if (gpus != 1 && gpus != 2) throw std::runtime_error("Supported --gpus: 1 or 2");
         num_gpus = gpus;
 
@@ -578,12 +574,15 @@ public:
             split_layer = cfg.n_layers;
         } else if (split_override > 0 && split_override < cfg.n_layers) {
             split_layer = split_override;
+        } else if (plan && plan->has_secondary_device &&
+                   plan->split_layer > 0 && plan->split_layer < cfg.n_layers) {
+            split_layer = plan->split_layer;
+            std::fprintf(stderr, "[glimmer] plan split_layer=%d/%d\n", split_layer, cfg.n_layers);
         } else {
-            const char* env_sl = std::getenv("GLIMMER_SPLIT_LAYER");
-            const int env_s = env_sl ? std::atoi(env_sl) : 0;
-            if (env_s > 0 && env_s < cfg.n_layers) {
-                split_layer = env_s;
-                std::fprintf(stderr, "[glimmer] env GLIMMER_SPLIT_LAYER=%d/%d\n", split_layer, cfg.n_layers);
+            const int flag_s = flags.split_layer_override;
+            if (flag_s > 0 && flag_s < cfg.n_layers) {
+                split_layer = flag_s;
+                std::fprintf(stderr, "[glimmer] flag split_layer_override=%d/%d\n", split_layer, cfg.n_layers);
             } else {
                 // Auto asymmetric split weighted by SM count x memory bus width (puts more layers on faster GPU, e.g. RTX 5080 vs 4060 Ti).
                 double bw0 = 1.0, bw1 = 1.0;
@@ -596,18 +595,15 @@ public:
                 const int auto_s = static_cast<int>(std::llround(cfg.n_layers * (bw0 / (bw0 + bw1))));
                 int target_s = std::max(1, std::min(cfg.n_layers - 1, auto_s));
                 // Optional VRAM-aware bump: GLIMMER_SPLIT_TARGET_FREE_MIB=2560 (default 0 keeps BW split)
-                if (const char* env_res = std::getenv("GLIMMER_SPLIT_TARGET_FREE_MIB")) {
-                    const int res_mib = std::atoi(env_res);
-                    if (res_mib > 0) {
-                        const size_t reserve = static_cast<size_t>(res_mib) * 1024ull * 1024ull;
-                        size_t free0 = 0, total0 = 0;
-                        if (cudaSetDevice(0) == cudaSuccess && cudaMemGetInfo(&free0, &total0) == cudaSuccess) {
-                            constexpr size_t kLayerBytesEst = 365ull * 1024ull * 1024ull;
-                            constexpr size_t kDraftAndLmEst = 2048ull * 1024ull * 1024ull;
-                            const size_t budget = (free0 > reserve + kDraftAndLmEst) ? (free0 - reserve - kDraftAndLmEst) : 0;
-                            const int fit_s = static_cast<int>(budget / kLayerBytesEst);
-                            if (fit_s > target_s) target_s = std::min(cfg.n_layers - 1, fit_s);
-                        }
+                if (flags.split_target_free_mib > 0) {
+                    const size_t reserve = static_cast<size_t>(flags.split_target_free_mib) * 1024ull * 1024ull;
+                    size_t free0 = 0, total0 = 0;
+                    if (cudaSetDevice(0) == cudaSuccess && cudaMemGetInfo(&free0, &total0) == cudaSuccess) {
+                        constexpr size_t kLayerBytesEst = 365ull * 1024ull * 1024ull;
+                        constexpr size_t kDraftAndLmEst = 2048ull * 1024ull * 1024ull;
+                        const size_t budget = (free0 > reserve + kDraftAndLmEst) ? (free0 - reserve - kDraftAndLmEst) : 0;
+                        const int fit_s = static_cast<int>(budget / kLayerBytesEst);
+                        if (fit_s > target_s) target_s = std::min(cfg.n_layers - 1, fit_s);
                     }
                 }
                 split_layer = target_s;
@@ -650,7 +646,7 @@ public:
                                  tail_dev, cfg.n_embd, cfg.vocab_size);
 
         if (!draft_gguf.empty()) {
-            const int chosen_draft_dev = pick_draft_device(draft_gguf, gm, tail_dev);
+            const int chosen_draft_dev = pick_draft_device(draft_gguf, gm, tail_dev, flags.draft_device);
             if (chosen_draft_dev != tail_dev) {
                 output_weight_draft = load_mat(
                     gm, gm.find("output.weight") ? "output.weight" : "token_embd.weight",
@@ -658,18 +654,21 @@ public:
             } else {
                 output_weight_draft = output_weight;
             }
-            load_draft(draft_gguf, chosen_draft_dev);
+            const SelectorPlacement sel_pref = (plan && plan->primary_device.total_vram_bytes > 0)
+                ? plan->selector_placement
+                : flags.selector_placement();
+            load_draft(draft_gguf, chosen_draft_dev, sel_pref);
             if (chosen_draft_dev != tail_dev) {
                 draft_weight_bytes += output_weight_draft.bytes;
             }
         }
     }
 
-    int pick_draft_device(const std::string& draft_gguf, const strata::GgufModel& gm, int tail_dev) const {
+    int pick_draft_device(const std::string& draft_gguf, const strata::GgufModel& gm,
+                          int tail_dev, DraftDevicePref pref = DraftDevicePref::Auto) const {
         if (num_gpus < 2 || tail_dev == 0) return tail_dev;
-        const char* env = std::getenv("GLIMMER_DRAFT_DEVICE");
-        if (env && std::strcmp(env, "tail") == 0) return tail_dev;
-        if (env && std::strcmp(env, "0") == 0) return 0;
+        if (pref == DraftDevicePref::Tail) return tail_dev;
+        if (pref == DraftDevicePref::Dev0) return 0;
         // auto: prefer GPU 0 only when strictly faster than tail GPU and VRAM fits with 512 MiB headroom.
         int sm0 = 0, sm1 = 0, clk0 = 0, clk1 = 0;
         cudaDeviceGetAttribute(&sm0, cudaDevAttrMultiProcessorCount, 0);
@@ -694,7 +693,8 @@ public:
         return (free0 >= draft_bytes + lm_bytes + kWsBytes + kSafety) ? 0 : tail_dev;
     }
 
-    void load_draft(const std::string& path, int dev) {
+    void load_draft(const std::string& path, int dev,
+                    SelectorPlacement sel_pref = SelectorPlacement::Auto) {
         auto dm = strata::GgufModel::open(path);
         const auto& meta = dm.meta();
         const auto* arch = meta.get("general.architecture");
@@ -787,7 +787,7 @@ public:
 
         draft_device = dev;
         const size_t draft_vram_start = vram_bytes[dev];
-        const bool sel_prefer_host = selector_host_pref(dev);
+        const bool sel_prefer_host = selector_host_pref(dev, sel_pref);
         bool pred_host = false, succ_host = false;
         df_fc          = load_mat(dm, "fc.weight", dev, static_cast<int>(fc_in64), df_cfg.n_embd);
         df_hidden_norm = load_vec(dm, "enc.output_norm.weight", dev, df_cfg.n_embd);

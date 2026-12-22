@@ -676,11 +676,18 @@ void GlimmerVision::set_gpu_mode(VisionGpuMode mode) {
 }
 
 void GlimmerVision::set_gpu_options(bool enabled, bool resident) {
-    if (!enabled) {
-        set_gpu_mode(VisionGpuMode::Off);
-    } else {
+    if (enabled) {
         set_gpu_mode(resident ? VisionGpuMode::Resident : VisionGpuMode::Stream2Slot);
+    } else {
+        set_gpu_mode(VisionGpuMode::Off);
     }
+}
+
+void GlimmerVision::set_num_threads(int n_threads) {
+    if (n_threads < 0) {
+        throw std::invalid_argument("vision num_threads must be >= 0 (0 = auto)");
+    }
+    num_threads_ = n_threads;
 }
 
 void GlimmerVision::release_gpu_cache() noexcept {
@@ -697,24 +704,12 @@ bool GlimmerVision::encode_image_file_traced(const std::string& image_path, Visi
                                              VisionTrace* trace, std::string& err) const {
     if (!loaded_) { err = "vision encoder not loaded"; return false; }
 
-    VisionGpuMode mode = gpu_mode_;
-    if (!gpu_opt_explicit_) {
-        const GlimmerRuntimeFlags rflags =
-            GlimmerRuntimeFlags::from_lookup([](const char* k) { return std::getenv(k); });
-        mode = rflags.vision_gpu_mode();
-    }
+    const VisionGpuMode mode = gpu_mode_;
     const bool use_gpu = (mode != VisionGpuMode::Off);
 
     int n_threads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
-    if (const char* lim = std::getenv("NCXV_THREADS")) {
-        char* end = nullptr;
-        const long v = std::strtol(lim, &end, 10);
-        if (end == lim || *end != '\0' || v <= 0) {
-            err = "NCXV_THREADS must be a positive integer";
-            return false;
-        }
-        const long max_i = static_cast<long>(std::numeric_limits<int>::max());
-        n_threads = std::min(n_threads, static_cast<int>(std::min(v, max_i)));
+    if (num_threads_ > 0) {
+        n_threads = std::min(n_threads, num_threads_);
     }
 
     int img_w = 0, img_h = 0, img_c = 0;
