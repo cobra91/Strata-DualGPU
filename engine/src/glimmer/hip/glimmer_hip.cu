@@ -1,8 +1,10 @@
 // Single-device wave32 implementation of the common Glimmer engine.
 #include "../glimmer_engine.hpp"
+#include "../glimmer_kv_ledger.hpp"
 #include "../glimmer_plan.hpp"
 #include "../glimmer_spec_ctrl.hpp"
 #include "../glimmer_vision.hpp"
+#include <optional>
 #include <thread>
 #include "muse_sampling.hpp"
 #include "muse_prefix.hpp"
@@ -163,8 +165,7 @@ struct GlimmerEngine::Impl {
     Verify verify;
     std::unique_ptr<DFlash> draft;
     size_t bytes = 0;
-    std::vector<int32_t> cached;
-    int oldest = 0;
+    std::optional<kv::KvPrefixLedger> ledger;
     int duty = 100;
     bool penalty_prompt = false;
 
@@ -176,7 +177,7 @@ struct GlimmerEngine::Impl {
         if (pos < 0 || count < 0 || pos > s.ctx - count || (pos && pos != s.pos))
             throw std::invalid_argument("invalid HIP prefill position or context length");
         if (!pos) {
-            oldest = 0;
+            if (ledger) ledger->invalidate_solo();
             if (draft) draft->span = {};
         }
         s.pos = pos;
@@ -187,8 +188,9 @@ struct GlimmerEngine::Impl {
     }
 
     void note_written(int exclusive_end) {
-        const int ring = max_ring();
-        if (ring > 0 && exclusive_end > ring) oldest = std::max(oldest, exclusive_end - ring);
+        if (ledger && exclusive_end > 0) {
+            ledger->note_target_write(0, 0, exclusive_end, /*is_solo=*/true);
+        }
     }
 
     bool feed(const int32_t* ids, int count, const float* pixels = nullptr,
@@ -281,6 +283,17 @@ GlimmerEngine::GlimmerEngine(const GlimmerExecutionPlan& plan)
         p.dc.target_layers = p.draft->target_layers;
         p.s.dflash = p.draft.get();
     }
+    kv::KvLedgerConfig lcfg;
+    lcfg.max_context = ctx;
+    lcfg.max_batch = 1;
+    lcfg.slot_global_cap = ctx;
+    lcfg.target_swa_ring_cap = p.max_ring();
+    lcfg.target_sw_win = m.swa;
+    lcfg.draft_kv_ring_cap = p.draft ? df::Ring : 0;
+    lcfg.draft_sw_win = p.draft ? df::Window : 0;
+    lcfg.draft_block_size = p.draft ? df::Block : 1;
+    lcfg.draft_enabled = (p.draft != nullptr);
+    p.ledger.emplace(lcfg);
     CK(query_mem_info(&after, &total));
     p.bytes = before > after ? before - after : 0;
 }
@@ -307,7 +320,6 @@ int GlimmerEngine::max_batch() const { return 1; }
 int GlimmerEngine::slot_capacity() const { return impl_->s.ctx; }
 
 void GlimmerEngine::invalidate_cache() {
-    impl_->cached.clear();
     impl_->position(0, 0);
 }
 
@@ -336,19 +348,26 @@ void GlimmerEngine::batch_decode_step(const std::vector<BatchStepSlot>&, std::ve
 void GlimmerEngine::prefill_tokens(const int32_t* ids, int n, int pos,
         const std::function<bool(int, int)>& on_chunk) {
     impl_->position(pos, n);
-    impl_->cached.clear();
-    if (!impl_->feed(ids, n, nullptr, on_chunk)) invalidate_cache();
+    auto tk = impl_->ledger->begin_write(0, pos, n, /*is_solo=*/true, /*uses_draft=*/impl_->draft != nullptr);
+    if (!impl_->feed(ids, n, nullptr, on_chunk)) {
+        impl_->ledger->rollback_write(tk);
+        invalidate_cache();
+        return;
+    }
+    impl_->ledger->commit_write(tk, {}, pos + n, /*update_cached_prompt=*/false);
 }
 
 bool GlimmerEngine::ingest_embeddings(const float* rows, int n, int pos,
         const std::function<bool(int, int)>& on_chunk) {
     impl_->position(pos, n);
-    impl_->cached.clear();
+    auto tk = impl_->ledger->begin_write(0, pos, n, /*is_solo=*/true, /*uses_draft=*/impl_->draft != nullptr);
     std::vector<int32_t> ids(n, -1);
     if (!impl_->feed(ids.data(), n, rows, on_chunk)) {
+        impl_->ledger->rollback_write(tk);
         invalidate_cache();
         return false;
     }
+    impl_->ledger->commit_write(tk, {}, pos + n, /*update_cached_prompt=*/false);
     return true;
 }
 
@@ -389,21 +408,25 @@ std::vector<int32_t> GlimmerEngine::generate(const std::vector<int32_t>& ids, in
         offset > s.ctx - limit - int(ids.size()))
         throw std::invalid_argument("invalid prompt or context length");
     int skip = 0;
-    if (offset < 0 && reuse) {
-        while (skip + 1 < int(ids.size()) && skip < int(p.cached.size()) &&
-               ids[skip] == p.cached[skip]) ++skip;
-        if (!prefix::available(skip, p.oldest, m.swa)) skip = 0;
-        if (p.draft) skip = p.draft->span.rewind(skip, ids.size(), df::Window, df::Ring);
+    if (offset < 0 && reuse && !p.ledger->kv_corrupted()) {
+        const size_t max_match = ids.size() > 1 ? ids.size() - 1 : 0;
+        skip = static_cast<int>(kv::common_prefix_tokens(p.ledger->solo_cached_prompt(), ids, max_match));
+        if (!kv::swa_pos_available(skip, p.ledger->target_swa_oldest(), m.swa)) skip = 0;
+        if (p.draft) skip = p.draft->span.rewind(skip, static_cast<int>(ids.size()), df::Window, df::Ring);
     }
+    const int start_pos = skip ? skip : std::max(0, offset);
     if (skip) s.pos = skip;
-    else p.position(std::max(0, offset), ids.size());
-    p.cached.clear();
+    else p.position(start_pos, static_cast<int>(ids.size()));
+    auto tk = p.ledger->begin_write(
+        0, start_pos, static_cast<int64_t>(ids.size()) - skip,
+        /*is_solo=*/true, /*uses_draft=*/p.draft != nullptr);
     stats.cached_tokens = skip;
     stats.prompt_tokens = ids.size();
     if (!p.feed(ids.data() + skip, int(ids.size()) - skip, nullptr, [&](int done, int total) {
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
             return !on_prefill || on_prefill(done + skip, total + skip, ms);
         })) {
+        p.ledger->rollback_write(tk);
         invalidate_cache();
         stats.wall_s = stats.pp_s = std::chrono::duration<double>(Clock::now() - start).count();
         return {};
@@ -490,8 +513,11 @@ std::vector<int32_t> GlimmerEngine::generate(const std::vector<int32_t>& ids, in
     }
     p.note_written(written);
     if (reuse && offset < 0) {
-        p.cached = ids;
-        p.cached.insert(p.cached.end(), result.begin(), result.end());
+        std::vector<int32_t> full = ids;
+        full.insert(full.end(), result.begin(), result.end());
+        p.ledger->commit_write(tk, full, s.pos, /*update_cached_prompt=*/true);
+    } else {
+        p.ledger->commit_write(tk, {}, s.pos, /*update_cached_prompt=*/false);
     }
     const auto end = Clock::now();
     stats.generated_tokens = result.size();

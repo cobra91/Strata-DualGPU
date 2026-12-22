@@ -2,6 +2,7 @@
 // deterministic sampling, and prefix verify to glimmer_spec_ctrl.hpp.
 #pragma once
 
+#include "../glimmer_kv_ledger.hpp"
 #include "../glimmer_spec_ctrl.hpp"
 
 #include <algorithm>
@@ -78,30 +79,37 @@ inline VerifiedPrefix verify_prefix(const std::vector<int>& ids, const float* sc
 }
 
 // A speculative write can evict old rows even when none of the proposals
-// survive. Track the physical high water separately from the logical end.
+// survive. Delegates ring math to strata::glimmer::kv::DraftRingState.
 struct DraftSpan {
     int end = 0;
     int written = 0;
 
-    void record(int exclusive_end) { written = std::max(written, exclusive_end); }
+    void record(int exclusive_end) {
+        strata::glimmer::kv::DraftRingState st;
+        st.end = end;
+        st.written = written;
+        st.record_write(exclusive_end, 0);
+        written = static_cast<int>(st.written);
+    }
 
     int required_oldest(int target_oldest, int first_query, int window, int ring) const {
-        const int oldest = std::max(0, written - ring);
-        return std::max(0, first_query + 1 - window) < oldest
-            ? std::max(target_oldest, oldest) : target_oldest;
+        strata::glimmer::kv::DraftRingState st;
+        st.end = end;
+        st.written = written;
+        return static_cast<int>(st.required_oldest(target_oldest, first_query, window, ring));
     }
 
     // Prefill only projects target features into the draft ring. The first
     // draft attention query comes after the entire new prompt, so the
     // prompt suffix may refill rows that were lost to mask writes.
     int rewind(int prefix, int first_query, int window, int ring) {
-        const int oldest = std::max(0, written - ring);
-        if (prefix <= 0 || prefix > end || prefix > first_query ||
-            std::max(0, first_query + 1 - window) < oldest) {
-            written = 0;
-            prefix = 0;
-        }
-        return end = prefix;
+        strata::glimmer::kv::DraftRingState st;
+        st.end = end;
+        st.written = written;
+        const int next = static_cast<int>(st.rewind_prefix(prefix, first_query, window, ring));
+        end = static_cast<int>(st.end);
+        written = static_cast<int>(st.written);
+        return next;
     }
 };
 
