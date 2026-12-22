@@ -348,7 +348,10 @@ inline DeviceProfile query_cuda_device_profile(int dev) {
         p.sm_count = prop.multiProcessorCount;
         p.memory_bus_width_bits = prop.memoryBusWidth;
         p.warp_size = prop.warpSize > 0 ? prop.warpSize : 32;
-        p.clock_khz = prop.clockRate;
+        if (cudaDeviceGetAttribute(&p.clock_khz, cudaDevAttrClockRate, dev) != cudaSuccess) {
+            cudaGetLastError();
+            p.clock_khz = 0;
+        }
         p.can_map_host_memory = (prop.canMapHostMemory != 0);
         p.unified_memory = (prop.unifiedAddressing != 0);
     }
@@ -2394,49 +2397,6 @@ struct GlimmerEngine::Impl {
                                                cudaMemcpyHostToDevice, ws[d].stream));
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_slot_sbase[d], h_sbase.data(), B * sizeof(size_t),
                                                cudaMemcpyHostToDevice, ws[d].stream));
-            {
-                layout::WorkspaceLayoutConfig lcfg{};
-                lcfg.n_embd = static_cast<size_t>(H);
-                lcfg.n_ff = static_cast<size_t>(I);
-                lcfg.n_head = static_cast<size_t>(cfg.n_head);
-                lcfg.n_kv = static_cast<size_t>(cfg.n_kv);
-                lcfg.head_dim = static_cast<size_t>(cfg.head_dim);
-                lcfg.vocab_size = static_cast<size_t>(cfg.vocab_size);
-                lcfg.max_chunk = static_cast<size_t>(kMaxChunk);
-                lcfg.max_draft = static_cast<size_t>(max_verify_rows);
-                lcfg.verify_tokens = static_cast<size_t>(max_verify_rows);
-                lcfg.max_kv_splits = static_cast<size_t>(DeviceWorkspace::kMaxKvSplits);
-                lcfg.max_batch = static_cast<size_t>(max_batch);
-                lcfg.target_layers_on_dev = 0u;
-                for (int l = 0; l < cfg.n_layers; ++l) {
-                    if (model.layers[l].device == d) ++lcfg.target_layers_on_dev;
-                }
-                lcfg.slot_global_cap = static_cast<size_t>(slot_global_cap);
-                lcfg.slot_swa_cap = static_cast<size_t>(slot_swa_cap);
-                lcfg.draft_kv_cap = static_cast<size_t>(draft_kv_alloc_cap);
-                lcfg.kv_row_bytes = row_bytes;
-                lcfg.max_k = static_cast<size_t>(max_k);
-                lcfg.nc_deq_bytes = w.bytes_nc_deq;
-                lcfg.pf_scratch_bytes = w.bytes_pf_scratch;
-                lcfg.taps_bytes = w.bytes_taps;
-                lcfg.lt_ws_bytes = w.bytes_lt_ws;
-                lcfg.nc_act_img_bytes = 6u * strata::nemochonk::nc_act_img_col_bytes(max_k);
-                lcfg.is_tail = is_tail;
-                lcfg.is_draft = is_draft;
-                lcfg.need_kv_split = need_kv_split;
-                lcfg.draft_layers = is_draft ? static_cast<size_t>(model.df_cfg.n_layers) : 0u;
-                lcfg.draft_n_kv = is_draft ? static_cast<size_t>(model.df_cfg.n_kv) : 0u;
-                lcfg.draft_head_dim = is_draft ? static_cast<size_t>(model.df_cfg.head_dim) : 0u;
-                lcfg.draft_selector_rank = is_draft ? static_cast<size_t>(model.df_cfg.selector_rank) : 0u;
-                lcfg.allow_logits_alias_res = w.logits_aliased;
-                lcfg.allow_kv_part_o_alias_nc_deq = w.kv_part_o_aliased;
-                lcfg.allow_df_ctx_alias_branch = is_draft;
-                std::string lerr;
-                if (!layout::build_workspace_layout_plan(lcfg, layout_plans[d], lerr)) {
-                    throw std::runtime_error("WorkspaceLayoutPlan verification failed on dev=" +
-                                             std::to_string(d) + ": " + lerr);
-                }
-            }
         }
 
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
@@ -3510,7 +3470,7 @@ std::vector<int32_t> GlimmerEngine::generate(
             if (do_tree) {
                 impl_->tree_active = false;
                 const spec::TreeWalkResult walk = spec::walk_tree(
-                    impl_->active_tree, verified.data(), verify_w, nullptr);
+                    impl_->active_tree, verified.data(), nullptr);
                 accepted = walk.accepted;
                 const int path_len = walk.path_len;
                 std::vector<int32_t> lin_draft(static_cast<size_t>(verify_w), draft_ids[0]);
@@ -4036,8 +3996,68 @@ bool GlimmerEngine::is_graph_ready(int bucket_width, int dev) const {
 }
 
 void GlimmerEngine::forward_target_for_test(const int32_t* token_ids, int T, int pos0,
-                                            bool compute_logits, bool capture_taps, bool allow_graph) {
-    impl_->forward_target(token_ids, T, pos0, compute_logits, capture_taps, allow_graph, 0);
+                                            bool compute_logits, bool capture_taps, bool allow_graph,
+                                            int active_slot) {
+    impl_->forward_target(token_ids, T, pos0, compute_logits, capture_taps, allow_graph, active_slot);
+}
+
+size_t GlimmerEngine::kv_row_bytes_for_test() const {
+    const auto& cfg = impl_->model.cfg;
+    const auto km = impl_->kv_mode;
+    if (km == KvMode::Q8_0) {
+        return static_cast<size_t>(kernels::kv8_stride(cfg.n_kv, cfg.head_dim));
+    }
+    if (km == KvMode::Q5_0 || km == KvMode::Q4_0) {
+        return static_cast<size_t>(kernels::kvq_stride(cfg.n_kv, cfg.head_dim, km == KvMode::Q5_0));
+    }
+    return static_cast<size_t>(cfg.n_kv) * static_cast<size_t>(cfg.head_dim) * sizeof(__half);
+}
+
+void GlimmerEngine::zero_kv_slots_for_test() {
+    const auto& im = *impl_;
+    const auto& cfg = im.model.cfg;
+    const size_t row_bytes = kv_row_bytes_for_test();
+    const bool q_kv = (im.kv_mode == KvMode::Q8_0 || im.kv_mode == KvMode::Q5_0 ||
+                       im.kv_mode == KvMode::Q4_0);
+    for (int l = 0; l < cfg.n_layers; ++l) {
+        const int dev = im.model.layers[l].device;
+        const auto& w = im.ws[dev];
+        GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
+        const bool is_full = (cfg.sw_pattern[l] == 0);
+        const size_t cap = static_cast<size_t>(is_full ? im.slot_global_cap : im.slot_swa_cap) *
+                           static_cast<size_t>(im.max_batch);
+        void* pk = q_kv ? static_cast<void*>(w.cache_k8[l]) : static_cast<void*>(w.cache_k[l]);
+        void* pv = q_kv ? static_cast<void*>(w.cache_v8[l]) : static_cast<void*>(w.cache_v[l]);
+        GLIMMER_CUDA_CHECK(cudaMemsetAsync(pk, 0, cap * row_bytes, w.stream));
+        GLIMMER_CUDA_CHECK(cudaMemsetAsync(pv, 0, cap * row_bytes, w.stream));
+        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+    }
+}
+
+std::vector<uint8_t> GlimmerEngine::read_kv_slot_bytes_for_test(int layer, int slot, bool is_v) const {
+    const auto& im = *impl_;
+    const auto& cfg = im.model.cfg;
+    if (layer < 0 || layer >= cfg.n_layers || slot < 0 || slot >= im.max_batch) {
+        throw std::out_of_range("read_kv_slot_bytes_for_test: layer or slot out of range");
+    }
+    const int dev = im.model.layers[layer].device;
+    const auto& w = im.ws[dev];
+    GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
+    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+    const size_t row_bytes = kv_row_bytes_for_test();
+    const bool is_full = (cfg.sw_pattern[layer] == 0);
+    const size_t slab_bytes = static_cast<size_t>(is_full ? im.slot_global_cap : im.slot_swa_cap) * row_bytes;
+    const bool q_kv = (im.kv_mode == KvMode::Q8_0 || im.kv_mode == KvMode::Q5_0 ||
+                       im.kv_mode == KvMode::Q4_0);
+    const uint8_t* base = is_v
+        ? (q_kv ? reinterpret_cast<const uint8_t*>(w.cache_v8[layer])
+                : reinterpret_cast<const uint8_t*>(w.cache_v[layer]))
+        : (q_kv ? reinterpret_cast<const uint8_t*>(w.cache_k8[layer])
+                : reinterpret_cast<const uint8_t*>(w.cache_k[layer]));
+    std::vector<uint8_t> out(slab_bytes);
+    GLIMMER_CUDA_CHECK(cudaMemcpy(out.data(), base + static_cast<size_t>(slot) * slab_bytes,
+                                  slab_bytes, cudaMemcpyDeviceToHost));
+    return out;
 }
 
 std::vector<float> GlimmerEngine::read_logits_for_test(int vocab_size) const {

@@ -2613,72 +2613,36 @@ static void test_shift_kv_slot_isolation_with_graph(const TempDir& tmp) {
     for (KvMode kvm : {KvMode::Fp16, KvMode::Q8_0}) {
         GlimmerEngine eng = make_test_engine(p.string(), "", 64, kvm, {}, false, 64, 2);
         CHECK_EQ(eng.max_batch(), 2, "GlimmerEngine max_batch must be 2");
-        auto& im = *eng.impl_;
-        auto& w = im.ws[0];
-        const auto& cfg = im.model.cfg;
-        const size_t row_bytes = (kvm == KvMode::Q8_0)
-            ? static_cast<size_t>(kern::kv8_stride(cfg.n_kv, cfg.head_dim))
-            : static_cast<size_t>(cfg.n_kv) * cfg.head_dim * sizeof(__half);
+        const auto& cfg = eng.config();
+        const size_t row_bytes = eng.kv_row_bytes_for_test();
 
         // Zero both KV slabs so slot 1 starts clean.
-        for (int l = 0; l < cfg.n_layers; ++l) {
-            const bool is_full = (cfg.sw_pattern[l] == 0);
-            const size_t cap = static_cast<size_t>(is_full ? im.slot_global_cap : im.slot_swa_cap) * 2;
-            void* pk = (kvm == KvMode::Q8_0) ? static_cast<void*>(w.cache_k8[l]) : static_cast<void*>(w.cache_k[l]);
-            void* pv = (kvm == KvMode::Q8_0) ? static_cast<void*>(w.cache_v8[l]) : static_cast<void*>(w.cache_v[l]);
-            GLIMMER_CUDA_CHECK(cudaMemsetAsync(pk, 0, cap * row_bytes, w.stream));
-            GLIMMER_CUDA_CHECK(cudaMemsetAsync(pv, 0, cap * row_bytes, w.stream));
-        }
+        eng.zero_kv_slots_for_test();
 
         const int32_t tok_a = 7, tok_b = 19;
-        // Run T=1 twice on slot 0 with allow_graph=true to trigger graph_t1 capture + replay.
-        im.forward_target(&tok_a, 1, 0, true, false, true);
-        im.forward_target(&tok_a, 1, 0, true, false, true);
-        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
-        CHECK_TRUE(im.graph_t1 != nullptr, "graph_t1 must be captured before slot-1 isolation check");
-        std::vector<float> logits_a(static_cast<size_t>(cfg.vocab_size));
-        GLIMMER_CUDA_CHECK(cudaMemcpy(logits_a.data(), w.logits, logits_a.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        // Run T=1 twice on slot 0 with allow_graph=true to trigger graph capture + replay.
+        eng.forward_target_for_test(&tok_a, 1, 0, true, false, true, 0);
+        eng.forward_target_for_test(&tok_a, 1, 0, true, false, true, 0);
+        CHECK_TRUE(eng.is_graph_ready(1, 0), "T=1 graph must be captured before slot-1 isolation check");
+        const std::vector<float> logits_a = eng.read_logits_for_test(cfg.vocab_size);
+        (void)logits_a;
 
         // Snapshot slot 0 KV bytes.
         std::vector<std::vector<uint8_t>> snap_k(cfg.n_layers), snap_v(cfg.n_layers);
         for (int l = 0; l < cfg.n_layers; ++l) {
-            const bool is_full = (cfg.sw_pattern[l] == 0);
-            const size_t slab_bytes = static_cast<size_t>(is_full ? im.slot_global_cap : im.slot_swa_cap) * row_bytes;
-            snap_k[l].resize(slab_bytes);
-            snap_v[l].resize(slab_bytes);
-            const void* pk = (kvm == KvMode::Q8_0) ? static_cast<const void*>(w.cache_k8[l]) : static_cast<const void*>(w.cache_k[l]);
-            const void* pv = (kvm == KvMode::Q8_0) ? static_cast<const void*>(w.cache_v8[l]) : static_cast<const void*>(w.cache_v[l]);
-            GLIMMER_CUDA_CHECK(cudaMemcpy(snap_k[l].data(), pk, slab_bytes, cudaMemcpyDeviceToHost));
-            GLIMMER_CUDA_CHECK(cudaMemcpy(snap_v[l].data(), pv, slab_bytes, cudaMemcpyDeviceToHost));
+            snap_k[l] = eng.read_kv_slot_bytes_for_test(l, 0, false);
+            snap_v[l] = eng.read_kv_slot_bytes_for_test(l, 0, true);
         }
 
-        // Shift KV pointers to slot 1 and run T=1 with allow_graph=false.
-        auto shift = [&](int sign) {
-            for (int l = 0; l < cfg.n_layers; ++l) {
-                const bool is_full = (cfg.sw_pattern[l] == 0);
-                const ptrdiff_t delta = static_cast<ptrdiff_t>(
-                    static_cast<size_t>(is_full ? im.slot_global_cap : im.slot_swa_cap) *
-                    (kvm == KvMode::Q8_0 ? row_bytes : static_cast<size_t>(cfg.n_kv) * cfg.head_dim)) * sign;
-                if (kvm == KvMode::Q8_0) { w.cache_k8[l] += delta; w.cache_v8[l] += delta; }
-                else { w.cache_k[l] += delta; w.cache_v[l] += delta; }
-            }
-        };
-        shift(+1);
-        im.forward_target(&tok_b, 1, 0, true, false, /*allow_graph=*/false);
-        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
-        shift(-1);
+        // Run T=1 on slot 1 with allow_graph=false (slot offsets applied without mutating KV pointers).
+        eng.forward_target_for_test(&tok_b, 1, 0, true, false, /*allow_graph=*/false, /*active_slot=*/1);
 
         // Verify slot 0 is byte-for-byte untouched and slot 1 was populated.
         for (int l = 0; l < cfg.n_layers; ++l) {
-            const bool is_full = (cfg.sw_pattern[l] == 0);
-            const size_t slab_bytes = static_cast<size_t>(is_full ? im.slot_global_cap : im.slot_swa_cap) * row_bytes;
-            std::vector<uint8_t> cur0_k(slab_bytes), cur0_v(slab_bytes), cur1_k(slab_bytes), cur1_v(slab_bytes);
-            const uint8_t* pk = (kvm == KvMode::Q8_0) ? reinterpret_cast<const uint8_t*>(w.cache_k8[l]) : reinterpret_cast<const uint8_t*>(w.cache_k[l]);
-            const uint8_t* pv = (kvm == KvMode::Q8_0) ? reinterpret_cast<const uint8_t*>(w.cache_v8[l]) : reinterpret_cast<const uint8_t*>(w.cache_v[l]);
-            GLIMMER_CUDA_CHECK(cudaMemcpy(cur0_k.data(), pk, slab_bytes, cudaMemcpyDeviceToHost));
-            GLIMMER_CUDA_CHECK(cudaMemcpy(cur0_v.data(), pv, slab_bytes, cudaMemcpyDeviceToHost));
-            GLIMMER_CUDA_CHECK(cudaMemcpy(cur1_k.data(), pk + slab_bytes, slab_bytes, cudaMemcpyDeviceToHost));
-            GLIMMER_CUDA_CHECK(cudaMemcpy(cur1_v.data(), pv + slab_bytes, slab_bytes, cudaMemcpyDeviceToHost));
+            const std::vector<uint8_t> cur0_k = eng.read_kv_slot_bytes_for_test(l, 0, false);
+            const std::vector<uint8_t> cur0_v = eng.read_kv_slot_bytes_for_test(l, 0, true);
+            const std::vector<uint8_t> cur1_k = eng.read_kv_slot_bytes_for_test(l, 1, false);
+            const std::vector<uint8_t> cur1_v = eng.read_kv_slot_bytes_for_test(l, 1, true);
             CHECK_TRUE(cur0_k == snap_k[l] && cur0_v == snap_v[l],
                        "slot 0 KV cache mutated during slot 1 T=1 forward_target");
             bool slot1_nonzero = false;

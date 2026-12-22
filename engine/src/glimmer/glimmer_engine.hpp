@@ -174,7 +174,11 @@ public:
     bool slot_kv_corrupted(int slot) const;
     bool is_graph_ready(int bucket_width, int dev = 0) const;
     void forward_target_for_test(const int32_t* token_ids, int T, int pos0,
-                                 bool compute_logits, bool capture_taps, bool allow_graph);
+                                 bool compute_logits, bool capture_taps, bool allow_graph,
+                                 int active_slot = 0);
+    size_t kv_row_bytes_for_test() const;
+    void zero_kv_slots_for_test();
+    std::vector<uint8_t> read_kv_slot_bytes_for_test(int layer, int slot, bool is_v) const;
     std::vector<float> read_logits_for_test(int vocab_size) const;
     std::vector<int32_t> draft_propose_for_test(int32_t anchor_id, int df_pos);
     void set_eos_id_for_test(int32_t eos_id);
