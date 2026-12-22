@@ -2,6 +2,7 @@
 // (muse_ref.cu) and the serve engine (muse_engine.cu) share.  Included by one translation unit each.
 #pragma once
 #include "../glimmer_config.hpp"
+#include "../glimmer_plan.hpp"
 #if defined(__HIPCC__) && !defined(STRATA_USE_HIP)
 #define STRATA_USE_HIP
 #endif
@@ -37,7 +38,7 @@
     } while (0)
 
 #ifdef STRATA_MUSE_CPU_FFN
-void muse_cpu_ffn(const uint8_t*, const uint8_t*, const uint8_t*, const float*, float*, int, int);
+void muse_cpu_ffn(const uint8_t*, const uint8_t*, const uint8_t*, const float*, float*, int, int, bool = false);
 #endif
 
 namespace {
@@ -1060,6 +1061,7 @@ size_t row_bytes_of(int type, int64_t n) {
 struct Model;
 struct Scratch {
     int iq4rp = 0;
+    bool hip_q4 = false;
     int8_t* xq = nullptr;     // int8 activation scratch of the dp4a gemv (n_ff values)
     float* dxq = nullptr;
     int16_t* xsum = nullptr;  // two signed int16 16-element half-sums per 32-element group
@@ -1077,7 +1079,7 @@ template <int T> void gemv_t(const uint8_t* w, size_t row_bytes, int64_t n_in, i
 #include "muse_q4_hip.cuh"
 
 bool can_gemv_q(const Scratch& sc, const Tensor& w) {
-    return (w.type == T_IQ4_XS || w.type == T_Q6_K || muse_q4_hip_enabled(w)) && sc.xq;
+    return (w.type == T_IQ4_XS || w.type == T_Q6_K || muse_q4_hip_enabled(w, sc.hip_q4)) && sc.xq;
 }
 
 /// A projection whose activation is already in sc.xq/sc.dxq. Keeping this separate from gemv_rows lets Q/K/V/gate and
@@ -1285,7 +1287,7 @@ __global__ void k_gemm_q6(const uint8_t* W, size_t row_bytes, int n_in, const in
 }
 
 bool can_gemm_q(const Scratch& sc, const Tensor& w, int nt) {
-    return (w.type == T_IQ4_XS || w.type == T_Q6_K || muse_q4_hip_enabled(w)) && nt >= 1 && sc.xqb && (size_t) nt <= sc.xqb_rows;
+    return (w.type == T_IQ4_XS || w.type == T_Q6_K || muse_q4_hip_enabled(w, sc.hip_q4)) && nt >= 1 && sc.xqb && (size_t) nt <= sc.xqb_rows;
 }
 
 /// The batched form of gemv_rows_q: sc.xqb/sc.dxqb already contain all nt rows of the activation.
@@ -1341,6 +1343,7 @@ struct Model {
     int64_t n_rot = 128, swa = 2048, mtp = 0, bos = -1, eos = -1, eot = -1;
     float eps = 1e-5f, rope_base = 500000.f, logit_scale = 1.f, softcap = 0.f;
     int iq4rp = 0;
+    bool hip_q4 = false;
     std::vector<char> swa_layer;   // the pack's attention.sliding_window_pattern; empty => every 4th layer full
     std::map<std::string, Tensor> t;
     std::map<std::string, float*> f32;
@@ -1493,10 +1496,12 @@ bool meta_opt_int(const strata::GgufFile& f, const std::string& key,
 std::string L(int64_t l, const char* s);
 
 /// The FFN tensors of the selected cold layers go to pinned host memory (tiering); a negative hot_ffn keeps all resident.
-bool load(const std::string& path, Model& m, std::string& err, int hot_ffn = -1, int slots = 4) {
+bool load(const std::string& path, Model& m, std::string& err, int hot_ffn = -1, int slots = 4,
+          const strata::glimmer::GlimmerRuntimeFlags& flags = {}) {
     const auto t0 = std::chrono::steady_clock::now();
     m.reset();
     m.kSlots = std::max(2, std::min(slots, Model::kSlotsMax));
+    m.hip_q4 = flags.muse_hip_q4;
     const strata::GgufModel gm = strata::GgufModel::open(path);
     const strata::GgufFile& f0 = gm.shard(0);
     if (!strata::check_architecture_muse_glimmer(f0).empty()) {
@@ -1587,8 +1592,7 @@ bool load(const std::string& path, Model& m, std::string& err, int hot_ffn = -1,
         err = "missing or invalid tokenizer.ggml.tokens";
         return false;
     }
-    const char* spread = std::getenv("MUSE_INTERLEAVE");
-    m.tier = MuseTier(m.n_layers, hot_ffn, spread && !std::strcmp(spread, "1"));
+    m.tier = MuseTier(m.n_layers, hot_ffn, flags.muse_interleave);
     size_t count = 0;
     uint64_t bytes = 0;
     std::map<std::string, uint64_t> vec_lens;
@@ -1598,8 +1602,7 @@ bool load(const std::string& path, Model& m, std::string& err, int hot_ffn = -1,
         err = msg;
         return false;
     };
-    const char* host_embed_env = std::getenv("MUSE_HOST_EMBED");
-    const bool host_embed = host_embed_env && std::strcmp(host_embed_env, "1") == 0;
+    const bool host_embed = flags.muse_host_embed;
     for (size_t s = 0; s < gm.size(); ++s) {
         const strata::GgufFile& f = gm.shard(s);
         for (const strata::TensorInfo& ti : f.tensors()) {
@@ -1679,7 +1682,7 @@ bool load(const std::string& path, Model& m, std::string& err, int hot_ffn = -1,
                 nb != (uint64_t) w.row_bytes * (uint64_t) w.shape[1]) {
                 return fail_load(ti.name + ": tensor payload size does not match row geometry");
             }
-            if ((w.type == T_IQ4_XS || w.type == T_Q6_K || muse_q4_hip_enabled(w)) && w.shape[0] > m.n_ff) {
+            if ((w.type == T_IQ4_XS || w.type == T_Q6_K || muse_q4_hip_enabled(w, m.hip_q4)) && w.shape[0] > m.n_ff) {
                 return fail_load(ti.name + ": input width " + std::to_string((long long) w.shape[0]) +
                                  " exceeds the dp4a scratch (" + std::to_string((long long) m.n_ff) + ")");
             }
@@ -1851,6 +1854,8 @@ struct State : Scratch {
     std::vector<int> ring;   // cells per layer (a sliding-window layer keeps its window only); 0 = all ctx positions
     std::vector<DevBuf> owned;
     bool btime = false;
+    bool cpu_ffn = false;
+    bool cpu_ffn_q8 = false;
 
     State() = default;
     State(const State&) = delete;
@@ -1871,6 +1876,9 @@ struct State : Scratch {
         xsum = xsumb = nullptr;
         xqb_rows = 0;
         btime = false;
+        cpu_ffn = false;
+        cpu_ffn_q8 = false;
+        hip_q4 = false;
         kc.clear();
         vc.clear();
         ring.clear();
@@ -1882,14 +1890,17 @@ DevBuf dalloc_buf(size_t n) {
     return dev_alloc_bytes(n * 4, true);
 }
 
-void init_state(const Model& m, State& s, int batch = 1) {
+void init_state(const Model& m, State& s, int batch = 1,
+                const strata::glimmer::GlimmerRuntimeFlags& flags = {}) {
     s.reset();
     s.iq4rp = m.iq4rp;
-    s.btime = std::getenv("MUSE_BTIME") != nullptr;
+    s.hip_q4 = flags.muse_hip_q4;
+    s.cpu_ffn = flags.muse_cpu_ffn;
+    s.cpu_ffn_q8 = flags.muse_cpu_ffn_q8;
+    s.btime = flags.muse_btime;
     const int N = (int) m.n_embd, FF = (int) m.n_ff, H = (int) m.n_head, HKV = (int) m.n_head_kv, D = (int) m.head_dim;
 #ifdef __HIPCC__
-    const char* graphs = std::getenv("MUSE_HIP_GRAPH");
-    if (graphs && !std::strcmp(graphs, "1") && !s.btime)
+    if (flags.muse_hip_graph && !s.btime)
         s.graphs = std::make_shared<MuseGraphs>(m.n_layers);
 #endif
     s.batch = std::max(1, batch);
@@ -2028,8 +2039,7 @@ void forward(const Model& m, State& s, int tok, bool want_logits = true) {
     const auto& tl = m.tier.cold_layers;
     bool cpu = false;
 #ifdef STRATA_MUSE_CPU_FFN
-    const char* mode = std::getenv("MUSE_CPU_FFN");
-    cpu = mode && std::strcmp(mode, "1") == 0 && !tl.empty();
+    cpu = s.cpu_ffn && !tl.empty();
 #endif
 
     auto off_of = [&](const std::string& n) { return m.off.find(n) != m.off.end() ? m.off.find(n)->second : 0; };
@@ -2161,7 +2171,7 @@ void forward(const Model& m, State& s, int tok, bool want_logits = true) {
             }
             std::vector<float> x(N), y(N);
             CK(cudaMemcpy(x.data(), s.h, N*sizeof(float), cudaMemcpyDeviceToHost));
-            muse_cpu_ffn(gate.h, up.h, down.h, x.data(), y.data(), N, FF);
+            muse_cpu_ffn(gate.h, up.h, down.h, x.data(), y.data(), N, FF, s.cpu_ffn_q8);
             CK(cudaMemcpy(s.y, y.data(), N*sizeof(float), cudaMemcpyHostToDevice));
         } else
 #endif

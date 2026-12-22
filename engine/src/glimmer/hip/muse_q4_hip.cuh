@@ -2,15 +2,12 @@
 // activations and the original GGUF blocks, including in streamed FFNs.
 #pragma once
 
-bool muse_q4_hip_enabled(const Tensor& w) {
+bool muse_q4_hip_enabled(const Tensor& w, bool enabled) {
 #ifdef __HIPCC__
-    static const bool enabled = [] {
-        const char* v = std::getenv("MUSE_HIP_Q4");
-        return v && std::strcmp(v, "1") == 0;
-    }();
     return enabled && w.type == T_Q4_K && w.shape[0] % 256 == 0;
 #else
     (void) w;
+    (void) enabled;
     return false;
 #endif
 }

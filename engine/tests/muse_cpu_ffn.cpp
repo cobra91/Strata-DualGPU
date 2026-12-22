@@ -93,12 +93,9 @@ int main() {
     const auto* down = up + count * 144;
     float x[n], base[n], actual[n], repeat[n];
     for (float& a : x) a = float(int(rng() % 4097) - 2048) / 1024;
-    unsetenv("MUSE_CPU_FFN_Q8");
-    muse_cpu_ffn(gate, up, down, x, base, n, ff);
-    setenv("MUSE_CPU_FFN_Q8", "1", 1);
-    muse_cpu_ffn(gate, up, down, x, actual, n, ff);
-    setenv("MUSE_CPU_FFN_Q8", "0", 1);
-    muse_cpu_ffn(gate, up, down, x, repeat, n, ff);
+    muse_cpu_ffn(gate, up, down, x, base, n, ff, false);
+    muse_cpu_ffn(gate, up, down, x, actual, n, ff, true);
+    muse_cpu_ffn(gate, up, down, x, repeat, n, ff, false);
     check(!std::memcmp(base, repeat, sizeof(base)), "exact path changed after opt-out");
     double err = 0, norm = 0, energy = 0, cross = 0;
     for (int i = 0; i < n; ++i) {

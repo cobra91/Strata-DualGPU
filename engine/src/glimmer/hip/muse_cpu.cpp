@@ -12,7 +12,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -151,14 +150,13 @@ void ffn_q8(const uint8_t* gate, const uint8_t* up, const uint8_t* down,
 // One token. The caller checks the three Q4_K tensors and block-aligned
 // widths. Post-FFN normalization and residual addition stay on the GPU.
 void muse_cpu_ffn(const uint8_t* gate, const uint8_t* up, const uint8_t* down,
-                  const float* x, float* y, int N, int FF) {
+                  const float* x, float* y, int N, int FF, bool use_q8 = false) {
     const size_t in_stride = size_t(N / kBlock) * kBytes;
     const size_t out_stride = size_t(FF / kBlock) * kBytes;
     thread_local std::vector<float> scratch;
     scratch.resize(FF);
     float* hidden = scratch.data();
-    const char* mode = std::getenv("MUSE_CPU_FFN_Q8");
-    if (mode && std::strcmp(mode, "1") == 0)
+    if (use_q8)
         return ffn_q8(gate, up, down, x, y, N, FF, hidden);
 #ifdef _OPENMP
 #pragma omp parallel

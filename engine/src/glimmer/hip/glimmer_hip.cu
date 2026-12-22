@@ -116,7 +116,44 @@ struct Verify {
     }
 };
 
+static GlimmerExecutionPlan build_hip_plan(const GlimmerLaunchConfig& cfg) {
+    const auto launch_chk = strata::glimmer::validate_launch_config(cfg);
+    if (!launch_chk) throw std::invalid_argument(launch_chk.reason);
+    const auto hip_chk = strata::glimmer::validate_hip_options(cfg.hip, cfg.max_context, Model::kSlotsMax);
+    if (!hip_chk) throw std::invalid_argument(hip_chk.reason);
+    if (cfg.max_batch != 1) throw std::invalid_argument("HIP requires --batch 1");
+    if (cfg.gpus != 1 || cfg.split_layer || cfg.elastic || cfg.kv_mode == KvMode::Q5_0)
+        throw std::invalid_argument("HIP requires one GPU, fixed KV and fp16, q8_0 or q4_0");
+    const GlimmerRuntimeFlags flags = GlimmerRuntimeFlags::from_process_env();
+    if (flags.muse_prefill_duty_invalid) {
+        throw std::invalid_argument("MUSE_PREFILL_DUTY must be 1..100");
+    }
+    cudaDeviceProp prop{};
+    CK(cudaGetDeviceProperties(&prop, 0));
+    size_t free_b = 0, total_b = 0;
+    CK(query_mem_info(&free_b, &total_b));
+    DeviceProfile primary;
+    primary.backend = Backend::hip;
+    primary.warp_size = prop.warpSize;
+    primary.total_vram_bytes = static_cast<std::uint64_t>(total_b);
+    primary.free_vram_bytes = static_cast<std::uint64_t>(free_b);
+    GlimmerBuildResult built = GlimmerExecutionBuilder{}
+                                   .with_launch(cfg)
+                                   .with_flags(flags)
+                                   .with_primary_device(primary)
+                                   .with_all_resident(cfg.hip.hot_layers < 0)
+                                   .build();
+    if (!built) {
+        if (built.error == BuildError::invalid_device) {
+            throw std::runtime_error(built.reason);
+        }
+        throw std::invalid_argument(built.reason);
+    }
+    return std::move(built.plan);
+}
+
 struct GlimmerEngine::Impl {
+    GlimmerExecutionPlan plan;
     Model m;
     State s;
     GlimmerConfig cfg;
@@ -175,8 +212,9 @@ struct GlimmerEngine::Impl {
     }
 };
 
-GlimmerEngine::GlimmerEngine(const GlimmerLaunchConfig& cfg)
+GlimmerEngine::GlimmerEngine(const GlimmerExecutionPlan& plan)
     : impl_(std::make_unique<Impl>()) {
+    const GlimmerLaunchConfig& cfg = plan.launch;
     const auto launch_chk = strata::glimmer::validate_launch_config(cfg);
     if (!launch_chk) throw std::invalid_argument(launch_chk.reason);
     const auto hip_chk = strata::glimmer::validate_hip_options(cfg.hip, cfg.max_context, Model::kSlotsMax);
@@ -184,6 +222,8 @@ GlimmerEngine::GlimmerEngine(const GlimmerLaunchConfig& cfg)
     if (cfg.max_batch != 1) throw std::invalid_argument("HIP requires --batch 1");
     if (cfg.gpus != 1 || cfg.split_layer || cfg.elastic || cfg.kv_mode == KvMode::Q5_0)
         throw std::invalid_argument("HIP requires one GPU, fixed KV and fp16, q8_0 or q4_0");
+    if (plan.flags.muse_prefill_duty_invalid)
+        throw std::invalid_argument("MUSE_PREFILL_DUTY must be 1..100");
     if (!cfg.mmproj_keep_ram || cfg.image_cache_mib != 512 || !cfg.image_cache_dir.empty() ||
         cfg.image_cache_disk_mib != 2048 || cfg.image_cache_disk_days != 30) {
         std::fprintf(stderr, "strata-muse: HIP ignores mmproj_keep_ram and image cache options\n");
@@ -195,17 +235,10 @@ GlimmerEngine::GlimmerEngine(const GlimmerLaunchConfig& cfg)
     const std::string& projector = cfg.mmproj_path;
     const HipOptions& hip = cfg.hip;
     auto& p = *impl_;
+    p.plan = plan;
     auto& m = p.m;
-    if (const char* duty = std::getenv("MUSE_PREFILL_DUTY")) {
-        if (*duty == '\0') throw std::invalid_argument("MUSE_PREFILL_DUTY must be 1..100");
-        char* end = nullptr;
-        errno = 0;
-        const long v = std::strtol(duty, &end, 10);
-        if (errno != 0 || end == duty || *end != '\0' || v < 1 || v > 100)
-            throw std::invalid_argument("MUSE_PREFILL_DUTY must be 1..100");
-        p.duty = static_cast<int>(v);
-    }
-    p.penalty_prompt = strata::glimmer::penalty_counts_prompt(std::getenv("STRATA_PENALTY_PROMPT"));
+    p.duty = plan.flags.muse_prefill_duty > 0 ? plan.flags.muse_prefill_duty : 100;
+    p.penalty_prompt = plan.flags.penalty_prompt;
     cudaDeviceProp prop{};
     CK(cudaGetDeviceProperties(&prop, 0));
     const auto dev_chk = strata::glimmer::validate_hip_device(prop.warpSize);
@@ -213,7 +246,7 @@ GlimmerEngine::GlimmerEngine(const GlimmerLaunchConfig& cfg)
     std::string err;
     size_t before, after, total;
     CK(query_mem_info(&before, &total));
-    if (!load(path, m, err, hip.hot_layers, hip.slots)) throw std::runtime_error(err);
+    if (!load(path, m, err, hip.hot_layers, hip.slots, plan.flags)) throw std::runtime_error(err);
     auto& c = p.cfg;
     c.n_layers = m.n_layers;
     c.n_embd = m.n_embd;
@@ -235,7 +268,7 @@ GlimmerEngine::GlimmerEngine(const GlimmerLaunchConfig& cfg)
     p.s.kv16 = kv == KvMode::Fp16;
     p.s.kv8 = kv == KvMode::Q8_0;
     p.s.kv4 = kv == KvMode::Q4_0;
-    init_state(m, p.s, hip.chunk);
+    init_state(m, p.s, hip.chunk, plan.flags);
     if (!projector.empty()) {
         if (!p.vision.load(projector, err)) throw std::runtime_error(err);
         if (p.vision.proj_dim() != c.n_embd) throw std::runtime_error("wrong mmproj width");
@@ -252,16 +285,15 @@ GlimmerEngine::GlimmerEngine(const GlimmerLaunchConfig& cfg)
     p.bytes = before > after ? before - after : 0;
 }
 
-GlimmerEngine::GlimmerEngine(const std::string& path, const std::string& assistant,
-        int gpus, int ctx, KvMode kv, bool elastic, int kv_init_tokens, const std::string& projector,
-        bool mmproj_keep_ram, int image_cache_mib, const std::string& image_cache_dir,
-        int image_cache_disk_mib, int image_cache_disk_days, int split, int max_batch, HipOptions hip)
-    : GlimmerEngine(GlimmerLaunchConfig{
-          path, assistant, gpus, ctx, kv, elastic, kv_init_tokens, projector,
-          mmproj_keep_ram, image_cache_mib, image_cache_dir,
-          image_cache_disk_mib, image_cache_disk_days, split, max_batch, hip}) {}
+GlimmerEngine::GlimmerEngine(const GlimmerLaunchConfig& cfg)
+    : GlimmerEngine(build_hip_plan(cfg)) {}
+
+std::unique_ptr<GlimmerEngine> GlimmerEngine::create(const GlimmerExecutionPlan& plan) {
+    return std::make_unique<GlimmerEngine>(plan);
+}
 
 GlimmerEngine::~GlimmerEngine() = default;
+const GlimmerExecutionPlan& GlimmerEngine::plan() const { return impl_->plan; }
 const GlimmerConfig& GlimmerEngine::config() const { return impl_->cfg; }
 const DFlashConfig& GlimmerEngine::draft_config() const { return impl_->dc; }
 size_t GlimmerEngine::device_bytes(int dev) const { return dev == 0 ? impl_->bytes : 0; }

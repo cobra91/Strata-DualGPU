@@ -28,8 +28,8 @@ struct MuseGraphs {
             const Tensor& gate = m.W(L(l, "ffn_gate.weight"));
             const Tensor& up = m.W(L(l, "ffn_up.weight"));
             const Tensor& down = m.W(L(l, "ffn_down.weight"));
-            if (!muse_q4_hip_enabled(gate) || !muse_q4_hip_enabled(up) ||
-                !muse_q4_hip_enabled(down)) return false;
+            if (!muse_q4_hip_enabled(gate, s.hip_q4) || !muse_q4_hip_enabled(up, s.hip_q4) ||
+                !muse_q4_hip_enabled(down, s.hip_q4)) return false;
             if (!capture && hipStreamCreateWithFlags(&capture, hipStreamNonBlocking) != hipSuccess)
                 return fallback();
             hipGraph_t raw = nullptr;
