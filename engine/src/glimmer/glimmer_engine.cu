@@ -1,6 +1,7 @@
 // engine/src/glimmer/glimmer_engine.cu - Muse-Glimmer 1.5 GGUF + DFlash-2 CUDA engine
 
 #include "glimmer_engine.hpp"
+#include "glimmer_dispatch.hpp"
 #include "glimmer_model.hpp"
 #include "glimmer_plan.hpp"
 #include "glimmer_dp4a_pp.cuh"
@@ -167,8 +168,6 @@ struct CudaEventGuard {
     explicit operator bool() const { return ev != nullptr; }
 };
 
-enum class ActBufFormat { Invalid, Fp16, Bf16, Fp8 };
-
 struct DeviceWorkspace {
     int dev = 0;
     int sm_major = 0;
@@ -203,10 +202,15 @@ struct DeviceWorkspace {
     uint8_t* nc_act_img = nullptr;
     __nv_bfloat16* nc_deq_scratch = nullptr;
     size_t nc_deq_elems = 0;
-    bool q8_1_valid = false;
-    bool nc_img_valid = false;
-    bool pf_q8_valid = false;
-    ActBufFormat x_f16_fmt = ActBufFormat::Invalid;
+    ActBufState act_state{};
+
+    void apply_act(ActBufAction action, int token_count = 1) {
+        const TransitionResult tr = act_state.apply(action, token_count);
+        if (!tr) {
+            throw std::logic_error(std::string("ActBufState violation: ") + tr.reason);
+        }
+        act_state = tr.state();
+    }
 
     // DFlash-2 tap & scratch buffers (only on tail device when draft enabled)
     float* tap_stage = nullptr; // [max_t, H] staging on GPU0 for stall-free cross-device tap copies
@@ -302,10 +306,6 @@ struct DeviceWorkspace {
 private:
     std::vector<void*> ptrs_;
 };
-
-inline bool is_iq_type(int gt) {
-    return gt == 16 || gt == 17 || gt == 18 || gt == 19 || gt == 21 || gt == 22 || gt == 23;
-}
 
 inline cudaDataType_t ggml_to_cuda_dtype(int gt) {
     if (gt == 0) return CUDA_R_32F;
@@ -483,8 +483,18 @@ struct GlimmerEngine::Impl {
     const bool tap_pinned = false;
     const bool enable_kv_flash_fp32 = false;
     const bool enable_sm61_dp4a = false;
+    DeviceProfile dev_profile(const DeviceWorkspace& w) const noexcept {
+        DeviceProfile dp{};
+        dp.backend = Backend::cuda;
+        dp.sm_major = w.sm_major;
+        dp.sm_minor = w.sm_minor;
+        dp.sm_count = w.sm_count;
+        dp.warp_size = 32;
+        return dp;
+    }
+
     bool allow_sm61_dp4a(const DeviceWorkspace& w) const {
-        return enable_sm61_dp4a && ((w.sm_major == 6 && w.sm_minor >= 1) || w.sm_major >= 7);
+        return DispatchPlanner::allow_sm61_dp4a(dev_profile(w), runtime_flags);
     }
     const bool use_suffix = false;
     const bool use_ze_spec = false;
@@ -621,69 +631,17 @@ struct GlimmerEngine::Impl {
     cudaGraphExec_t graph_draft = nullptr;
     bool graph_draft_tried = false;
 
-    static bool is_tc16_type(int gt) {
-        return gt == 8 || gt == 10 || gt == 11 || gt == 12 || gt == 13 || gt == 16 ||
-               gt == 17 || gt == 18 || gt == 19 || gt == 21 || gt == 22 || gt == 23 ||
-               gt == 29 || gt == 42 || strata::kernels::dense_i8_tc_type_ok(gt);
-    }
-
-    static bool is_native_mmvq_type(int gt) {
-        return gt == 2 || gt == 6 || gt == 8 || gt == 11 || gt == 12 || gt == 13 ||
-               gt == 14 || gt == 19 || gt == 23 || gt == 42 || is_iq_type(gt);
-    }
-
-    // Must stay in sync with nc_kquant_kernels.cu:nc_dequant_t_supports(qt).
-    static bool nc_dequant_supported(strata::nemochonk::NcQuantType qt) noexcept {
-        using QT = strata::nemochonk::NcQuantType;
-        switch (qt) {
-            case QT::Q8_0:
-            case QT::Q2_0:
-            case QT::Q4_K:
-            case QT::Q6_K:
-            case QT::Q5_K:
-            case QT::Q3_K:
-            case QT::Q2_K:
-            case QT::IQ2_XXS:
-            case QT::IQ2_XS:
-            case QT::IQ2_S:
-            case QT::IQ3_XXS:
-            case QT::IQ3_S:
-            case QT::IQ4_XS:
-            case QT::IQ1_S:
-            case QT::IQ1_M:
-                return true;
-            default:
-                return false;
-        }
-    }
-
     bool will_consume_q8_1(const DeviceWorkspace& w, const GpuMatrix& mat, int T) const {
-        if (T <= 0 || T > 16) return false;
-        const int gt = mat.ggml_type;
-        if (gt == 0 || gt == 1 || gt == 30) return false;
-        if (is_native_mmvq_type(gt)) return true;
-        // For TC16-only types not covered by native/iq MMVQ, only claim Q8_1
-        // consumption when launch_tc16_ext preconditions are guaranteed to hold;
-        // otherwise a runtime rejection can fall through to the DP4A F32/BF16 path.
-        if (allow_tc16(w) && T >= 4 && (gt == 10 || gt == 29) &&
-            (mat.n_in & 255) == 0 && mat.d_ptr != nullptr &&
-            (reinterpret_cast<uintptr_t>(mat.d_ptr) & 3u) == 0) {
-            return true;
-        }
-        strata::nemochonk::NcQuantType nc_qt = strata::nemochonk::NcQuantType::UNKNOWN;
-        if (strata::nemochonk::nc_qtype_from_gguf(gt, nc_qt) &&
-            nc_qt != strata::nemochonk::NcQuantType::UNKNOWN) {
-            return false;
-        }
-        return true;
+        const bool aligned_4 = (mat.d_ptr != nullptr) && ((reinterpret_cast<uintptr_t>(mat.d_ptr) & 3u) == 0u);
+        return DispatchPlanner::will_consume_q8_1(dev_profile(w), runtime_flags, mat.ggml_type, mat.n_in, T, aligned_4);
     }
 
     bool allow_tc16(const DeviceWorkspace& w) const {
-        return w.sm_major >= 8 && !disable_tc16;
+        return DispatchPlanner::allow_tc16(dev_profile(w), runtime_flags);
     }
 
     bool allow_fp8_tc(const DeviceWorkspace& w) const {
-        return w.sm_major > 8 || (w.sm_major == 8 && w.sm_minor >= 9);
+        return DispatchPlanner::allow_fp8_tc(dev_profile(w));
     }
 
     void wait_h_emb() {
@@ -1472,17 +1430,106 @@ struct GlimmerEngine::Impl {
         }
     }
 
-    void project_inner(DeviceWorkspace& w, const GpuMatrix& mat, const float* x_f32, float* y_f32,
-                       int T, bool reuse_q8_1 = false) {
-        if (!reuse_q8_1) {
-            w.q8_1_valid = false;
-            w.nc_img_valid = false;
-            w.pf_q8_valid = false;
-            w.x_f16_fmt = ActBufFormat::Invalid;
+    bool try_tiled_nc_prefill(DeviceWorkspace& w, const GpuMatrix& mat,
+                              const float* x_f32, const __nv_bfloat16* x_bf16,
+                              float* y_f32, int T) {
+        if (T <= DispatchPlanner::kDecodeTileMaxRows) return false;
+        strata::nemochonk::NcQuantType nc_qt = strata::nemochonk::NcQuantType::UNKNOWN;
+        if (!strata::nemochonk::nc_qtype_from_gguf(mat.ggml_type, nc_qt) ||
+            nc_qt == strata::nemochonk::NcQuantType::UNKNOWN) {
+            return false;
         }
         const int K = mat.n_in;
         const int N = mat.n_out;
-        if (mat.ggml_type == 0 || mat.ggml_type == 1 || mat.ggml_type == 30) {
+        const bool fp8_ok_type = is_fp8_deq_ok(mat.ggml_type);
+        const size_t fp8_cap = w.nc_deq_elems * 2u;
+        if (!runtime_flags.bf16_prefill && allow_fp8_tc(w) && fp8_ok_type &&
+            (K & 15) == 0 && (N & 15) == 0) {
+            const int max_tile_n = static_cast<int>(
+                std::min<size_t>(static_cast<size_t>(N), fp8_cap / static_cast<size_t>(K))) & ~15;
+            if (max_tile_n >= 16) {
+                const int n_tiles = (N + max_tile_n - 1) / max_tile_n;
+                const int tile_n = (n_tiles == 1)
+                    ? N
+                    : std::min(max_tile_n, ((N + n_tiles - 1) / n_tiles + 15) & ~15);
+                auto* a_fp8 = reinterpret_cast<__nv_fp8_e4m3*>(w.x_f16);
+                auto* w_fp8 = reinterpret_cast<__nv_fp8_e4m3*>(w.nc_deq_scratch);
+                if (x_bf16 != nullptr) {
+                    tc16::k_bf16_to_fp8<<<(static_cast<int64_t>(T) * K + 255) / 256, 256, 0, w.stream>>>(
+                        x_bf16, a_fp8, static_cast<int64_t>(T) * K);
+                    w.apply_act(ActBufAction::WriteFp8, T);
+                } else if (w.act_state.x_f16_fmt != ActBufFormat::Fp8) {
+                    tc16::k_f32_to_fp8<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, a_fp8, T * K);
+                    w.apply_act(ActBufAction::WriteFp8, T);
+                }
+                const size_t w_row_bytes = row_byte_size(static_cast<uint32_t>(mat.ggml_type), K);
+                bool fp8_ok = true;
+                for (int n0 = 0; n0 < N; n0 += tile_n) {
+                    const int nt = std::min(tile_n, N - n0);
+                    const uint8_t* w_src = static_cast<const uint8_t*>(mat.d_ptr) +
+                                           static_cast<size_t>(n0) * w_row_bytes;
+                    strata::nemochonk::nc_dequant_to_fp8(
+                        nc_qt, w_src, w_fp8, static_cast<int64_t>(nt) * K, w.stream);
+                    if (!tc16::fp8_lt_gemm(w.lt, w.lt_ws, w.bytes_lt_ws, w_fp8, a_fp8,
+                                           y_f32 + n0, T, nt, K, w.stream, N)) {
+                        fp8_ok = false;
+                        break;
+                    }
+                }
+                if (fp8_ok) return true;
+            }
+        }
+        const bool has_bf16_tc = strata::nemochonk::nc_device_has_bf16_tc(w.dev);
+        const bool fp32_pf = strata::nemochonk::nc_use_fp32_prefill(w.dev);
+        const size_t act_need = has_bf16_tc
+            ? 0u
+            : (fp32_pf ? 2u * static_cast<size_t>(T) * K : static_cast<size_t>(T) * K);
+        const size_t w_cap_elems = (w.nc_deq_elems > act_need)
+            ? (fp32_pf ? (w.nc_deq_elems - act_need) / 2u : (w.nc_deq_elems - act_need))
+            : 0u;
+        const int raw_max_tile = static_cast<int>(
+            std::min<size_t>(static_cast<size_t>(N), w_cap_elems / static_cast<size_t>(K)));
+        const bool tiled_ok = (raw_max_tile >= N) || (raw_max_tile >= 16 && fp8_ok_type);
+        if (!is_nc_dequant_ok(mat.ggml_type) || !tiled_ok) return false;
+
+        const int eff_max = (raw_max_tile >= N) ? N : (raw_max_tile & ~15);
+        const int n_tiles = (N + eff_max - 1) / eff_max;
+        const int tile_n = (n_tiles == 1)
+            ? N
+            : std::min(eff_max, ((N + n_tiles - 1) / n_tiles + 15) & ~15);
+        const __nv_bfloat16* act_bf16 = x_bf16;
+        if (act_bf16 == nullptr) {
+            auto* nc_bf16 = reinterpret_cast<__nv_bfloat16*>(w.x_f16);
+            if (w.act_state.x_f16_fmt != ActBufFormat::Bf16) {
+                kernels::k_f32_to_bf16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, nc_bf16, T * K);
+                w.apply_act(ActBufAction::WriteBf16, T);
+            }
+            act_bf16 = nc_bf16;
+        }
+        const size_t w_row_bytes = (n_tiles > 1)
+            ? row_byte_size(static_cast<uint32_t>(mat.ggml_type), K) : 0u;
+        for (int n0 = 0; n0 < N; n0 += tile_n) {
+            const int nt = std::min(tile_n, N - n0);
+            strata::nemochonk::NcLinearWeight nc_w;
+            nc_w.qtype = nc_qt;
+            nc_w.raw   = static_cast<uint8_t*>(mat.d_ptr) + static_cast<size_t>(n0) * w_row_bytes;
+            nc_w.N     = nt;
+            nc_w.K     = K;
+            strata::nemochonk::nc_kquant_linear_f32(
+                w.cublas, act_bf16, nullptr, nc_w, y_f32 + n0, T,
+                w.nc_deq_scratch, w.nc_act_img, w.stream, w.nc_deq_elems, N);
+        }
+        return true;
+    }
+
+    void project_inner(DeviceWorkspace& w, const GpuMatrix& mat, const float* x_f32, float* y_f32,
+                       int T, bool reuse_q8_1 = false) {
+        if (!reuse_q8_1) {
+            w.apply_act(ActBufAction::InvalidateAll, T);
+        }
+        const int K = mat.n_in;
+        const int N = mat.n_out;
+        if (is_float_quant(mat.ggml_type)) {
             // F32 / F16 / BF16 via cuBLAS
             const float alpha = 1.0f, beta = 0.0f;
             const void* a_ptr = mat.d_ptr;
@@ -1490,19 +1537,17 @@ struct GlimmerEngine::Impl {
             cudaDataType_t dt_a = ggml_to_cuda_dtype(mat.ggml_type);
             cudaDataType_t dt_b = CUDA_R_32F;
             if (mat.ggml_type == 1) {
-                if (w.x_f16_fmt != ActBufFormat::Fp16) {
+                if (w.act_state.x_f16_fmt != ActBufFormat::Fp16) {
                     kernels::k_f32_to_f16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, w.x_f16, T * K);
-                    w.x_f16_fmt = ActBufFormat::Fp16;
-                    w.q8_1_valid = false;
+                    w.apply_act(ActBufAction::WriteFp16, T);
                 }
                 b_ptr = w.x_f16;
                 dt_b = CUDA_R_16F;
             } else if (mat.ggml_type == 30) {
-                if (w.x_f16_fmt != ActBufFormat::Bf16) {
+                if (w.act_state.x_f16_fmt != ActBufFormat::Bf16) {
                     kernels::k_f32_to_bf16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(
                         x_f32, reinterpret_cast<__nv_bfloat16*>(w.x_f16), T * K);
-                    w.x_f16_fmt = ActBufFormat::Bf16;
-                    w.q8_1_valid = false;
+                    w.apply_act(ActBufAction::WriteBf16, T);
                 }
                 b_ptr = w.x_f16;
                 dt_b = CUDA_R_16BF;
@@ -1534,11 +1579,11 @@ struct GlimmerEngine::Impl {
         };
 
         const int tc16_bm_mode = runtime_flags.tc16_bm_mode;
-        if (allow_tc16(w) && T >= 4 && T <= 16 && is_tc16_type(mat.ggml_type)) {
-            if (!w.q8_1_valid) {
+        if (allow_tc16(w) && T >= 4 && T <= DispatchPlanner::kDecodeTileMaxRows &&
+            is_tc16_quant(mat.ggml_type)) {
+            if (!w.act_state.q8_1_valid) {
                 quantize_q8_chunks(T);
-                w.q8_1_valid = true;
-                w.x_f16_fmt = ActBufFormat::Invalid;
+                w.apply_act(ActBufAction::QuantizeQ8_1, T);
             }
             if (mat.ggml_type == 12 && w.kv_part_o != nullptr && tc16_bm_mode == 0 &&
                 tc16::launch_tc16_q4k_splitk(mat.d_ptr, w.q8_1, y_f32, w.kv_part_o, w.kv_part_o_floats,
@@ -1581,11 +1626,10 @@ struct GlimmerEngine::Impl {
 
         if (allow_sm61_dp4a(w) && mat.ggml_type == 12 && (K & 255) == 0 &&
             (reinterpret_cast<std::uintptr_t>(mat.d_ptr) & 15u) == 0u &&
-            T >= 2 && T <= 16) {
-            if (!w.q8_1_valid) {
+            T >= 2 && T <= DispatchPlanner::kDecodeTileMaxRows) {
+            if (!w.act_state.q8_1_valid) {
                 quantize_q8_chunks(T);
-                w.q8_1_valid = true;
-                w.x_f16_fmt = ActBufFormat::Invalid;
+                w.apply_act(ActBufAction::QuantizeQ8_1, T);
             }
             if (dp4a_sm61::launch_dp4a_t16_q4k(mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream)) {
                 GLIMMER_CUDA_CHECK(cudaGetLastError());
@@ -1594,11 +1638,10 @@ struct GlimmerEngine::Impl {
         }
         if (allow_sm61_dp4a(w) && mat.ggml_type == 12 && (K & 255) == 0 &&
             (reinterpret_cast<std::uintptr_t>(mat.d_ptr) & 15u) == 0u &&
-            T > 16) {
-            if (!w.q8_1_valid) {
+            T > DispatchPlanner::kDecodeTileMaxRows) {
+            if (!w.act_state.q8_1_valid) {
                 quantize_q8_chunks(T);
-                w.q8_1_valid = true;
-                w.x_f16_fmt = ActBufFormat::Invalid;
+                w.apply_act(ActBufAction::QuantizeQ8_1, T);
             }
             if (dp4a_sm61::launch_dp4a_prefill_q4k(mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream)) {
                 GLIMMER_CUDA_CHECK(cudaGetLastError());
@@ -1607,123 +1650,40 @@ struct GlimmerEngine::Impl {
         }
 
         // Prefill T > 16: BF16-TC dequant+cuBLAS is faster than dense_i8_tc_prefill_from_q8 (203ms vs 241ms on 5080)
-        if (use_int8_pf && w.pf_scratch != nullptr && w.sm_major >= 8 && T > 16 &&
-            strata::kernels::dense_i8_tc_type_ok(mat.ggml_type)) {
+        if (use_int8_pf && w.pf_scratch != nullptr && w.sm_major >= 8 &&
+            T > DispatchPlanner::kDecodeTileMaxRows &&
+            is_dense_i8_tc_type(mat.ggml_type, Backend::cuda)) {
             const size_t sc_bytes = strata::kernels::dense_i8_tc_prefill_scratch_bytes(kMaxChunk, max_k);
-            if (!w.pf_q8_valid) {
-                if (w.x_f16_fmt != ActBufFormat::Fp16) {
+            if (!w.act_state.pf_q8_valid) {
+                if (w.act_state.x_f16_fmt != ActBufFormat::Fp16) {
                     kernels::k_f32_to_f16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, w.x_f16, T * K);
-                    w.x_f16_fmt = ActBufFormat::Fp16;
-                    w.q8_1_valid = false;
+                    w.apply_act(ActBufAction::WriteFp16, T);
                 }
                 if (strata::kernels::dense_i8_tc_prefill_quantize_x(
                         reinterpret_cast<const uint16_t*>(w.x_f16), T, K, w.pf_scratch, sc_bytes, w.stream) ==
                     strata::kernels::DenseI8PrefillStatus::Submitted) {
-                    w.pf_q8_valid = true;
+                    w.apply_act(ActBufAction::QuantizePfQ8, T);
                 }
             }
-            if (w.pf_q8_valid) {
+            if (w.act_state.pf_q8_valid) {
                 const auto st = strata::kernels::dense_i8_tc_prefill_from_q8(
                     w.pf_scratch, mat.ggml_type, mat.d_ptr, y_f32, T, N, K, N, 0.0f, w.stream);
                 if (st == strata::kernels::DenseI8PrefillStatus::Submitted) return;
             }
         }
 
-        if (T > 16) {
-            strata::nemochonk::NcQuantType nc_qt = strata::nemochonk::NcQuantType::UNKNOWN;
-            if (strata::nemochonk::nc_qtype_from_gguf(mat.ggml_type, nc_qt) &&
-                nc_qt != strata::nemochonk::NcQuantType::UNKNOWN) {
-                const bool use_bf16_pf = runtime_flags.bf16_prefill;
-                const bool fp8_deq_ok = (mat.ggml_type == 8 || mat.ggml_type == 10 || mat.ggml_type == 11 ||
-                                         mat.ggml_type == 12 || mat.ggml_type == 13 || mat.ggml_type == 14 ||
-                                         mat.ggml_type == 16 || mat.ggml_type == 17 || mat.ggml_type == 18 ||
-                                         mat.ggml_type == 19 || mat.ggml_type == 21 || mat.ggml_type == 22 ||
-                                         mat.ggml_type == 23 || mat.ggml_type == 29 || mat.ggml_type == 42);
-                const size_t fp8_cap = w.nc_deq_elems * 2u;
-                if (!use_bf16_pf && allow_fp8_tc(w) && fp8_deq_ok && (K & 15) == 0 && (N & 15) == 0) {
-                    const int max_tile_n = static_cast<int>(
-                        std::min<size_t>(static_cast<size_t>(N), fp8_cap / static_cast<size_t>(K))) & ~15;
-                    if (max_tile_n >= 16) {
-                        const int n_tiles = (N + max_tile_n - 1) / max_tile_n;
-                        const int tile_n = (n_tiles == 1)
-                            ? N
-                            : std::min(max_tile_n, ((N + n_tiles - 1) / n_tiles + 15) & ~15);
-                        auto* a_fp8 = reinterpret_cast<__nv_fp8_e4m3*>(w.x_f16);
-                        auto* w_fp8 = reinterpret_cast<__nv_fp8_e4m3*>(w.nc_deq_scratch);
-                        if (w.x_f16_fmt != ActBufFormat::Fp8) {
-                            tc16::k_f32_to_fp8<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, a_fp8, T * K);
-                            w.x_f16_fmt = ActBufFormat::Fp8;
-                            w.q8_1_valid = false;
-                        }
-                        const size_t w_row_bytes = row_byte_size(static_cast<uint32_t>(mat.ggml_type), K);
-                        bool fp8_ok = true;
-                        for (int n0 = 0; n0 < N; n0 += tile_n) {
-                            const int nt = std::min(tile_n, N - n0);
-                            const uint8_t* w_src = static_cast<const uint8_t*>(mat.d_ptr) +
-                                                   static_cast<size_t>(n0) * w_row_bytes;
-                            strata::nemochonk::nc_dequant_to_fp8(
-                                nc_qt, w_src, w_fp8, static_cast<int64_t>(nt) * K, w.stream);
-                            if (!tc16::fp8_lt_gemm(w.lt, w.lt_ws, w.bytes_lt_ws, w_fp8, a_fp8,
-                                                   y_f32 + n0, T, nt, K, w.stream, N)) {
-                                fp8_ok = false;
-                                break;
-                            }
-                        }
-                        if (fp8_ok) return;
-                    }
-                }
-                const bool has_bf16_tc = strata::nemochonk::nc_device_has_bf16_tc(w.dev);
-                const bool fp32_pf = strata::nemochonk::nc_use_fp32_prefill(w.dev);
-                const size_t act_need = has_bf16_tc
-                    ? 0u
-                    : (fp32_pf ? 2u * static_cast<size_t>(T) * K : static_cast<size_t>(T) * K);
-                const size_t w_cap_elems = (w.nc_deq_elems > act_need)
-                    ? (fp32_pf ? (w.nc_deq_elems - act_need) / 2u : (w.nc_deq_elems - act_need))
-                    : 0u;
-                const int raw_max_tile = static_cast<int>(
-                    std::min<size_t>(static_cast<size_t>(N), w_cap_elems / static_cast<size_t>(K)));
-                const bool tiled_ok = (raw_max_tile >= N) || (raw_max_tile >= 16 && fp8_deq_ok);
-                // Guard on nc_dequant_supported so types without a dequant kernel (e.g. Q4_0)
-                // fall through to the 6-row tiled DP4A path instead of passing M>6 to nc_act_img.
-                if (nc_dequant_supported(nc_qt) && tiled_ok) {
-                    const int eff_max = (raw_max_tile >= N) ? N : (raw_max_tile & ~15);
-                    const int n_tiles = (N + eff_max - 1) / eff_max;
-                    const int tile_n = (n_tiles == 1)
-                        ? N
-                        : std::min(eff_max, ((N + n_tiles - 1) / n_tiles + 15) & ~15);
-                    auto* nc_bf16 = reinterpret_cast<__nv_bfloat16*>(w.x_f16);
-                    if (w.x_f16_fmt != ActBufFormat::Bf16) {
-                        kernels::k_f32_to_bf16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, nc_bf16, T * K);
-                        w.x_f16_fmt = ActBufFormat::Bf16;
-                        w.q8_1_valid = false;
-                    }
-                    const size_t w_row_bytes = (n_tiles > 1)
-                        ? row_byte_size(static_cast<uint32_t>(mat.ggml_type), K) : 0u;
-                    for (int n0 = 0; n0 < N; n0 += tile_n) {
-                        const int nt = std::min(tile_n, N - n0);
-                        strata::nemochonk::NcLinearWeight nc_w;
-                        nc_w.qtype = nc_qt;
-                        nc_w.raw   = static_cast<uint8_t*>(mat.d_ptr) + static_cast<size_t>(n0) * w_row_bytes;
-                        nc_w.N     = nt;
-                        nc_w.K     = K;
-                        strata::nemochonk::nc_kquant_linear_f32(
-                            w.cublas, nc_bf16, nullptr, nc_w, y_f32 + n0, T,
-                            w.nc_deq_scratch, w.nc_act_img, w.stream, w.nc_deq_elems, N);
-                    }
-                    return;
-                }
-            }
+        if (try_tiled_nc_prefill(w, mat, x_f32, nullptr, y_f32, T)) {
+            return;
         }
 
         // Decode / verify T <= 16: strata_kernels (8-col MMVQ) for supported IQ/native types
-        const bool native_ok = is_native_mmvq_type(mat.ggml_type);
+        const bool native_ok = is_native_mmvq_quant(mat.ggml_type);
         if (native_ok && T <= 8) {
-            if (!w.q8_1_valid) {
+            if (!w.act_state.q8_1_valid) {
                 strata::kernels::native_quantize_q8_1(x_f32, w.q8_1, K, T, w.stream);
-                w.q8_1_valid = true;
-                w.x_f16_fmt = ActBufFormat::Invalid;
+                w.apply_act(ActBufAction::QuantizeQ8_1, T);
             }
-            if (is_iq_type(mat.ggml_type)) {
+            if (is_iq_quant(mat.ggml_type)) {
                 strata::kernels::iq_mmvq(mat.ggml_type, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream);
                 GLIMMER_CUDA_CHECK(cudaGetLastError());
                 return;
@@ -1732,18 +1692,17 @@ struct GlimmerEngine::Impl {
             GLIMMER_CUDA_CHECK(cudaGetLastError());
             return;
         }
-        if (native_ok && T <= 16) {
-            if (!w.q8_1_valid) {
+        if (native_ok && T <= DispatchPlanner::kDecodeTileMaxRows) {
+            if (!w.act_state.q8_1_valid) {
                 quantize_q8_chunks(T);
-                w.q8_1_valid = true;
-                w.x_f16_fmt = ActBufFormat::Invalid;
+                w.apply_act(ActBufAction::QuantizeQ8_1, T);
             }
             const size_t col_bytes = strata::kernels::native_q8_1_bytes(K, 1);
             for (int t0 = 0; t0 < T; t0 += 8) {
                 const int nt = std::min(8, T - t0);
                 const void* qt = static_cast<const uint8_t*>(w.q8_1) + static_cast<size_t>(t0) * col_bytes;
                 float* yt = y_f32 + static_cast<size_t>(t0) * N;
-                if (is_iq_type(mat.ggml_type)) {
+                if (is_iq_quant(mat.ggml_type)) {
                     strata::kernels::iq_mmvq(mat.ggml_type, mat.d_ptr, qt, yt, K, N, nt, w.stream);
                 } else {
                     strata::kernels::native_mmvq(mat.ggml_type, mat.d_ptr, qt, yt, K, N, nt, w.stream);
@@ -1763,22 +1722,21 @@ struct GlimmerEngine::Impl {
             nc_w.raw   = static_cast<uint8_t*>(mat.d_ptr);
             nc_w.N     = N;
             nc_w.K     = K;
-            if (w.x_f16_fmt != ActBufFormat::Bf16) {
+            if (w.act_state.x_f16_fmt != ActBufFormat::Bf16) {
                 kernels::k_f32_to_bf16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, nc_bf16, T * K);
-                w.x_f16_fmt = ActBufFormat::Bf16;
-                w.q8_1_valid = false;
+                w.apply_act(ActBufAction::WriteBf16, T);
             }
             if (T <= 6) {
-                if (!w.nc_img_valid) {
+                if (!w.act_state.nc_img_valid) {
                     strata::nemochonk::nc_quant_bf16_to_act_img(nc_bf16, w.nc_act_img, T, K, w.stream);
-                    w.nc_img_valid = true;
+                    w.apply_act(ActBufAction::QuantizeNcImg, T);
                 }
                 strata::nemochonk::nc_kquant_linear_f32(
                     w.cublas, nc_bf16, w.nc_act_img, nc_w, y_f32,
                     T, w.nc_deq_scratch, w.nc_act_img, w.stream, w.nc_deq_elems);
             } else {
                 // w.nc_act_img holds 6 rows; quantize and consume each slice immediately.
-                w.nc_img_valid = false;
+                w.apply_act(ActBufAction::QuantizeNcImgSliced, T);
                 for (int t0 = 0; t0 < T; t0 += 6) {
                     const int nt = std::min(6, T - t0);
                     strata::nemochonk::nc_quant_bf16_to_act_img(
@@ -1795,18 +1753,17 @@ struct GlimmerEngine::Impl {
             return;
         }
 
-        // Slice by 8 tokens (STRATA_VERIFY_MAX_T) fallback
-        if (!w.q8_1_valid) {
+        // Slice by 8 tokens fallback
+        if (!w.act_state.q8_1_valid) {
             quantize_q8_chunks(T);
-            w.q8_1_valid = true;
-            w.x_f16_fmt = ActBufFormat::Invalid;
+            w.apply_act(ActBufAction::QuantizeQ8_1, T);
         }
         const size_t col_bytes = strata::kernels::native_q8_1_bytes(K, 1);
         for (int t0 = 0; t0 < T; t0 += 8) {
             const int nt = std::min(8, T - t0);
             const void* qt = static_cast<const uint8_t*>(w.q8_1) + static_cast<size_t>(t0) * col_bytes;
             float* yt = y_f32 + static_cast<size_t>(t0) * N;
-            if (is_iq_type(mat.ggml_type)) {
+            if (is_iq_quant(mat.ggml_type)) {
                 strata::kernels::iq_mmvq(mat.ggml_type, mat.d_ptr, qt, yt, K, N, nt, w.stream);
             } else {
                 strata::kernels::native_mmvq(mat.ggml_type, mat.d_ptr, qt, yt, K, N, nt, w.stream);
@@ -1925,20 +1882,21 @@ struct GlimmerEngine::Impl {
                 }
                 break;
             }
-            // Q, K, V, Gate (reuse x_norm quantization; fuse uniform Q4_K into 1 launch when T in 4..16 on sm_80+)
+            // Q, K, V, Gate (reuse x_norm quantization; fuse uniform Q4_K into 1 launch via DispatchPlanner)
             prof_op_cat = 0;
-            if (allow_tc16(w) && T >= 4 && T <= 16 &&
-                lw.wq.ggml_type == 12 && lw.wk.ggml_type == 12 &&
-                lw.wv.ggml_type == 12 && lw.wgate.ggml_type == 12) {
+            const FusedLinearRequest qkvg_req{
+                T, false, lw.wq.n_in, lw.wq.n_out,
+                lw.wgate.ggml_type, lw.wffn_up.ggml_type,
+                lw.wq.ggml_type, lw.wk.ggml_type, lw.wv.ggml_type, false};
+            const FusedLinearRecipe qkvg_rec =
+                DispatchPlanner::select_fused_linear(dev_profile(w), runtime_flags, qkvg_req);
+            if (qkvg_rec.fuse_qkvg_q4k) {
                 const bool time_this = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
                 if (time_this) cudaEventRecord(ev_op0.get(), w.stream);
                 const int n_total = lw.wq.n_in * T;
                 kernels::k_quantize_q8_1<<<static_cast<unsigned>((static_cast<size_t>(n_total) + 255u) / 256u), 256, 0, w.stream>>>(
                     w.x_norm, static_cast<kernels::Q81BlockRaw*>(w.q8_1), n_total);
-                w.q8_1_valid = true;
-                w.nc_img_valid = false;
-                w.pf_q8_valid = false;
-                w.x_f16_fmt = ActBufFormat::Invalid;
+                w.apply_act(ActBufAction::FusedQkvgQ8_1, T);
                 if (!tc16::launch_tc16_q4k_multi(
                         lw.wq.d_ptr, w.q, lw.wq.n_out,
                         lw.wk.d_ptr, w.k, lw.wk.n_out,
@@ -1973,301 +1931,199 @@ struct GlimmerEngine::Impl {
             if (time_attn) cudaEventRecord(ev_op0.get(), w.stream);
             const bool fuse_q8_epi = runtime_flags.fuse_q8_epi;
             const bool wo_q8 = will_consume_q8_1(w, lw.wo, T);
-            const bool can_fuse_wo = fuse_q8_epi && wo_q8 && T <= 16 && ((q_dim & 31) == 0);
+            const bool can_fuse_wo = fuse_q8_epi && wo_q8 && T <= DispatchPlanner::kDecodeTileMaxRows && ((q_dim & 31) == 0);
             bool did_fuse_s2_gate = false;
             const bool use_rope = (cfg.sw_pattern[l] != 0);
             const int sw_win = use_rope ? target_sw_win : 0;
             const int kv_cap = use_rope ? target_swa_ring_cap : 0;
+            const AttentionRequest attn_req{
+                kv_mode, T, /*is_batch=*/false, tree_active,
+                /*has_kv_part_o=*/(w.kv_part_o != nullptr), can_fuse_wo,
+                sw_win, pos0, cfg.n_head, cfg.n_kv, cfg.head_dim};
+            const AttentionRecipe attn_rec =
+                DispatchPlanner::select_attention(dev_profile(w), runtime_flags, attn_req);
+            auto launch_split_s2 = [&]() {
+                if (attn_rec.fuse_s2_gate) {
+                    kernels::k_gqa_attention_split_s2_gate_q8_1<<<dim3(cfg.n_head, T), 128, 0, w.stream>>>(
+                        w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_gate,
+                        reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), cfg.n_head, attn_rec.splits);
+                    w.apply_act(ActBufAction::FusedS2GateQ8_1, T);
+                    did_fuse_s2_gate = true;
+                } else {
+                    kernels::k_gqa_attention_q8_split_s2<<<dim3(cfg.n_head, T), 128, 0, w.stream>>>(
+                        w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
+                        cfg.n_head, cfg.head_dim, attn_rec.splits);
+                }
+            };
             if (kv_mode == KvMode::Q8_0) {
                 kernels::k_qk_norm_rope_kv8<<<dim3(cfg.n_head + cfg.n_kv, T), cfg.head_dim / 2, 0, w.stream>>>(
                     w.q, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
                     w.cache_k8[l], w.cache_v8[l], w.d_pos,
                     cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
-
-                if (w.sm_major >= 8 && T > 16 && cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
-                    const bool pf_q8_q8tile = runtime_flags.pf_q8_q8tile;
-                    if (pf_q8_q8tile) {
+                switch (attn_rec.kernel) {
+                    case AttnKernel::FlashTcPrefillQ8TileAsync:
                         kernels::k_gqa_flash_tc_prefill_q8_q8t_async<<<dim3((T + 7) / 8, cfg.n_kv), 256, 0, w.stream>>>(
                             w.q, w.cache_k8[l], w.cache_v8[l], w.attn_out,
                             w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
-                    } else {
+                        break;
+                    case AttnKernel::FlashTcPrefill:
                         kernels::k_gqa_flash_tc_prefill_q8<<<dim3((T + 3) / 4, cfg.n_kv), 128, 0, w.stream>>>(
                             w.q, w.cache_k8[l], w.cache_v8[l], w.attn_out,
                             w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
-                    }
-                } else if (enable_kv_flash_fp32 && w.sm_major < 8 && T > 16 &&
-                           cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
-                    kernels::k_gqa_flash_prefill_q8<<<dim3((T + 3) / 4, 2 * cfg.n_kv), 256, 0, w.stream>>>(
-                        w.q, w.cache_k8[l], w.cache_v8[l], w.attn_out,
-                        w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
-                } else if (use_kv_split && w.kv_part_o != nullptr &&
-                           T >= 1 && T <= kMaxDraft &&
-                           cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
-                    const bool use_tc = use_kv_tc_split && w.sm_major >= 8 && T >= 4;
-                    const int base_s16 = (kv_splits_t16 > 0)
-                        ? kv_splits_t16
-                        : (use_tc && w.sm_count > 0
-                               ? std::max(1, std::min(DeviceWorkspace::kMaxKvSplits,
-                                                      w.sm_count / std::max(1, cfg.n_kv * ((T + 7) / 8))))
-                               : 32);
-                    const int splits = (T == 1) ? kv_splits_t1 : ((sw_win > 0 && sw_win <= 2048) ? std::min(base_s16, 16) : base_s16); // fixed per CUDA Graph (T=1, T=16)
-                    if (use_tc) {
-                        const dim3 g1(cfg.n_kv, (T + 7) / 8, splits);
-                        if (use_fast_exp2) {
+                        break;
+                    case AttnKernel::FlashPrefillFp32:
+                        kernels::k_gqa_flash_prefill_q8<<<dim3((T + 3) / 4, 2 * cfg.n_kv), 256, 0, w.stream>>>(
+                            w.q, w.cache_k8[l], w.cache_v8[l], w.attn_out,
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
+                        break;
+                    case AttnKernel::SplitTcS1: {
+                        const dim3 g1(cfg.n_kv, (T + 7) / 8, attn_rec.splits);
+                        if (attn_rec.uses_fast_exp2) {
                             kernels::k_gqa_attention_q8_tc_split_s1<8, true><<<g1, 256, 0, w.stream>>>(
-                                w.q, w.cache_k8[l], w.cache_v8[l],
-                                w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                                w.q, w.cache_k8[l], w.cache_v8[l], w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, attn_rec.splits);
                         } else {
                             kernels::k_gqa_attention_q8_tc_split_s1<8, false><<<g1, 256, 0, w.stream>>>(
-                                w.q, w.cache_k8[l], w.cache_v8[l],
-                                w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                                w.q, w.cache_k8[l], w.cache_v8[l], w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, attn_rec.splits);
                         }
-                    } else {
-                        const dim3 g1(cfg.n_kv, (T + 1) / 2, splits);
-                        if (use_fast_exp2) {
+                        launch_split_s2();
+                        break;
+                    }
+                    case AttnKernel::SplitS1: {
+                        const dim3 g1(cfg.n_kv, (T + 1) / 2, attn_rec.splits);
+                        if (attn_rec.uses_fast_exp2) {
                             kernels::k_gqa_attention_q8_split_s1<2, true><<<g1, 256, 0, w.stream>>>(
-                                w.q, w.cache_k8[l], w.cache_v8[l],
-                                w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                                w.q, w.cache_k8[l], w.cache_v8[l], w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, attn_rec.splits);
                         } else {
                             kernels::k_gqa_attention_q8_split_s1<2, false><<<g1, 256, 0, w.stream>>>(
-                                w.q, w.cache_k8[l], w.cache_v8[l],
-                                w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                                w.q, w.cache_k8[l], w.cache_v8[l], w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, attn_rec.splits);
                         }
+                        launch_split_s2();
+                        break;
                     }
-                    if (use_fuse_s2_gate && can_fuse_wo) {
-                        kernels::k_gqa_attention_split_s2_gate_q8_1<<<dim3(cfg.n_head, T), 128, 0, w.stream>>>(
-                            w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_gate,
-                            reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), cfg.n_head, splits);
-                        w.q8_1_valid = true; w.nc_img_valid = false; w.pf_q8_valid = false; w.x_f16_fmt = ActBufFormat::Invalid;
-                        did_fuse_s2_gate = true;
-                    } else {
-                        kernels::k_gqa_attention_q8_split_s2<<<dim3(cfg.n_head, T), 128, 0, w.stream>>>(
-                            w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
-                            cfg.n_head, cfg.head_dim, splits);
-                    }
-                } else {
-                    kernels::k_gqa_attention_q8_w<<<dim3(cfg.n_head, T), 256, 0, w.stream>>>(
-                        w.q, w.cache_k8[l], w.cache_v8[l], w.attn_out,
-                        w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale);
+                    default:
+                        kernels::k_gqa_attention_q8_w<<<dim3(cfg.n_head, T), 256, 0, w.stream>>>(
+                            w.q, w.cache_k8[l], w.cache_v8[l], w.attn_out,
+                            w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale);
+                        break;
                 }
-            } else if (kv_mode == KvMode::Q5_0) {
+            } else if (kv_mode == KvMode::Q5_0 || kv_mode == KvMode::Q4_0) {
                 auto* ck = reinterpret_cast<uint8_t*>(w.cache_k8[l]);
                 auto* cv = reinterpret_cast<uint8_t*>(w.cache_v8[l]);
-                kernels::k_qk_norm_rope_kvq<true><<<dim3(cfg.n_head + cfg.n_kv, T), cfg.head_dim / 2, 0, w.stream>>>(
-                    w.q, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr, ck, cv, w.d_pos,
-                    cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
-                if (w.sm_major >= 8 && T > 16 && cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
-                    if (runtime_flags.kvq_tc_split && runtime_flags.pf_kvq_q8tile) {
-                        kernels::k_gqa_flash_tc_prefill_kvq_q8t_async<true><<<dim3((T + 7) / 8, cfg.n_kv), 256, 0, w.stream>>>(
-                            w.q, ck, cv, w.attn_out, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
-                    } else {
-                        kernels::k_gqa_flash_tc_prefill_kvq<true><<<dim3((T + 3) / 4, cfg.n_kv), 128, 0, w.stream>>>(
-                            w.q, ck, cv, w.attn_out, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
-                    }
-                } else if (enable_kv_flash_fp32 && w.sm_major < 8 && T > 16 &&
-                           cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
-                    kernels::k_gqa_flash_prefill_kvq<true><<<dim3((T + 3) / 4, 2 * cfg.n_kv), 256, 0, w.stream>>>(
-                        w.q, ck, cv, w.attn_out, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
-                } else if (use_kv_split && w.kv_part_o != nullptr &&
-                           T >= 1 && T <= kMaxDraft &&
-                           cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
-                    const bool use_tc = use_kv_tc_split && runtime_flags.kvq_tc_split && w.sm_major >= 8 && T >= 4;
-                    const int base_s16 = (kv_splits_t16 > 0)
-                        ? kv_splits_t16
-                        : (use_tc && w.sm_count > 0
-                               ? std::max(1, std::min(DeviceWorkspace::kMaxKvSplits,
-                                                      w.sm_count / std::max(1, cfg.n_kv * ((T + 7) / 8))))
-                               : 32);
-                    const int splits = (T == 1) ? kv_splits_t1 : ((sw_win > 0 && sw_win <= 2048) ? std::min(base_s16, 16) : base_s16);
-                    if (use_tc) {
-                        const dim3 g1(cfg.n_kv, (T + 7) / 8, splits);
-                        if (use_fast_exp2) {
-                            kernels::k_gqa_attention_kvq_tc_split_s1<true, 8, true><<<g1, 256, 0, w.stream>>>(
-                                w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
-                        } else {
-                            kernels::k_gqa_attention_kvq_tc_split_s1<true, 8, false><<<g1, 256, 0, w.stream>>>(
-                                w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                auto launch_kvq = [&](auto is_q5_tag) {
+                    constexpr bool kIsQ5 = decltype(is_q5_tag)::value;
+                    kernels::k_qk_norm_rope_kvq<kIsQ5><<<dim3(cfg.n_head + cfg.n_kv, T), cfg.head_dim / 2, 0, w.stream>>>(
+                        w.q, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr, ck, cv, w.d_pos,
+                        cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
+                    switch (attn_rec.kernel) {
+                        case AttnKernel::FlashTcPrefillQ8TileAsync:
+                            kernels::k_gqa_flash_tc_prefill_kvq_q8t_async<kIsQ5><<<dim3((T + 7) / 8, cfg.n_kv), 256, 0, w.stream>>>(
+                                w.q, ck, cv, w.attn_out, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
+                            break;
+                        case AttnKernel::FlashTcPrefill:
+                            kernels::k_gqa_flash_tc_prefill_kvq<kIsQ5><<<dim3((T + 3) / 4, cfg.n_kv), 128, 0, w.stream>>>(
+                                w.q, ck, cv, w.attn_out, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
+                            break;
+                        case AttnKernel::FlashPrefillFp32:
+                            kernels::k_gqa_flash_prefill_kvq<kIsQ5><<<dim3((T + 3) / 4, 2 * cfg.n_kv), 256, 0, w.stream>>>(
+                                w.q, ck, cv, w.attn_out, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
+                            break;
+                        case AttnKernel::SplitTcS1: {
+                            const dim3 g1(cfg.n_kv, (T + 7) / 8, attn_rec.splits);
+                            if (attn_rec.uses_fast_exp2) {
+                                kernels::k_gqa_attention_kvq_tc_split_s1<kIsQ5, 8, true><<<g1, 256, 0, w.stream>>>(
+                                    w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                                    w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, attn_rec.splits);
+                            } else {
+                                kernels::k_gqa_attention_kvq_tc_split_s1<kIsQ5, 8, false><<<g1, 256, 0, w.stream>>>(
+                                    w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                                    w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, attn_rec.splits);
+                            }
+                            launch_split_s2();
+                            break;
                         }
-                    } else {
-                        const dim3 g1(cfg.n_kv, (T + 1) / 2, splits);
-                        if (use_fast_exp2) {
-                            kernels::k_gqa_attention_kvq_split_s1<true, 2, true><<<g1, 256, 0, w.stream>>>(
-                                w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
-                        } else {
-                            kernels::k_gqa_attention_kvq_split_s1<true, 2, false><<<g1, 256, 0, w.stream>>>(
-                                w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                        case AttnKernel::SplitS1: {
+                            const dim3 g1(cfg.n_kv, (T + 1) / 2, attn_rec.splits);
+                            if (attn_rec.uses_fast_exp2) {
+                                kernels::k_gqa_attention_kvq_split_s1<kIsQ5, 2, true><<<g1, 256, 0, w.stream>>>(
+                                    w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                                    w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, attn_rec.splits);
+                            } else {
+                                kernels::k_gqa_attention_kvq_split_s1<kIsQ5, 2, false><<<g1, 256, 0, w.stream>>>(
+                                    w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                                    w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, attn_rec.splits);
+                            }
+                            launch_split_s2();
+                            break;
                         }
+                        default:
+                            kernels::k_gqa_attention_kvq_w<kIsQ5><<<dim3(cfg.n_head, T), 256, 0, w.stream>>>(
+                                w.q, ck, cv, w.attn_out, w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale);
+                            break;
                     }
-                    if (runtime_flags.kvq_fuse_s2_gate && use_fuse_s2_gate && can_fuse_wo) {
-                        kernels::k_gqa_attention_split_s2_gate_q8_1<<<dim3(cfg.n_head, T), 128, 0, w.stream>>>(
-                            w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_gate,
-                            reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), cfg.n_head, splits);
-                        w.q8_1_valid = true; w.nc_img_valid = false; w.pf_q8_valid = false; w.x_f16_fmt = ActBufFormat::Invalid;
-                        did_fuse_s2_gate = true;
-                    } else {
-                        kernels::k_gqa_attention_q8_split_s2<<<dim3(cfg.n_head, T), 128, 0, w.stream>>>(
-                            w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
-                            cfg.n_head, cfg.head_dim, splits);
-                    }
-                } else {
-                    kernels::k_gqa_attention_kvq_w<true><<<dim3(cfg.n_head, T), 256, 0, w.stream>>>(
-                        w.q, ck, cv, w.attn_out, w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale);
-                }
-            } else if (kv_mode == KvMode::Q4_0) {
-                auto* ck = reinterpret_cast<uint8_t*>(w.cache_k8[l]);
-                auto* cv = reinterpret_cast<uint8_t*>(w.cache_v8[l]);
-                kernels::k_qk_norm_rope_kvq<false><<<dim3(cfg.n_head + cfg.n_kv, T), cfg.head_dim / 2, 0, w.stream>>>(
-                    w.q, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr, ck, cv, w.d_pos,
-                    cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
-                if (w.sm_major >= 8 && T > 16 && cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
-                    const bool pf_kvq_q8tile = runtime_flags.pf_kvq_q8tile;
-                    if (pf_kvq_q8tile) {
-                        kernels::k_gqa_flash_tc_prefill_kvq_q8t_async<false><<<dim3((T + 7) / 8, cfg.n_kv), 256, 0, w.stream>>>(
-                            w.q, ck, cv, w.attn_out, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
-                    } else {
-                        kernels::k_gqa_flash_tc_prefill_kvq<false><<<dim3((T + 3) / 4, cfg.n_kv), 128, 0, w.stream>>>(
-                            w.q, ck, cv, w.attn_out, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
-                    }
-                } else if (enable_kv_flash_fp32 && w.sm_major < 8 && T > 16 &&
-                           cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
-                    kernels::k_gqa_flash_prefill_kvq<false><<<dim3((T + 3) / 4, 2 * cfg.n_kv), 256, 0, w.stream>>>(
-                        w.q, ck, cv, w.attn_out, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
-                } else if (use_kv_split && w.kv_part_o != nullptr &&
-                           T >= 1 && T <= kMaxDraft &&
-                           cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
-                    const bool use_tc = use_kv_tc_split && runtime_flags.kvq_tc_split && w.sm_major >= 8 && T >= 4;
-                    const int base_s16 = (kv_splits_t16 > 0)
-                        ? kv_splits_t16
-                        : (use_tc && w.sm_count > 0
-                               ? std::max(1, std::min(DeviceWorkspace::kMaxKvSplits,
-                                                      w.sm_count / std::max(1, cfg.n_kv * ((T + 7) / 8))))
-                               : 32);
-                    const int splits = (T == 1) ? kv_splits_t1 : ((sw_win > 0 && sw_win <= 2048) ? std::min(base_s16, 16) : base_s16);
-                    if (use_tc) {
-                        const dim3 g1(cfg.n_kv, (T + 7) / 8, splits);
-                        if (use_fast_exp2) {
-                            kernels::k_gqa_attention_kvq_tc_split_s1<false, 8, true><<<g1, 256, 0, w.stream>>>(
-                                w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
-                        } else {
-                            kernels::k_gqa_attention_kvq_tc_split_s1<false, 8, false><<<g1, 256, 0, w.stream>>>(
-                                w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
-                        }
-                    } else {
-                        const dim3 g1(cfg.n_kv, (T + 1) / 2, splits);
-                        if (use_fast_exp2) {
-                            kernels::k_gqa_attention_kvq_split_s1<false, 2, true><<<g1, 256, 0, w.stream>>>(
-                                w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
-                        } else {
-                            kernels::k_gqa_attention_kvq_split_s1<false, 2, false><<<g1, 256, 0, w.stream>>>(
-                                w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
-                        }
-                    }
-                    if (runtime_flags.kvq_fuse_s2_gate && use_fuse_s2_gate && can_fuse_wo) {
-                        kernels::k_gqa_attention_split_s2_gate_q8_1<<<dim3(cfg.n_head, T), 128, 0, w.stream>>>(
-                            w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_gate,
-                            reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), cfg.n_head, splits);
-                        w.q8_1_valid = true; w.nc_img_valid = false; w.pf_q8_valid = false; w.x_f16_fmt = ActBufFormat::Invalid;
-                        did_fuse_s2_gate = true;
-                    } else {
-                        kernels::k_gqa_attention_q8_split_s2<<<dim3(cfg.n_head, T), 128, 0, w.stream>>>(
-                            w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
-                            cfg.n_head, cfg.head_dim, splits);
-                    }
-                } else {
-                    kernels::k_gqa_attention_kvq_w<false><<<dim3(cfg.n_head, T), 256, 0, w.stream>>>(
-                        w.q, ck, cv, w.attn_out, w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale);
-                }
+                };
+                if (attn_rec.is_q5_0) launch_kvq(std::true_type{});
+                else launch_kvq(std::false_type{});
             } else {
                 kernels::k_qk_norm_rope_kv<<<dim3(cfg.n_head + cfg.n_kv, T), cfg.head_dim / 2, 0, w.stream>>>(
                     w.q, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
                     w.cache_k[l], w.cache_v[l], w.d_pos, max_ctx,
                     cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap,
                     true, tree_active ? w.d_tree_pos : nullptr);
-
-                if (T > 16 && cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
-                    if (w.sm_major >= 8) {
-                        const bool pf_q8tile = runtime_flags.pf_q8tile;
-                        if (pf_q8tile) {
-                            kernels::k_gqa_flash_tc_prefill_q8t_async<<<dim3((T + 7) / 8, cfg.n_kv), 256, 0, w.stream>>>(
-                                w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
-                                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
-                        } else {
-                            kernels::k_gqa_flash_tc_prefill<<<dim3((T + 3) / 4, cfg.n_kv), 128, 0, w.stream>>>(
-                                w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
-                                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
-                        }
-                    } else {
+                switch (attn_rec.kernel) {
+                    case AttnKernel::FlashTcPrefillQ8TileAsync:
+                        kernels::k_gqa_flash_tc_prefill_q8t_async<<<dim3((T + 7) / 8, cfg.n_kv), 256, 0, w.stream>>>(
+                            w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
+                        break;
+                    case AttnKernel::FlashTcPrefill:
+                        kernels::k_gqa_flash_tc_prefill<<<dim3((T + 3) / 4, cfg.n_kv), 128, 0, w.stream>>>(
+                            w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
+                        break;
+                    case AttnKernel::FlashPrefillFp32:
                         kernels::k_gqa_flash_prefill<<<dim3((T + 3) / 4, 2 * cfg.n_kv), 256, 0, w.stream>>>(
                             w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
                             w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
-                    }
-                } else if (use_kv_split && w.kv_part_o != nullptr &&
-                           T >= 1 && T <= kMaxDraft &&
-                           cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
-                    const bool use_tc = use_kv_tc_split && !tree_active && w.sm_major >= 8 && T >= 4;
-                    const int base_s16 = (kv_splits_t16 > 0)
-                        ? kv_splits_t16
-                        : (use_tc && w.sm_count > 0
-                               ? std::max(1, std::min(DeviceWorkspace::kMaxKvSplits,
-                                                      w.sm_count / std::max(1, cfg.n_kv * ((T + 7) / 8))))
-                               : 32);
-                    const int splits = (T == 1) ? kv_splits_t1 : ((sw_win > 0 && sw_win <= 2048) ? std::min(base_s16, 16) : base_s16);
-                    if (use_tc) {
-                        const dim3 g1(cfg.n_kv, (T + 7) / 8, splits);
-                        if (use_fast_exp2) {
+                        break;
+                    case AttnKernel::SplitTcS1: {
+                        const dim3 g1(cfg.n_kv, (T + 7) / 8, attn_rec.splits);
+                        if (attn_rec.uses_fast_exp2) {
                             kernels::k_gqa_attention_fp16_tc_split_s1<8, true><<<g1, 256, 0, w.stream>>>(
-                                w.q, w.cache_k[l], w.cache_v[l],
-                                w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                                w.q, w.cache_k[l], w.cache_v[l], w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, attn_rec.splits);
                         } else {
                             kernels::k_gqa_attention_fp16_tc_split_s1<8, false><<<g1, 256, 0, w.stream>>>(
-                                w.q, w.cache_k[l], w.cache_v[l],
-                                w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                                w.q, w.cache_k[l], w.cache_v[l], w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, attn_rec.splits);
                         }
-                    } else {
-                        const dim3 g1(cfg.n_kv, (T + 1) / 2, splits);
-                        if (use_fast_exp2) {
+                        launch_split_s2();
+                        break;
+                    }
+                    case AttnKernel::SplitS1: {
+                        const dim3 g1(cfg.n_kv, (T + 1) / 2, attn_rec.splits);
+                        if (attn_rec.uses_fast_exp2) {
                             kernels::k_gqa_attention_fp16_split_s1<2, true><<<g1, 256, 0, w.stream>>>(
-                                w.q, w.cache_k[l], w.cache_v[l],
-                                w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits,
+                                w.q, w.cache_k[l], w.cache_v[l], w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, attn_rec.splits,
                                 tree_active ? w.d_tree_pos : nullptr, tree_active ? w.d_tree_mask : nullptr);
                         } else {
                             kernels::k_gqa_attention_fp16_split_s1<2, false><<<g1, 256, 0, w.stream>>>(
-                                w.q, w.cache_k[l], w.cache_v[l],
-                                w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits,
+                                w.q, w.cache_k[l], w.cache_v[l], w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, attn_rec.splits,
                                 tree_active ? w.d_tree_pos : nullptr, tree_active ? w.d_tree_mask : nullptr);
                         }
+                        launch_split_s2();
+                        break;
                     }
-                    if (use_fuse_s2_gate && can_fuse_wo) {
-                        kernels::k_gqa_attention_split_s2_gate_q8_1<<<dim3(cfg.n_head, T), 128, 0, w.stream>>>(
-                            w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_gate,
-                            reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), cfg.n_head, splits);
-                        w.q8_1_valid = true; w.nc_img_valid = false; w.pf_q8_valid = false; w.x_f16_fmt = ActBufFormat::Invalid;
-                        did_fuse_s2_gate = true;
-                    } else {
-                        kernels::k_gqa_attention_q8_split_s2<<<dim3(cfg.n_head, T), 128, 0, w.stream>>>(
-                            w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
-                            cfg.n_head, cfg.head_dim, splits);
-                    }
-                } else {
-                    kernels::k_gqa_attention_fp16_w<<<dim3(cfg.n_head, T), 256, 0, w.stream>>>(
-                        w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
-                        w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale);
+                    default:
+                        kernels::k_gqa_attention_fp16_w<<<dim3(cfg.n_head, T), 256, 0, w.stream>>>(
+                            w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
+                            w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale);
+                        break;
                 }
             }
 
@@ -2275,7 +2131,7 @@ struct GlimmerEngine::Impl {
                 if (can_fuse_wo) {
                     kernels::k_attn_gate_quant_q8_1<<<(T * q_dim + 255) / 256, 256, 0, w.stream>>>(
                         w.attn_out, w.attn_gate, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), T * q_dim);
-                    w.q8_1_valid = true; w.nc_img_valid = false; w.pf_q8_valid = false; w.x_f16_fmt = ActBufFormat::Invalid;
+                    w.apply_act(ActBufAction::FusedS2GateQ8_1, T);
                 } else {
                     kernels::k_attn_gate<<<(T * q_dim + 255) / 256, 256, 0, w.stream>>>(w.attn_out, w.attn_gate, T * q_dim);
                 }
@@ -2295,14 +2151,18 @@ struct GlimmerEngine::Impl {
             kernels::launch_residual_rmsnorm(
                 w.res, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, w.x_norm, T, H, cfg.rms_eps, w.stream);
 
-            // FFN: gate, up, SwiGLU (in-place into ffn_g == ffn_act), down
+            // FFN: gate, up, SwiGLU (in-place into ffn_g == ffn_act), down via DispatchPlanner
             const bool fuse_q8_epi_ffn = runtime_flags.fuse_q8_epi;
             const bool dn_q8 = will_consume_q8_1(w, lw.wffn_down, T);
-            const bool can_fuse_dn = fuse_q8_epi_ffn && dn_q8 && T <= 16 && ((I & 31) == 0);
+            const bool can_fuse_dn = fuse_q8_epi_ffn && dn_q8 && T <= DispatchPlanner::kDecodeTileMaxRows && ((I & 31) == 0);
+            const FusedLinearRequest ffn_req{
+                T, false, H, I,
+                lw.wffn_gate.ggml_type, lw.wffn_up.ggml_type,
+                lw.wq.ggml_type, lw.wk.ggml_type, lw.wv.ggml_type, can_fuse_dn};
+            const FusedLinearRecipe ffn_rec =
+                DispatchPlanner::select_fused_linear(dev_profile(w), runtime_flags, ffn_req);
             bool did_fuse_ffn_gu = false;
-            if (use_fuse_ffn_gu && can_fuse_dn && allow_tc16(w) &&
-                T >= 4 && T <= 16 && lw.wffn_gate.ggml_type == 12 && lw.wffn_up.ggml_type == 12 &&
-                ((H & 255) == 0) && ((I & 31) == 0)) {
+            if (ffn_rec.fuse_ffn_gu) {
                 const bool time_gu = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
                 if (time_gu) cudaEventRecord(ev_op0.get(), w.stream);
                 const int n_total = H * T;
@@ -2312,7 +2172,7 @@ struct GlimmerEngine::Impl {
                 if (tc16::launch_tc16_q4k_ffn_gu_swiglu_q8_1(
                         lw.wffn_gate.d_ptr, lw.wffn_up.d_ptr, w.ffn_g, w.q8_1,
                         H, I, T, w.stream)) {
-                    w.q8_1_valid = true; w.nc_img_valid = false; w.pf_q8_valid = false; w.x_f16_fmt = ActBufFormat::Invalid;
+                    w.apply_act(ActBufAction::FusedSwigluQ8_1, T);
                     did_fuse_ffn_gu = true;
                     if (time_gu) {
                         cudaEventRecord(ev_op1.get(), w.stream);
@@ -2336,7 +2196,7 @@ struct GlimmerEngine::Impl {
                 if (can_fuse_dn) {
                     kernels::k_swiglu_quant_q8_1<<<(T * I + 255) / 256, 256, 0, w.stream>>>(
                         w.ffn_g, w.ffn_u, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), T * I, /*write_f32=*/false);
-                    w.q8_1_valid = true; w.nc_img_valid = false; w.pf_q8_valid = false; w.x_f16_fmt = ActBufFormat::Invalid;
+                    w.apply_act(ActBufAction::FusedSwigluQ8_1, T);
                 } else {
                     kernels::k_swiglu_inplace<<<(((T * I + 3) >> 2) + 255) / 256, 256, 0, w.stream>>>(w.ffn_g, w.ffn_u, T * I);
                 }
@@ -2642,16 +2502,17 @@ struct GlimmerEngine::Impl {
                 GLIMMER_CUDA_CHECK(cudaSetDevice(d));
             }
 
-            if (allow_tc16(w) && B >= 4 && B <= 16 &&
-                lw.wq.ggml_type == 12 && lw.wk.ggml_type == 12 &&
-                lw.wv.ggml_type == 12 && lw.wgate.ggml_type == 12) {
+            const FusedLinearRequest b_qkvg_req{
+                B, true, lw.wq.n_in, lw.wq.n_out,
+                lw.wgate.ggml_type, lw.wffn_up.ggml_type,
+                lw.wq.ggml_type, lw.wk.ggml_type, lw.wv.ggml_type, false};
+            const FusedLinearRecipe b_qkvg_rec =
+                DispatchPlanner::select_fused_linear(dev_profile(w), runtime_flags, b_qkvg_req);
+            if (b_qkvg_rec.fuse_qkvg_q4k) {
                 const int n_total = lw.wq.n_in * B;
                 kernels::k_quantize_q8_1<<<static_cast<unsigned>((static_cast<size_t>(n_total) + 255u) / 256u), 256, 0, w.stream>>>(
                     w.x_norm, static_cast<kernels::Q81BlockRaw*>(w.q8_1), n_total);
-                w.q8_1_valid = true;
-                w.nc_img_valid = false;
-                w.pf_q8_valid = false;
-                w.x_f16_fmt = ActBufFormat::Invalid;
+                w.apply_act(ActBufAction::FusedQkvgQ8_1, B);
                 if (!tc16::launch_tc16_q4k_multi(
                         lw.wq.d_ptr, w.q, lw.wq.n_out,
                         lw.wk.d_ptr, w.k, lw.wk.n_out,
@@ -2670,41 +2531,52 @@ struct GlimmerEngine::Impl {
                 project(w, lw.wgate, w.x_norm, w.attn_gate, B, true);
             }
 
+            const bool fuse_q8_epi = runtime_flags.fuse_q8_epi;
+            const bool can_fuse_wo = fuse_q8_epi && will_consume_q8_1(w, lw.wo, B) && ((q_dim & 31) == 0);
             const bool use_rope = (cfg.sw_pattern[l] != 0);
             const int sw_win = use_rope ? target_sw_win : 0;
             const int kv_cap = use_rope ? target_swa_ring_cap : 0;
             const size_t* d_base = use_rope ? d_slot_sbase[d] : d_slot_gbase[d];
-            const int eff_len = (sw_win > 0) ? std::min(max_p + 1, sw_win) : (max_p + 1);
-            const int swa_sp_b = (kv_splits_t16 > 0) ? std::min(kv_splits_t16, 16) : 16;
-            const int max_sp_b = (sw_win > 0 && sw_win <= 2048)
-                                     ? swa_sp_b
-                                     : std::min(kv_splits_t1, DeviceWorkspace::kMaxKvSplits);
-            const int splits = std::max(1, std::min(max_sp_b, (eff_len + 127) / 128));
-            const bool do_split = use_kv_split && w.kv_part_o != nullptr &&
-                                  eff_len >= 128 && splits > 1 && B >= 1 && B <= kMaxDraft &&
-                                  cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128;
+            const AttentionRequest b_attn_req{
+                kv_mode, B, /*is_batch=*/true, /*tree_active=*/false,
+                /*has_kv_part_o=*/(w.kv_part_o != nullptr), can_fuse_wo,
+                sw_win, max_p, cfg.n_head, cfg.n_kv, cfg.head_dim};
+            const AttentionRecipe b_attn_rec =
+                DispatchPlanner::select_attention(dev_profile(w), runtime_flags, b_attn_req);
+            bool did_fuse_s2_gate = false;
+            auto launch_batch_s2 = [&]() {
+                if (b_attn_rec.fuse_s2_gate) {
+                    kernels::k_gqa_attention_split_s2_gate_q8_1<<<dim3(cfg.n_head, B), 128, 0, w.stream>>>(
+                        w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_gate,
+                        reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), cfg.n_head, b_attn_rec.splits);
+                    w.apply_act(ActBufAction::FusedS2GateQ8_1, B);
+                    did_fuse_s2_gate = true;
+                } else {
+                    kernels::k_gqa_attention_q8_split_s2<<<dim3(cfg.n_head, B), 128, 0, w.stream>>>(
+                        w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
+                        cfg.n_head, cfg.head_dim, b_attn_rec.splits);
+                }
+            };
 
             if (kv_mode == KvMode::Q8_0) {
                 kernels::k_qk_norm_rope_kv8_batch<<<dim3(cfg.n_head + cfg.n_kv, B), cfg.head_dim / 2, 0, w.stream>>>(
                     w.q, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
                     w.cache_k8[l], w.cache_v8[l], d_slot_pos[d], d_base,
                     cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
-                if (do_split) {
-                    const dim3 g1(cfg.n_kv, B, splits);
-                    if (use_fast_exp2) {
+                if (b_attn_rec.kernel == AttnKernel::BatchSplitS1) {
+                    const dim3 g1(cfg.n_kv, B, b_attn_rec.splits);
+                    if (b_attn_rec.uses_fast_exp2) {
                         kernels::k_gqa_attention_q8_batch_split_s1<true><<<g1, 256, 0, w.stream>>>(
                             w.q, w.cache_k8[l], w.cache_v8[l],
                             w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                            d_slot_pos[d], d_base, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale, splits);
+                            d_slot_pos[d], d_base, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale, b_attn_rec.splits);
                     } else {
                         kernels::k_gqa_attention_q8_batch_split_s1<false><<<g1, 256, 0, w.stream>>>(
                             w.q, w.cache_k8[l], w.cache_v8[l],
                             w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                            d_slot_pos[d], d_base, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale, splits);
+                            d_slot_pos[d], d_base, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale, b_attn_rec.splits);
                     }
-                    kernels::k_gqa_attention_q8_split_s2<<<dim3(cfg.n_head, B), 128, 0, w.stream>>>(
-                        w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
-                        cfg.n_head, cfg.head_dim, splits);
+                    launch_batch_s2();
                 } else {
                     kernels::k_gqa_attention_q8_batch_w<<<dim3(cfg.n_head, B), 256, 0, w.stream>>>(
                         w.q, w.cache_k8[l], w.cache_v8[l], w.attn_out,
@@ -2715,22 +2587,20 @@ struct GlimmerEngine::Impl {
                     w.q, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
                     w.cache_k[l], w.cache_v[l], d_slot_pos[d], d_base,
                     cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
-                if (do_split) {
-                    const dim3 g1(cfg.n_kv, B, splits);
-                    if (use_fast_exp2) {
+                if (b_attn_rec.kernel == AttnKernel::BatchSplitS1) {
+                    const dim3 g1(cfg.n_kv, B, b_attn_rec.splits);
+                    if (b_attn_rec.uses_fast_exp2) {
                         kernels::k_gqa_attention_fp16_batch_split_s1<true><<<g1, 256, 0, w.stream>>>(
                             w.q, w.cache_k[l], w.cache_v[l],
                             w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                            d_slot_pos[d], d_base, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale, splits);
+                            d_slot_pos[d], d_base, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale, b_attn_rec.splits);
                     } else {
                         kernels::k_gqa_attention_fp16_batch_split_s1<false><<<g1, 256, 0, w.stream>>>(
                             w.q, w.cache_k[l], w.cache_v[l],
                             w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                            d_slot_pos[d], d_base, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale, splits);
+                            d_slot_pos[d], d_base, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale, b_attn_rec.splits);
                     }
-                    kernels::k_gqa_attention_q8_split_s2<<<dim3(cfg.n_head, B), 128, 0, w.stream>>>(
-                        w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
-                        cfg.n_head, cfg.head_dim, splits);
+                    launch_batch_s2();
                 } else {
                     kernels::k_gqa_attention_fp16_batch_w<<<dim3(cfg.n_head, B), 256, 0, w.stream>>>(
                         w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
@@ -2738,32 +2608,50 @@ struct GlimmerEngine::Impl {
                 }
             }
 
-            const bool fuse_q8_epi = runtime_flags.fuse_q8_epi;
-            const bool can_fuse_wo = fuse_q8_epi && will_consume_q8_1(w, lw.wo, B) && ((q_dim & 31) == 0);
-            if (can_fuse_wo) {
-                kernels::k_attn_gate_quant_q8_1<<<(B * q_dim + 255) / 256, 256, 0, w.stream>>>(
-                    w.attn_out, w.attn_gate, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), B * q_dim);
-                w.q8_1_valid = true; w.nc_img_valid = false; w.pf_q8_valid = false; w.x_f16_fmt = ActBufFormat::Invalid;
-                project(w, lw.wo, w.attn_out, w.branch, B, true);
-            } else {
-                kernels::k_attn_gate<<<(B * q_dim + 255) / 256, 256, 0, w.stream>>>(w.attn_out, w.attn_gate, B * q_dim);
-                project(w, lw.wo, w.attn_out, w.branch, B, false);
+            if (!did_fuse_s2_gate) {
+                if (can_fuse_wo) {
+                    kernels::k_attn_gate_quant_q8_1<<<(B * q_dim + 255) / 256, 256, 0, w.stream>>>(
+                        w.attn_out, w.attn_gate, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), B * q_dim);
+                    w.apply_act(ActBufAction::FusedS2GateQ8_1, B);
+                } else {
+                    kernels::k_attn_gate<<<(B * q_dim + 255) / 256, 256, 0, w.stream>>>(w.attn_out, w.attn_gate, B * q_dim);
+                }
             }
+            project(w, lw.wo, w.attn_out, w.branch, B, can_fuse_wo);
             kernels::launch_residual_rmsnorm(
                 w.res, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, w.x_norm, B, H, cfg.rms_eps, w.stream);
 
-            project(w, lw.wffn_gate, w.x_norm, w.ffn_g, B, false);
-            project(w, lw.wffn_up, w.x_norm, w.ffn_u, B, true);
             const bool can_fuse_dn = fuse_q8_epi && will_consume_q8_1(w, lw.wffn_down, B) && ((I & 31) == 0);
-            if (can_fuse_dn) {
-                kernels::k_swiglu_quant_q8_1<<<(B * I + 255) / 256, 256, 0, w.stream>>>(
-                    w.ffn_g, w.ffn_u, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), B * I, false);
-                w.q8_1_valid = true; w.nc_img_valid = false; w.pf_q8_valid = false; w.x_f16_fmt = ActBufFormat::Invalid;
-                project(w, lw.wffn_down, w.ffn_act, w.branch, B, true);
-            } else {
-                kernels::k_swiglu_inplace<<<(((B * I + 3) >> 2) + 255) / 256, 256, 0, w.stream>>>(w.ffn_g, w.ffn_u, B * I);
-                project(w, lw.wffn_down, w.ffn_act, w.branch, B, false);
+            const FusedLinearRequest b_ffn_req{
+                B, true, H, I,
+                lw.wffn_gate.ggml_type, lw.wffn_up.ggml_type,
+                lw.wq.ggml_type, lw.wk.ggml_type, lw.wv.ggml_type, can_fuse_dn};
+            const FusedLinearRecipe b_ffn_rec =
+                DispatchPlanner::select_fused_linear(dev_profile(w), runtime_flags, b_ffn_req);
+            bool did_fuse_ffn_gu = false;
+            if (b_ffn_rec.fuse_ffn_gu) {
+                const int n_total = H * B;
+                kernels::k_quantize_q8_1<<<static_cast<unsigned>((static_cast<size_t>(n_total) + 255u) / 256u), 256, 0, w.stream>>>(
+                    w.x_norm, reinterpret_cast<kernels::Q81BlockRaw*>(w.ffn_g), n_total);
+                if (tc16::launch_tc16_q4k_ffn_gu_swiglu_q8_1(
+                        lw.wffn_gate.d_ptr, lw.wffn_up.d_ptr, w.ffn_g, w.q8_1,
+                        H, I, B, w.stream)) {
+                    w.apply_act(ActBufAction::FusedSwigluQ8_1, B);
+                    did_fuse_ffn_gu = true;
+                }
             }
+            if (!did_fuse_ffn_gu) {
+                project(w, lw.wffn_gate, w.x_norm, w.ffn_g, B, false);
+                project(w, lw.wffn_up, w.x_norm, w.ffn_u, B, true);
+                if (can_fuse_dn) {
+                    kernels::k_swiglu_quant_q8_1<<<(B * I + 255) / 256, 256, 0, w.stream>>>(
+                        w.ffn_g, w.ffn_u, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), B * I, false);
+                    w.apply_act(ActBufAction::FusedSwigluQ8_1, B);
+                } else {
+                    kernels::k_swiglu_inplace<<<(((B * I + 3) >> 2) + 255) / 256, 256, 0, w.stream>>>(w.ffn_g, w.ffn_u, B * I);
+                }
+            }
+            project(w, lw.wffn_down, w.ffn_act, w.branch, B, can_fuse_dn);
             const bool last = (l == cfg.n_layers - 1);
             const bool cross = (model.num_gpus == 2 && l + 1 == model.split_layer);
             const float* next_w = last ? model.output_norm.d_ptr
@@ -3189,84 +3077,9 @@ struct GlimmerEngine::Impl {
                                 const __nv_bfloat16* x_bf16, float* y_f32, int T) {
         const int K = mat.n_in;
         const int N = mat.n_out;
-        w.q8_1_valid = false;
-        w.nc_img_valid = false;
-        w.pf_q8_valid = false;
-        w.x_f16_fmt = ActBufFormat::Invalid;
-        if (T > 16) {
-            strata::nemochonk::NcQuantType nc_qt = strata::nemochonk::NcQuantType::UNKNOWN;
-            if (strata::nemochonk::nc_qtype_from_gguf(mat.ggml_type, nc_qt) &&
-                nc_qt != strata::nemochonk::NcQuantType::UNKNOWN) {
-                const bool use_bf16_pf = runtime_flags.bf16_prefill;
-                const bool fp8_deq_ok = (mat.ggml_type == 8 || mat.ggml_type == 10 || mat.ggml_type == 11 ||
-                                         mat.ggml_type == 12 || mat.ggml_type == 13 || mat.ggml_type == 14 ||
-                                         mat.ggml_type == 16 || mat.ggml_type == 17 || mat.ggml_type == 18 ||
-                                         mat.ggml_type == 19 || mat.ggml_type == 21 || mat.ggml_type == 22 ||
-                                         mat.ggml_type == 23 || mat.ggml_type == 29 || mat.ggml_type == 42);
-                const size_t fp8_cap = w.nc_deq_elems * 2u;
-                if (!use_bf16_pf && allow_fp8_tc(w) && fp8_deq_ok && (K & 15) == 0 && (N & 15) == 0) {
-                    const int max_tile_n = static_cast<int>(
-                        std::min<size_t>(static_cast<size_t>(N), fp8_cap / static_cast<size_t>(K))) & ~15;
-                    if (max_tile_n >= 16) {
-                        const int n_tiles = (N + max_tile_n - 1) / max_tile_n;
-                        const int tile_n = (n_tiles == 1)
-                            ? N
-                            : std::min(max_tile_n, ((N + n_tiles - 1) / n_tiles + 15) & ~15);
-                        auto* a_fp8 = reinterpret_cast<__nv_fp8_e4m3*>(w.x_f16);
-                        auto* w_fp8 = reinterpret_cast<__nv_fp8_e4m3*>(w.nc_deq_scratch);
-                        tc16::k_bf16_to_fp8<<<(static_cast<int64_t>(T) * K + 255) / 256, 256, 0, w.stream>>>(
-                            x_bf16, a_fp8, static_cast<int64_t>(T) * K);
-                        w.x_f16_fmt = ActBufFormat::Fp8;
-                        const size_t w_row_bytes = row_byte_size(static_cast<uint32_t>(mat.ggml_type), K);
-                        bool fp8_ok = true;
-                        for (int n0 = 0; n0 < N; n0 += tile_n) {
-                            const int nt = std::min(tile_n, N - n0);
-                            const uint8_t* w_src = static_cast<const uint8_t*>(mat.d_ptr) +
-                                                   static_cast<size_t>(n0) * w_row_bytes;
-                            strata::nemochonk::nc_dequant_to_fp8(
-                                nc_qt, w_src, w_fp8, static_cast<int64_t>(nt) * K, w.stream);
-                            if (!tc16::fp8_lt_gemm(w.lt, w.lt_ws, w.bytes_lt_ws, w_fp8, a_fp8,
-                                                   y_f32 + n0, T, nt, K, w.stream, N)) {
-                                fp8_ok = false;
-                                break;
-                            }
-                        }
-                        if (fp8_ok) return;
-                    }
-                }
-                const bool has_bf16_tc = strata::nemochonk::nc_device_has_bf16_tc(w.dev);
-                const bool fp32_pf = strata::nemochonk::nc_use_fp32_prefill(w.dev);
-                const size_t act_need = has_bf16_tc
-                    ? 0u
-                    : (fp32_pf ? 2u * static_cast<size_t>(T) * K : static_cast<size_t>(T) * K);
-                const size_t w_cap_elems = (w.nc_deq_elems > act_need)
-                    ? (fp32_pf ? (w.nc_deq_elems - act_need) / 2u : (w.nc_deq_elems - act_need))
-                    : 0u;
-                const int raw_max_tile = static_cast<int>(
-                    std::min<size_t>(static_cast<size_t>(N), w_cap_elems / static_cast<size_t>(K)));
-                const bool tiled_ok = (raw_max_tile >= N) || (raw_max_tile >= 16 && fp8_deq_ok);
-                if (nc_dequant_supported(nc_qt) && tiled_ok) {
-                    const int eff_max = (raw_max_tile >= N) ? N : (raw_max_tile & ~15);
-                    const int n_tiles = (N + eff_max - 1) / eff_max;
-                    const int tile_n = (n_tiles == 1)
-                        ? N
-                        : std::min(eff_max, ((N + n_tiles - 1) / n_tiles + 15) & ~15);
-                    const size_t w_row_bytes = (n_tiles > 1)
-                        ? row_byte_size(static_cast<uint32_t>(mat.ggml_type), K) : 0u;
-                    for (int n0 = 0; n0 < N; n0 += tile_n) {
-                        const int nt = std::min(tile_n, N - n0);
-                        strata::nemochonk::NcLinearWeight nc_w;
-                        nc_w.qtype = nc_qt;
-                        nc_w.raw   = static_cast<uint8_t*>(mat.d_ptr) + static_cast<size_t>(n0) * w_row_bytes;
-                        nc_w.N     = nt;
-                        nc_w.K     = K;
-                        strata::nemochonk::nc_kquant_linear_f32(
-                            w.cublas, x_bf16, nullptr, nc_w, y_f32 + n0, T,
-                            w.nc_deq_scratch, w.nc_act_img, w.stream, w.nc_deq_elems, N);
-                    }
-                    return;
-                }
-            }
+        w.apply_act(ActBufAction::InvalidateAll, T);
+        if (try_tiled_nc_prefill(w, mat, nullptr, x_bf16, y_f32, T)) {
+            return;
         }
         // T <= 16 (or fallback): unpack BF16 taps into arena_a in row tiles bounded by arena_a_floats / K.
         const int max_tile_rows = static_cast<int>(w.arena_a_floats / static_cast<size_t>(K));
@@ -3352,10 +3165,7 @@ struct GlimmerEngine::Impl {
                     const int n_total = dl.wq.n_in * M;
                     kernels::k_quantize_q8_1<<<static_cast<unsigned>((static_cast<size_t>(n_total) + 255u) / 256u), 256, 0, w.stream>>>(
                         w.df_prep, static_cast<kernels::Q81BlockRaw*>(w.q8_1), n_total);
-                    w.q8_1_valid = true;
-                    w.nc_img_valid = false;
-                    w.pf_q8_valid = false;
-                    w.x_f16_fmt = ActBufFormat::Invalid;
+                    w.apply_act(ActBufAction::FusedQkvgQ8_1, M);
                     if (!tc16::launch_tc16_q4k_multi(
                             dl.wq.d_ptr, w.q, dl.wq.n_out,
                             dl.wk.d_ptr, w.k, dl.wk.n_out,
