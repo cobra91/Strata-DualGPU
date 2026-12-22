@@ -607,12 +607,234 @@ bool download_f32(std::vector<float>& dst, const float* d_src, size_t n,
 
 } // namespace
 
+struct CudaVisionState {
+    int device = -1;
+    int H = 0;
+    int I = 0;
+    int L = 0;
+    int mm0_in = 0;
+    int mm0_out = 0;
+    int mm1_out = 0;
+    int proj_dim = 0;
+    size_t layer_elems = 0;
+    size_t vec_stride = 0;
+    size_t resident_bytes = 0;
+    bool ready = false;
+
+    CublasHandle blas;
+    CudaStream compute_stream;
+    DeviceBuf<float> d_pre_w, d_pre_b, d_post_w, d_post_b, d_vecs;
+    DeviceBuf<uint16_t> d_all_layers, d_mm0, d_mm1, d_mm2;
+
+    ~CudaVisionState() {
+        int prev_dev = -1;
+        const bool switch_dev = (device >= 0 && cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != device);
+        if (switch_dev) {
+            (void)cudaSetDevice(device);
+        }
+        if (compute_stream.s) {
+            (void)cudaStreamSynchronize(compute_stream.s);
+        }
+        d_mm2.reset();
+        d_mm1.reset();
+        d_mm0.reset();
+        d_all_layers.reset();
+        d_vecs.reset();
+        d_post_b.reset();
+        d_post_w.reset();
+        d_pre_b.reset();
+        d_pre_w.reset();
+        if (blas.h) {
+            (void)cublasDestroy(blas.h);
+            blas.h = nullptr;
+        }
+        if (compute_stream.s) {
+            (void)cudaStreamDestroy(compute_stream.s);
+            compute_stream.s = nullptr;
+        }
+        if (switch_dev && prev_dev >= 0) {
+            (void)cudaSetDevice(prev_dev);
+        }
+    }
+};
+
+void CudaVisionStateDeleter::operator()(CudaVisionState* p) const noexcept {
+    delete p;
+}
+
 bool cuda_vision_available() noexcept {
     return true;
 }
 
+namespace {
+
+bool upload_vecs_buffer(const ModelView& model, DeviceBuf<float>& d_vecs,
+                        size_t vec_stride, cudaStream_t stream, std::string& err) {
+    const int H = model.n_embd;
+    const int I = model.n_ff;
+    const int L = model.n_layers;
+    PinnedBuf<float> h_vecs;
+    if (!h_vecs.alloc(static_cast<size_t>(L) * vec_stride, "h_vecs", err) ||
+        !d_vecs.alloc(static_cast<size_t>(L) * vec_stride, "d_vecs", err)) {
+        return false;
+    }
+    for (int l = 0; l < L; ++l) {
+        const LayerView& lv = model.layers[l];
+        float* dst = h_vecs.ptr + static_cast<size_t>(l) * vec_stride;
+        std::memcpy(dst + 0 * H, lv.ln1_w, static_cast<size_t>(H) * sizeof(float));
+        std::memcpy(dst + 1 * H, lv.ln1_b, static_cast<size_t>(H) * sizeof(float));
+        std::memcpy(dst + 2 * H, lv.ln2_w, static_cast<size_t>(H) * sizeof(float));
+        std::memcpy(dst + 3 * H, lv.ln2_b, static_cast<size_t>(H) * sizeof(float));
+        std::memcpy(dst + 4 * H, lv.q_b, static_cast<size_t>(H) * sizeof(float));
+        std::memcpy(dst + 5 * H, lv.k_b, static_cast<size_t>(H) * sizeof(float));
+        std::memcpy(dst + 6 * H, lv.v_b, static_cast<size_t>(H) * sizeof(float));
+        std::memcpy(dst + 7 * H, lv.out_b, static_cast<size_t>(H) * sizeof(float));
+        std::memcpy(dst + 8 * H, lv.ffn_up_b, static_cast<size_t>(I) * sizeof(float));
+        std::memcpy(dst + 8 * H + I, lv.ffn_down_b, static_cast<size_t>(H) * sizeof(float));
+    }
+    const cudaError_t e = cudaMemcpyAsync(
+        d_vecs.ptr, h_vecs.ptr,
+        static_cast<size_t>(L) * vec_stride * sizeof(float),
+        cudaMemcpyHostToDevice, stream);
+    if (e != cudaSuccess) {
+        err = cuda_err_str("d_vecs upload", e);
+        return false;
+    }
+    const cudaError_t se = cudaStreamSynchronize(stream);
+    if (se != cudaSuccess) {
+        err = cuda_err_str("d_vecs sync", se);
+        return false;
+    }
+    return true;
+}
+
+bool upload_projector_bf16(const ModelView& model,
+                           DeviceBuf<uint16_t>& d_mm0,
+                           DeviceBuf<uint16_t>& d_mm1,
+                           DeviceBuf<uint16_t>& d_mm2,
+                           std::string& err) {
+    const size_t mm0_elems = static_cast<size_t>(model.mm0.n_in) * static_cast<size_t>(model.mm0.n_out);
+    const size_t mm1_elems = static_cast<size_t>(model.mm1.n_in) * static_cast<size_t>(model.mm1.n_out);
+    const size_t mm2_elems = static_cast<size_t>(model.mm2.n_in) * static_cast<size_t>(model.mm2.n_out);
+    std::vector<uint16_t> h_mm0(mm0_elems), h_mm1(mm1_elems), h_mm2(mm2_elems);
+    if (!stage_tensor_bf16(model.mm0, h_mm0.data(), "mm.0.weight", err) ||
+        !stage_tensor_bf16(model.mm1, h_mm1.data(), "mm.1.weight", err) ||
+        !stage_tensor_bf16(model.mm2, h_mm2.data(), "mm.2.weight", err)) {
+        return false;
+    }
+    if (!d_mm0.alloc(mm0_elems, "d_mm0", err) ||
+        !d_mm1.alloc(mm1_elems, "d_mm1", err) ||
+        !d_mm2.alloc(mm2_elems, "d_mm2", err)) {
+        return false;
+    }
+    cudaError_t e = cudaMemcpy(d_mm0.ptr, h_mm0.data(), mm0_elems * sizeof(uint16_t),
+                               cudaMemcpyHostToDevice);
+    if (e != cudaSuccess) { err = cuda_err_str("mm0 H2D", e); return false; }
+    e = cudaMemcpy(d_mm1.ptr, h_mm1.data(), mm1_elems * sizeof(uint16_t),
+                   cudaMemcpyHostToDevice);
+    if (e != cudaSuccess) { err = cuda_err_str("mm1 H2D", e); return false; }
+    e = cudaMemcpy(d_mm2.ptr, h_mm2.data(), mm2_elems * sizeof(uint16_t),
+                   cudaMemcpyHostToDevice);
+    if (e != cudaSuccess) { err = cuda_err_str("mm2 H2D", e); return false; }
+    return true;
+}
+
+bool ensure_resident_state(const ModelView& model, int cur_dev, const LayerOffsets& loff,
+                           size_t vec_stride, CudaVisionStatePtr& state, bool& did_upload,
+                           std::string& err) {
+    const int H = model.n_embd;
+    const int I = model.n_ff;
+    const int L = model.n_layers;
+    if (state && state->ready &&
+        state->device == cur_dev &&
+        state->H == H && state->I == I && state->L == L &&
+        state->mm0_in == model.mm0.n_in && state->mm0_out == model.mm0.n_out &&
+        state->mm1_out == model.mm1.n_out && state->proj_dim == model.proj_dim &&
+        state->layer_elems == loff.total_elems && state->vec_stride == vec_stride) {
+        did_upload = false;
+        return true;
+    }
+    // Release any prior resident allocation before building the new one so peak VRAM never doubles.
+    state.reset();
+
+    const auto t_up0 = std::chrono::steady_clock::now();
+    CudaVisionStatePtr next(new CudaVisionState());
+    next->device = cur_dev;
+    next->H = H;
+    next->I = I;
+    next->L = L;
+    next->mm0_in = model.mm0.n_in;
+    next->mm0_out = model.mm0.n_out;
+    next->mm1_out = model.mm1.n_out;
+    next->proj_dim = model.proj_dim;
+    next->layer_elems = loff.total_elems;
+    next->vec_stride = vec_stride;
+
+    if (!next->blas.create(err) ||
+        !next->compute_stream.create("vision_res_stream", err)) {
+        return false;
+    }
+    const cublasStatus_t s_st = cublasSetStream(next->blas.h, next->compute_stream.s);
+    if (s_st != CUBLAS_STATUS_SUCCESS) {
+        err = cublas_err_str("cublasSetStream", s_st);
+        return false;
+    }
+    if (!upload_f32_async(next->d_pre_w, model.pre_ln_w, static_cast<size_t>(H), next->compute_stream.s, "d_pre_w", err) ||
+        !upload_f32_async(next->d_pre_b, model.pre_ln_b, static_cast<size_t>(H), next->compute_stream.s, "d_pre_b", err) ||
+        !upload_f32_async(next->d_post_w, model.post_ln_w, static_cast<size_t>(H), next->compute_stream.s, "d_post_w", err) ||
+        !upload_f32_async(next->d_post_b, model.post_ln_b, static_cast<size_t>(H), next->compute_stream.s, "d_post_b", err) ||
+        !upload_vecs_buffer(model, next->d_vecs, vec_stride, next->compute_stream.s, err)) {
+        return false;
+    }
+    const size_t layer_bytes = loff.total_elems * sizeof(uint16_t);
+    PinnedBuf<uint16_t> h_stage;
+    if (!next->d_all_layers.alloc(static_cast<size_t>(L) * loff.total_elems, "d_all_layers", err) ||
+        !h_stage.alloc(loff.total_elems, "h_stage_res", err)) {
+        return false;
+    }
+    for (int l = 0; l < L; ++l) {
+        if (!stage_layer_bf16(model.layers[l], loff, h_stage.ptr, err)) return false;
+        const cudaError_t e = cudaMemcpyAsync(
+            next->d_all_layers.ptr + static_cast<size_t>(l) * loff.total_elems,
+            h_stage.ptr, layer_bytes, cudaMemcpyHostToDevice, next->compute_stream.s);
+        if (e != cudaSuccess) { err = cuda_err_str("resident layer H2D", e); return false; }
+        const cudaError_t se = cudaStreamSynchronize(next->compute_stream.s);
+        if (se != cudaSuccess) { err = cuda_err_str("resident layer sync", se); return false; }
+    }
+    if (!upload_projector_bf16(model, next->d_mm0, next->d_mm1, next->d_mm2, err)) {
+        return false;
+    }
+    const cudaError_t se = cudaStreamSynchronize(next->compute_stream.s);
+    if (se != cudaSuccess) {
+        err = cuda_err_str("resident init sync", se);
+        return false;
+    }
+    next->resident_bytes =
+        (next->d_pre_w.count + next->d_pre_b.count + next->d_post_w.count + next->d_post_b.count +
+         next->d_vecs.count) * sizeof(float) +
+        (next->d_all_layers.count + next->d_mm0.count + next->d_mm1.count + next->d_mm2.count) * sizeof(uint16_t);
+    next->ready = true;
+    state = std::move(next);
+    did_upload = true;
+    const double up_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t_up0).count();
+    std::fprintf(stderr,
+                 "[glimmer] vision_gpu (resident): uploaded %d BF16 layers + projector in %.2f ms "
+                 "(holding %.1f MiB persistent VRAM until unload/mode-change)\n",
+                 L, up_ms, static_cast<double>(state->resident_bytes) / (1024.0 * 1024.0));
+    return true;
+}
+
+} // namespace
+
 bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32, int grid,
-                        bool resident, bool capture_trace, GpuResult& out, std::string& err) {
+                        VisionGpuMode mode, bool capture_trace,
+                        CudaVisionStatePtr& state, GpuResult& out, std::string& err) {
+    if (mode == VisionGpuMode::Off) {
+        err = "glimmer_vision_cuda: called with VisionGpuMode::Off";
+        return false;
+    }
+    const bool resident = (mode == VisionGpuMode::Resident);
     if (!patch_plus_pos_f32 || !model.layers || model.n_layers <= 0 ||
         model.n_embd <= 0 || model.n_ff <= 0 || model.n_head <= 0 ||
         model.merge_size <= 0 || model.proj_dim <= 0 || grid <= 0) {
@@ -657,34 +879,88 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
     }
 
     const auto t_start = std::chrono::steady_clock::now();
+    const LayerOffsets loff = compute_layer_offsets(H, I);
+    const size_t layer_bytes = loff.total_elems * sizeof(uint16_t);
+    const size_t vec_stride = static_cast<size_t>(H) * 9u + static_cast<size_t>(I);
 
-    CublasHandle blas;
-    CudaStream compute_stream;
-    CudaStream copy_stream;
-    if (!blas.create(err) ||
-        !compute_stream.create("compute_stream", err) ||
-        !copy_stream.create("copy_stream", err)) {
-        return false;
+    int cur_dev = 0;
+    {
+        const cudaError_t e = cudaGetDevice(&cur_dev);
+        if (e != cudaSuccess) { err = cuda_err_str("cudaGetDevice", e); return false; }
     }
-    const cublasStatus_t s_st = cublasSetStream(blas.h, compute_stream.s);
-    if (s_st != CUBLAS_STATUS_SUCCESS) {
-        err = cublas_err_str("cublasSetStream", s_st);
-        return false;
+
+    // Mode switch from Resident -> Stream2Slot immediately releases persistent VRAM.
+    if (!resident && state) {
+        state.reset();
+    }
+
+    bool resident_did_upload = false;
+    CublasHandle local_blas;
+    CudaStream local_compute_stream;
+    CudaStream copy_stream;
+    DeviceBuf<float> local_pre_w, local_pre_b, local_post_w, local_post_b, local_vecs;
+    DeviceBuf<uint16_t> local_mm0, local_mm1, local_mm2;
+
+    cublasHandle_t blas_h = nullptr;
+    cudaStream_t compute_s = nullptr;
+    const float* pre_w_ptr = nullptr;
+    const float* pre_b_ptr = nullptr;
+    const float* post_w_ptr = nullptr;
+    const float* post_b_ptr = nullptr;
+    const float* vecs_ptr = nullptr;
+    const uint16_t* mm0_ptr = nullptr;
+    const uint16_t* mm1_ptr = nullptr;
+    const uint16_t* mm2_ptr = nullptr;
+
+    if (resident) {
+        if (!ensure_resident_state(model, cur_dev, loff, vec_stride, state, resident_did_upload, err)) {
+            return false;
+        }
+        blas_h = state->blas.h;
+        compute_s = state->compute_stream.s;
+        pre_w_ptr = state->d_pre_w.ptr;
+        pre_b_ptr = state->d_pre_b.ptr;
+        post_w_ptr = state->d_post_w.ptr;
+        post_b_ptr = state->d_post_b.ptr;
+        vecs_ptr = state->d_vecs.ptr;
+        mm0_ptr = state->d_mm0.ptr;
+        mm1_ptr = state->d_mm1.ptr;
+        mm2_ptr = state->d_mm2.ptr;
+    } else {
+        if (!local_blas.create(err) ||
+            !local_compute_stream.create("compute_stream", err) ||
+            !copy_stream.create("copy_stream", err)) {
+            return false;
+        }
+        const cublasStatus_t s_st = cublasSetStream(local_blas.h, local_compute_stream.s);
+        if (s_st != CUBLAS_STATUS_SUCCESS) {
+            err = cublas_err_str("cublasSetStream", s_st);
+            return false;
+        }
+        blas_h = local_blas.h;
+        compute_s = local_compute_stream.s;
+        if (!upload_f32_async(local_pre_w, model.pre_ln_w, static_cast<size_t>(H), compute_s, "d_pre_w", err) ||
+            !upload_f32_async(local_pre_b, model.pre_ln_b, static_cast<size_t>(H), compute_s, "d_pre_b", err) ||
+            !upload_f32_async(local_post_w, model.post_ln_w, static_cast<size_t>(H), compute_s, "d_post_w", err) ||
+            !upload_f32_async(local_post_b, model.post_ln_b, static_cast<size_t>(H), compute_s, "d_post_b", err) ||
+            !upload_vecs_buffer(model, local_vecs, vec_stride, compute_s, err)) {
+            return false;
+        }
+        pre_w_ptr = local_pre_w.ptr;
+        pre_b_ptr = local_pre_b.ptr;
+        post_w_ptr = local_post_w.ptr;
+        post_b_ptr = local_post_b.ptr;
+        vecs_ptr = local_vecs.ptr;
     }
 
     const size_t th_elems = static_cast<size_t>(T) * static_cast<size_t>(H);
     const size_t ti_elems = static_cast<size_t>(T) * static_cast<size_t>(I);
     const int q_chunk = std::min(T, 256);
 
-    DeviceBuf<float> d_x, d_pre_w, d_pre_b, d_post_w, d_post_b;
+    DeviceBuf<float> d_x, d_s_chunk;
     DeviceBuf<uint16_t> d_norm, d_q, d_k, d_v, d_q_bh, d_k_bh, d_v_bh;
     DeviceBuf<uint16_t> d_attn_bh, d_attn_th, d_branch, d_ffn, d_p_chunk;
-    DeviceBuf<float> d_s_chunk;
-    if (!upload_f32_async(d_x, patch_plus_pos_f32, th_elems, compute_stream.s, "d_x", err) ||
-        !upload_f32_async(d_pre_w, model.pre_ln_w, static_cast<size_t>(H), compute_stream.s, "d_pre_w", err) ||
-        !upload_f32_async(d_pre_b, model.pre_ln_b, static_cast<size_t>(H), compute_stream.s, "d_pre_b", err) ||
-        !upload_f32_async(d_post_w, model.post_ln_w, static_cast<size_t>(H), compute_stream.s, "d_post_w", err) ||
-        !upload_f32_async(d_post_b, model.post_ln_b, static_cast<size_t>(H), compute_stream.s, "d_post_b", err) ||
+    if (!upload_f32_async(d_x, patch_plus_pos_f32, th_elems, compute_s, "d_x", err) ||
         !d_norm.alloc(th_elems, "d_norm", err) ||
         !d_q.alloc(th_elems, "d_q", err) ||
         !d_k.alloc(th_elems, "d_k", err) ||
@@ -703,52 +979,14 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
         return false;
     }
 
-    // Upload per-layer small F32 vectors (norms + biases) into one compact contiguous device buffer.
-    // Layout per layer: ln1_w, ln1_b, ln2_w, ln2_b, q_b, k_b, v_b, out_b (8*H), ffn_up_b (I), ffn_down_b (H).
-    const size_t vec_stride = static_cast<size_t>(H) * 9u + static_cast<size_t>(I);
-    PinnedBuf<float> h_vecs;
-    DeviceBuf<float> d_vecs;
-    if (!h_vecs.alloc(static_cast<size_t>(L) * vec_stride, "h_vecs", err) ||
-        !d_vecs.alloc(static_cast<size_t>(L) * vec_stride, "d_vecs", err)) {
-        return false;
-    }
-    for (int l = 0; l < L; ++l) {
-        const LayerView& lv = model.layers[l];
-        float* dst = h_vecs.ptr + static_cast<size_t>(l) * vec_stride;
-        std::memcpy(dst + 0 * H, lv.ln1_w, static_cast<size_t>(H) * sizeof(float));
-        std::memcpy(dst + 1 * H, lv.ln1_b, static_cast<size_t>(H) * sizeof(float));
-        std::memcpy(dst + 2 * H, lv.ln2_w, static_cast<size_t>(H) * sizeof(float));
-        std::memcpy(dst + 3 * H, lv.ln2_b, static_cast<size_t>(H) * sizeof(float));
-        std::memcpy(dst + 4 * H, lv.q_b, static_cast<size_t>(H) * sizeof(float));
-        std::memcpy(dst + 5 * H, lv.k_b, static_cast<size_t>(H) * sizeof(float));
-        std::memcpy(dst + 6 * H, lv.v_b, static_cast<size_t>(H) * sizeof(float));
-        std::memcpy(dst + 7 * H, lv.out_b, static_cast<size_t>(H) * sizeof(float));
-        std::memcpy(dst + 8 * H, lv.ffn_up_b, static_cast<size_t>(I) * sizeof(float));
-        std::memcpy(dst + 8 * H + I, lv.ffn_down_b, static_cast<size_t>(H) * sizeof(float));
-    }
-    {
-        const cudaError_t e = cudaMemcpyAsync(
-            d_vecs.ptr, h_vecs.ptr,
-            static_cast<size_t>(L) * vec_stride * sizeof(float),
-            cudaMemcpyHostToDevice, compute_stream.s);
-        if (e != cudaSuccess) {
-            err = cuda_err_str("d_vecs upload", e);
-            return false;
-        }
-    }
-
-    const LayerOffsets loff = compute_layer_offsets(H, I);
-    const size_t layer_bytes = loff.total_elems * sizeof(uint16_t);
-
     // Pre-LN in place on d_x
-    k_layer_norm_f32<<<static_cast<unsigned>(T), 256, 0, compute_stream.s>>>(
-        d_x.ptr, d_pre_w.ptr, d_pre_b.ptr, nullptr, d_x.ptr, H, model.eps);
+    k_layer_norm_f32<<<static_cast<unsigned>(T), 256, 0, compute_s>>>(
+        d_x.ptr, pre_w_ptr, pre_b_ptr, nullptr, d_x.ptr, H, model.eps);
     {
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) { err = cuda_err_str("pre_ln", e); return false; }
     }
 
-    DeviceBuf<uint16_t> d_all_layers;
     DeviceBuf<uint16_t> d_slot[2];
     PinnedBuf<uint16_t> h_stage[2];
     CudaEvent copied_ev[2];
@@ -756,29 +994,17 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
     bool stage_in_flight[2] = {false, false};
     bool slot_used[2] = {false, false};
 
-    // Ensure both streams finish before any device or pinned host buffer is freed, even on early return.
+    // Ensure streams finish before any transient buffer is freed, even on early return.
     struct StreamSyncGuard {
         cudaStream_t s1;
         cudaStream_t s2;
         ~StreamSyncGuard() {
-            if (s1) cudaStreamSynchronize(s1);
-            if (s2) cudaStreamSynchronize(s2);
+            if (s1) (void)cudaStreamSynchronize(s1);
+            if (s2) (void)cudaStreamSynchronize(s2);
         }
-    } sync_guard{compute_stream.s, copy_stream.s};
+    } sync_guard{compute_s, copy_stream.s};
 
-    if (resident) {
-        if (!d_all_layers.alloc(static_cast<size_t>(L) * loff.total_elems, "d_all_layers", err) ||
-            !h_stage[0].alloc(loff.total_elems, "h_stage_res", err)) {
-            return false;
-        }
-        for (int l = 0; l < L; ++l) {
-            if (!stage_layer_bf16(model.layers[l], loff, h_stage[0].ptr, err)) return false;
-            const cudaError_t e = cudaMemcpy(
-                d_all_layers.ptr + static_cast<size_t>(l) * loff.total_elems,
-                h_stage[0].ptr, layer_bytes, cudaMemcpyHostToDevice);
-            if (e != cudaSuccess) { err = cuda_err_str("resident layer H2D", e); return false; }
-        }
-    } else {
+    if (!resident) {
         if (!d_slot[0].alloc(loff.total_elems, "d_slot0", err) ||
             !d_slot[1].alloc(loff.total_elems, "d_slot1", err) ||
             !h_stage[0].alloc(loff.total_elems, "h_stage0", err) ||
@@ -810,7 +1036,7 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
         const uint16_t* lw_base = nullptr;
         const int cur = l & 1;
         if (resident) {
-            lw_base = d_all_layers.ptr + static_cast<size_t>(l) * loff.total_elems;
+            lw_base = state->d_all_layers.ptr + static_cast<size_t>(l) * loff.total_elems;
         } else {
             const int nxt = cur ^ 1;
             if (l + 1 < L) {
@@ -832,12 +1058,12 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
                 if (e != cudaSuccess) { err = cuda_err_str("record copied_ev", e); return false; }
                 stage_in_flight[nxt] = true;
             }
-            const cudaError_t e = cudaStreamWaitEvent(compute_stream.s, copied_ev[cur].ev, 0);
+            const cudaError_t e = cudaStreamWaitEvent(compute_s, copied_ev[cur].ev, 0);
             if (e != cudaSuccess) { err = cuda_err_str("compute wait copied_ev", e); return false; }
             lw_base = d_slot[cur].ptr;
         }
 
-        const float* lv_vec = d_vecs.ptr + static_cast<size_t>(l) * vec_stride;
+        const float* lv_vec = vecs_ptr + static_cast<size_t>(l) * vec_stride;
         const float* d_ln1_w = lv_vec + 0 * H;
         const float* d_ln1_b = lv_vec + 1 * H;
         const float* d_ln2_w = lv_vec + 2 * H;
@@ -849,20 +1075,20 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
         const float* d_up_b = lv_vec + 8 * H;
         const float* d_down_b = lv_vec + 8 * H + I;
 
-        k_layer_norm_f32<<<static_cast<unsigned>(T), 256, 0, compute_stream.s>>>(
+        k_layer_norm_f32<<<static_cast<unsigned>(T), 256, 0, compute_s>>>(
             d_x.ptr, d_ln1_w, d_ln1_b, d_norm.ptr, nullptr, H, model.eps);
 
-        if (!gemm_bf16_nt(blas.h, d_norm.ptr, lw_base + loff.q, d_q.ptr, CUDA_R_16BF, T, H, H, "q_proj", err) ||
-            !gemm_bf16_nt(blas.h, d_norm.ptr, lw_base + loff.k, d_k.ptr, CUDA_R_16BF, T, H, H, "k_proj", err) ||
-            !gemm_bf16_nt(blas.h, d_norm.ptr, lw_base + loff.v, d_v.ptr, CUDA_R_16BF, T, H, H, "v_proj", err)) {
+        if (!gemm_bf16_nt(blas_h, d_norm.ptr, lw_base + loff.q, d_q.ptr, CUDA_R_16BF, T, H, H, "q_proj", err) ||
+            !gemm_bf16_nt(blas_h, d_norm.ptr, lw_base + loff.k, d_k.ptr, CUDA_R_16BF, T, H, H, "k_proj", err) ||
+            !gemm_bf16_nt(blas_h, d_norm.ptr, lw_base + loff.v, d_v.ptr, CUDA_R_16BF, T, H, H, "v_proj", err)) {
             return false;
         }
 
-        k_bias_rope2d_transpose_bf16<<<grid_for(total_rope_pairs), 256, 0, compute_stream.s>>>(
+        k_bias_rope2d_transpose_bf16<<<grid_for(total_rope_pairs), 256, 0, compute_s>>>(
             d_q.ptr, d_q_b, d_q_bh.ptr, T, grid, n_head, head_dim);
-        k_bias_rope2d_transpose_bf16<<<grid_for(total_rope_pairs), 256, 0, compute_stream.s>>>(
+        k_bias_rope2d_transpose_bf16<<<grid_for(total_rope_pairs), 256, 0, compute_s>>>(
             d_k.ptr, d_k_b, d_k_bh.ptr, T, grid, n_head, head_dim);
-        k_bias_transpose_bf16<<<grid_for(th_elems), 256, 0, compute_stream.s>>>(
+        k_bias_transpose_bf16<<<grid_for(th_elems), 256, 0, compute_s>>>(
             d_v.ptr, d_v_b, d_v_bh.ptr, T, n_head, head_dim);
 
         const long long stride_qkv = static_cast<long long>(T) * static_cast<long long>(head_dim);
@@ -870,7 +1096,7 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
             const int qt = std::min(q_chunk, T - qb);
             const long long stride_s = static_cast<long long>(T) * static_cast<long long>(qt);
             cublasStatus_t st = cublasGemmStridedBatchedEx(
-                blas.h,
+                blas_h,
                 CUBLAS_OP_T, CUBLAS_OP_N,
                 T, qt, head_dim,
                 &attn_scale,
@@ -886,10 +1112,10 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
                 err = cublas_err_str("attn_qk", st);
                 return false;
             }
-            k_softmax_f32_to_bf16<<<static_cast<unsigned>(n_head * qt), 256, 0, compute_stream.s>>>(
+            k_softmax_f32_to_bf16<<<static_cast<unsigned>(n_head * qt), 256, 0, compute_s>>>(
                 d_s_chunk.ptr, d_p_chunk.ptr, T);
             st = cublasGemmStridedBatchedEx(
-                blas.h,
+                blas_h,
                 CUBLAS_OP_N, CUBLAS_OP_N,
                 head_dim, qt, T,
                 &one,
@@ -907,50 +1133,50 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
             }
         }
 
-        k_transpose_bh_to_th_bf16<<<grid_for(th_elems), 256, 0, compute_stream.s>>>(
+        k_transpose_bh_to_th_bf16<<<grid_for(th_elems), 256, 0, compute_s>>>(
             d_attn_bh.ptr, d_attn_th.ptr, T, n_head, head_dim);
-        if (!gemm_bf16_nt(blas.h, d_attn_th.ptr, lw_base + loff.out, d_branch.ptr, CUDA_R_16BF,
+        if (!gemm_bf16_nt(blas_h, d_attn_th.ptr, lw_base + loff.out, d_branch.ptr, CUDA_R_16BF,
                           T, H, H, "out_proj", err)) {
             return false;
         }
-        k_add_bias_residual_f32<<<grid_for(th_elems), 256, 0, compute_stream.s>>>(
+        k_add_bias_residual_f32<<<grid_for(th_elems), 256, 0, compute_s>>>(
             d_x.ptr, d_branch.ptr, d_out_b, T, H);
 
-        k_layer_norm_f32<<<static_cast<unsigned>(T), 256, 0, compute_stream.s>>>(
+        k_layer_norm_f32<<<static_cast<unsigned>(T), 256, 0, compute_s>>>(
             d_x.ptr, d_ln2_w, d_ln2_b, d_norm.ptr, nullptr, H, model.eps);
-        if (!gemm_bf16_nt(blas.h, d_norm.ptr, lw_base + loff.up, d_ffn.ptr, CUDA_R_16BF,
+        if (!gemm_bf16_nt(blas_h, d_norm.ptr, lw_base + loff.up, d_ffn.ptr, CUDA_R_16BF,
                           T, I, H, "ffn_up", err)) {
             return false;
         }
-        k_add_bias_gelu_bf16<<<grid_for(ti_elems), 256, 0, compute_stream.s>>>(
+        k_add_bias_gelu_bf16<<<grid_for(ti_elems), 256, 0, compute_s>>>(
             d_ffn.ptr, d_up_b, T, I);
-        if (!gemm_bf16_nt(blas.h, d_ffn.ptr, lw_base + loff.down, d_branch.ptr, CUDA_R_16BF,
+        if (!gemm_bf16_nt(blas_h, d_ffn.ptr, lw_base + loff.down, d_branch.ptr, CUDA_R_16BF,
                           T, H, I, "ffn_down", err)) {
             return false;
         }
-        k_add_bias_residual_f32<<<grid_for(th_elems), 256, 0, compute_stream.s>>>(
+        k_add_bias_residual_f32<<<grid_for(th_elems), 256, 0, compute_s>>>(
             d_x.ptr, d_branch.ptr, d_down_b, T, H);
 
         if (!resident) {
-            const cudaError_t e = cudaEventRecord(done_ev[cur].ev, compute_stream.s);
+            const cudaError_t e = cudaEventRecord(done_ev[cur].ev, compute_s);
             if (e != cudaSuccess) { err = cuda_err_str("record done_ev", e); return false; }
             slot_used[cur] = true;
         }
 
         if (capture_trace) {
-            if (l == 0 && !download_f32(out.layer0_out, d_x.ptr, th_elems, compute_stream.s, "trace_layer0", err)) {
+            if (l == 0 && !download_f32(out.layer0_out, d_x.ptr, th_elems, compute_s, "trace_layer0", err)) {
                 return false;
             }
-            if (l == mid_layer && !download_f32(out.mid_out, d_x.ptr, th_elems, compute_stream.s, "trace_mid", err)) {
+            if (l == mid_layer && !download_f32(out.mid_out, d_x.ptr, th_elems, compute_s, "trace_mid", err)) {
                 return false;
             }
         }
     }
 
     // Post-LN in place on d_x
-    k_layer_norm_f32<<<static_cast<unsigned>(T), 256, 0, compute_stream.s>>>(
-        d_x.ptr, d_post_w.ptr, d_post_b.ptr, nullptr, d_x.ptr, H, model.eps);
-    if (capture_trace && !download_f32(out.final_out, d_x.ptr, th_elems, compute_stream.s, "trace_final", err)) {
+    k_layer_norm_f32<<<static_cast<unsigned>(T), 256, 0, compute_s>>>(
+        d_x.ptr, post_w_ptr, post_b_ptr, nullptr, d_x.ptr, H, model.eps);
+    if (capture_trace && !download_f32(out.final_out, d_x.ptr, th_elems, compute_s, "trace_final", err)) {
         return false;
     }
 
@@ -960,58 +1186,42 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
     DeviceBuf<float> d_merged_f32;
     if (!d_merged_bf16.alloc(merged_elems, "d_merged_bf16", err)) return false;
     if (capture_trace && !d_merged_f32.alloc(merged_elems, "d_merged_f32", err)) return false;
-    k_pixel_shuffle_f32_to_bf16<<<grid_for(merged_elems), 256, 0, compute_stream.s>>>(
+    k_pixel_shuffle_f32_to_bf16<<<grid_for(merged_elems), 256, 0, compute_s>>>(
         d_x.ptr, d_merged_bf16.ptr, capture_trace ? d_merged_f32.ptr : nullptr, grid, H, M);
-    if (capture_trace && !download_f32(out.merged_out, d_merged_f32.ptr, merged_elems, compute_stream.s, "trace_merged", err)) {
+    if (capture_trace && !download_f32(out.merged_out, d_merged_f32.ptr, merged_elems, compute_s, "trace_merged", err)) {
         return false;
     }
 
     // Projector: mm.0 (GELU) -> mm.1 (GELU) -> mm.2 (FP32 output)
-    const size_t mm0_elems = static_cast<size_t>(model.mm0.n_in) * static_cast<size_t>(model.mm0.n_out);
-    const size_t mm1_elems = static_cast<size_t>(model.mm1.n_in) * static_cast<size_t>(model.mm1.n_out);
-    const size_t mm2_elems = static_cast<size_t>(model.mm2.n_in) * static_cast<size_t>(model.mm2.n_out);
     const size_t h0_elems = static_cast<size_t>(n_tok) * static_cast<size_t>(model.mm0.n_out);
     const size_t h1_elems = static_cast<size_t>(n_tok) * static_cast<size_t>(model.mm1.n_out);
     const size_t proj_elems = static_cast<size_t>(n_tok) * static_cast<size_t>(model.proj_dim);
-
-    std::vector<uint16_t> h_mm0(mm0_elems), h_mm1(mm1_elems), h_mm2(mm2_elems);
-    if (!stage_tensor_bf16(model.mm0, h_mm0.data(), "mm.0.weight", err) ||
-        !stage_tensor_bf16(model.mm1, h_mm1.data(), "mm.1.weight", err) ||
-        !stage_tensor_bf16(model.mm2, h_mm2.data(), "mm.2.weight", err)) {
-        return false;
+    if (!resident) {
+        if (!upload_projector_bf16(model, local_mm0, local_mm1, local_mm2, err)) {
+            return false;
+        }
+        mm0_ptr = local_mm0.ptr;
+        mm1_ptr = local_mm1.ptr;
+        mm2_ptr = local_mm2.ptr;
     }
-    DeviceBuf<uint16_t> d_mm0, d_mm1, d_mm2, d_h0, d_h1;
+    DeviceBuf<uint16_t> d_h0, d_h1;
     DeviceBuf<float> d_proj;
-    if (!d_mm0.alloc(mm0_elems, "d_mm0", err) ||
-        !d_mm1.alloc(mm1_elems, "d_mm1", err) ||
-        !d_mm2.alloc(mm2_elems, "d_mm2", err) ||
-        !d_h0.alloc(h0_elems, "d_h0", err) ||
+    if (!d_h0.alloc(h0_elems, "d_h0", err) ||
         !d_h1.alloc(h1_elems, "d_h1", err) ||
         !d_proj.alloc(proj_elems, "d_proj", err)) {
         return false;
     }
-    {
-        cudaError_t e = cudaMemcpy(d_mm0.ptr, h_mm0.data(), mm0_elems * sizeof(uint16_t),
-                                   cudaMemcpyHostToDevice);
-        if (e != cudaSuccess) { err = cuda_err_str("mm0 H2D", e); return false; }
-        e = cudaMemcpy(d_mm1.ptr, h_mm1.data(), mm1_elems * sizeof(uint16_t),
-                       cudaMemcpyHostToDevice);
-        if (e != cudaSuccess) { err = cuda_err_str("mm1 H2D", e); return false; }
-        e = cudaMemcpy(d_mm2.ptr, h_mm2.data(), mm2_elems * sizeof(uint16_t),
-                       cudaMemcpyHostToDevice);
-        if (e != cudaSuccess) { err = cuda_err_str("mm2 H2D", e); return false; }
-    }
-    if (!gemm_bf16_nt(blas.h, d_merged_bf16.ptr, d_mm0.ptr, d_h0.ptr, CUDA_R_16BF,
+    if (!gemm_bf16_nt(blas_h, d_merged_bf16.ptr, mm0_ptr, d_h0.ptr, CUDA_R_16BF,
                       n_tok, model.mm0.n_out, model.mm0.n_in, "mm0", err)) {
         return false;
     }
-    k_gelu_bf16<<<grid_for(h0_elems), 256, 0, compute_stream.s>>>(d_h0.ptr, h0_elems);
-    if (!gemm_bf16_nt(blas.h, d_h0.ptr, d_mm1.ptr, d_h1.ptr, CUDA_R_16BF,
+    k_gelu_bf16<<<grid_for(h0_elems), 256, 0, compute_s>>>(d_h0.ptr, h0_elems);
+    if (!gemm_bf16_nt(blas_h, d_h0.ptr, mm1_ptr, d_h1.ptr, CUDA_R_16BF,
                       n_tok, model.mm1.n_out, model.mm1.n_in, "mm1", err)) {
         return false;
     }
-    k_gelu_bf16<<<grid_for(h1_elems), 256, 0, compute_stream.s>>>(d_h1.ptr, h1_elems);
-    if (!gemm_bf16_nt(blas.h, d_h1.ptr, d_mm2.ptr, d_proj.ptr, CUDA_R_32F,
+    k_gelu_bf16<<<grid_for(h1_elems), 256, 0, compute_s>>>(d_h1.ptr, h1_elems);
+    if (!gemm_bf16_nt(blas_h, d_h1.ptr, mm2_ptr, d_proj.ptr, CUDA_R_32F,
                       n_tok, model.mm2.n_out, model.mm2.n_in, "mm2", err)) {
         return false;
     }
@@ -1020,7 +1230,7 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
         if (e != cudaSuccess) { err = cuda_err_str("post-projector kernels", e); return false; }
     }
 
-    if (!download_f32(out.proj_out, d_proj.ptr, proj_elems, compute_stream.s, "proj_out D2H", err)) {
+    if (!download_f32(out.proj_out, d_proj.ptr, proj_elems, compute_s, "proj_out D2H", err)) {
         return false;
     }
     if (!resident) {
@@ -1030,11 +1240,18 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
 
     const auto t_end = std::chrono::steady_clock::now();
     const double total_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
-    std::fprintf(stderr,
-                 "[glimmer] vision_gpu (%s): grid=%dx%d tokens=%d layers=%d total=%.2f ms (layer_buf=%.1f MiB)\n",
-                 resident ? "resident" : "2-slot-stream",
-                 grid, grid, n_tok, L, total_ms,
-                 (resident ? static_cast<double>(L) : 2.0) * static_cast<double>(layer_bytes) / (1024.0 * 1024.0));
+    if (resident) {
+        std::fprintf(stderr,
+                     "[glimmer] vision_gpu (resident %s): grid=%dx%d tokens=%d layers=%d total=%.2f ms (persistent=%.1f MiB)\n",
+                     resident_did_upload ? "cold-upload" : "cached",
+                     grid, grid, n_tok, L, total_ms,
+                     static_cast<double>(state->resident_bytes) / (1024.0 * 1024.0));
+    } else {
+        std::fprintf(stderr,
+                     "[glimmer] vision_gpu (stream-2slot): grid=%dx%d tokens=%d layers=%d total=%.2f ms (transient_layer_buf=%.1f MiB, persistent=0.0 MiB)\n",
+                     grid, grid, n_tok, L, total_ms,
+                     2.0 * static_cast<double>(layer_bytes) / (1024.0 * 1024.0));
+    }
     return true;
 }
 

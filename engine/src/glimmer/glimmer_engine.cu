@@ -3975,6 +3975,9 @@ std::vector<int32_t> GlimmerEngine::generate(
     const bool suffix_active = use_dflash && impl_->use_suffix &&
                                (opts.temperature < 1e-5f || impl_->use_ze_spec);
     if (suffix_active) {
+        // TODO: SuffixDrafter runs the 128K incremental SAM + cursor directly on token IDs today.
+        // ShadowCodec JSON/Diff/Line-number shadow views stay dormant until a tokenizer callback
+        // is bound via impl_->suffix.set_shadow_codec(...).
         impl_->suffix.reset(prompt_ids, tok);
     }
     if (use_dflash) {

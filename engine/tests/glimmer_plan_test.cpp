@@ -18,6 +18,7 @@ using strata::glimmer::GlimmerTensorContract;
 using strata::glimmer::HipOptions;
 using strata::glimmer::KvMode;
 using strata::glimmer::PlanCheck;
+using strata::glimmer::VisionGpuMode;
 using strata::glimmer::image_placeholder_error;
 using strata::glimmer::kMuseGlimmerDescriptor;
 using strata::glimmer::parse_env_bool;
@@ -391,6 +392,7 @@ static void check_env_flags() {
         assert(defaults.pf_q8tile == true);
         assert(defaults.vision_gpu == false);
         assert(defaults.vision_gpu_resident == false);
+        assert(defaults.vision_gpu_mode() == VisionGpuMode::Off);
         assert(defaults.swa_ring_tight == false);
         assert(defaults.tc16_q4k_gm == false);
         assert(defaults.kvq_fuse_s2_gate == false);
@@ -431,6 +433,7 @@ static void check_env_flags() {
         assert(flags.pf_q8tile == false);
         assert(flags.vision_gpu == true);
         assert(flags.vision_gpu_resident == true);
+        assert(flags.vision_gpu_mode() == VisionGpuMode::Resident);
         assert(flags.swa_ring_tight == true);
         assert(flags.tc16_q4k_gm == true);
         assert(flags.kvq_fuse_s2_gate == true);
@@ -462,11 +465,24 @@ static void check_env_flags() {
         assert(flags.pf_q8tile == true);
         assert(flags.vision_gpu == false);
         assert(flags.vision_gpu_resident == false);
+        assert(flags.vision_gpu_mode() == VisionGpuMode::Off);
         assert(flags.swa_ring_tight == false);
         assert(flags.tc16_q4k_gm == false);
         assert(flags.kvq_fuse_s2_gate == false);
         assert(flags.kvq_tc_split == false);
         assert(flags.batch_sync_consolidate == false);
+    }
+    // Verify VisionGpuMode matrix (vision_gpu=false always stays Off even if resident=true).
+    {
+        GlimmerRuntimeFlags f;
+        assert(f.vision_gpu_mode() == VisionGpuMode::Off);
+        f.vision_gpu_resident = true;
+        assert(f.vision_gpu_mode() == VisionGpuMode::Off);
+        f.vision_gpu = true;
+        f.vision_gpu_resident = false;
+        assert(f.vision_gpu_mode() == VisionGpuMode::Stream2Slot);
+        f.vision_gpu_resident = true;
+        assert(f.vision_gpu_mode() == VisionGpuMode::Resident);
     }
 }
 

@@ -17,6 +17,7 @@
 #include <deque>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 #if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
@@ -283,6 +284,8 @@ void layer_norm_batch(const float* x, const float* w, const float* b, float* y, 
 struct GlimmerVision::Impl {
     std::unique_ptr<strata::GgufFile> gguf;
     mutable std::deque<std::vector<float>> aligned_storage;
+    mutable std::mutex gpu_mu;
+    mutable vision_detail::CudaVisionStatePtr gpu_state;
 
     int image_size = 896;
     int patch_size = 14;
@@ -664,10 +667,26 @@ bool GlimmerVision::load(const std::string& mmproj_gguf, std::string& err) {
     return true;
 }
 
-void GlimmerVision::set_gpu_options(bool enabled, bool resident) {
+void GlimmerVision::set_gpu_mode(VisionGpuMode mode) {
     gpu_opt_explicit_ = true;
-    gpu_enabled_ = enabled;
-    gpu_resident_ = resident;
+    gpu_mode_ = mode;
+    if (mode != VisionGpuMode::Resident) {
+        release_gpu_cache();
+    }
+}
+
+void GlimmerVision::set_gpu_options(bool enabled, bool resident) {
+    if (!enabled) {
+        set_gpu_mode(VisionGpuMode::Off);
+    } else {
+        set_gpu_mode(resident ? VisionGpuMode::Resident : VisionGpuMode::Stream2Slot);
+    }
+}
+
+void GlimmerVision::release_gpu_cache() noexcept {
+    if (!impl_) return;
+    std::lock_guard<std::mutex> lk(impl_->gpu_mu);
+    impl_->gpu_state.reset();
 }
 
 bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImageResult& out, std::string& err) const {
@@ -678,14 +697,13 @@ bool GlimmerVision::encode_image_file_traced(const std::string& image_path, Visi
                                              VisionTrace* trace, std::string& err) const {
     if (!loaded_) { err = "vision encoder not loaded"; return false; }
 
-    bool use_gpu = gpu_enabled_;
-    bool use_resident = gpu_resident_;
+    VisionGpuMode mode = gpu_mode_;
     if (!gpu_opt_explicit_) {
         const GlimmerRuntimeFlags rflags =
             GlimmerRuntimeFlags::from_lookup([](const char* k) { return std::getenv(k); });
-        use_gpu = rflags.vision_gpu;
-        use_resident = rflags.vision_gpu_resident;
+        mode = rflags.vision_gpu_mode();
     }
+    const bool use_gpu = (mode != VisionGpuMode::Off);
 
     int n_threads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
     if (const char* lim = std::getenv("NCXV_THREADS")) {
@@ -858,9 +876,12 @@ bool GlimmerVision::encode_image_file_traced(const std::string& image_path, Visi
         mv.layers = lviews.data();
 
         vision_detail::GpuResult gres;
-        if (!vision_detail::cuda_vision_encode(mv, x.data(), grid, use_resident,
-                                               trace != nullptr, gres, err)) {
-            return false;
+        {
+            std::lock_guard<std::mutex> lk(impl_->gpu_mu);
+            if (!vision_detail::cuda_vision_encode(mv, x.data(), grid, mode,
+                                                   trace != nullptr, impl_->gpu_state, gres, err)) {
+                return false;
+            }
         }
         const int nx = grid / M;
         const int ny = grid / M;
@@ -1068,11 +1089,16 @@ bool GlimmerVision::encode_image_file_traced(const std::string& image_path, Visi
 #if !defined(STRATA_GLIMMER_VISION_CUDA)
 namespace vision_detail {
 
+struct CudaVisionState {};
+
+void CudaVisionStateDeleter::operator()(CudaVisionState*) const noexcept {}
+
 bool cuda_vision_available() noexcept {
     return false;
 }
 
-bool cuda_vision_encode(const ModelView&, const float*, int, bool, bool, GpuResult&, std::string& err) {
+bool cuda_vision_encode(const ModelView&, const float*, int, VisionGpuMode, bool,
+                        CudaVisionStatePtr&, GpuResult&, std::string& err) {
     err = "vision_gpu requested but CUDA BF16 vision backend is not compiled in this build";
     return false;
 }

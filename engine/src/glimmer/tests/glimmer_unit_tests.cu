@@ -5464,23 +5464,30 @@ static void test_vision_gpu_parity(const TempDir& tmp, const cudaDeviceProp& pro
     CHECK_TRUE(vis.load(gguf_path.string(), err), "vis.load failed: " + err);
     CHECK_TRUE(vision_detail::cuda_vision_available(), "CUDA vision backend must be compiled");
 
-    VisionImageResult r_cpu, r_stream, r_res, r_cpu2;
-    VisionTrace t_cpu, t_stream, t_res, t_cpu2;
-    vis.set_gpu_options(false, false);
+    VisionImageResult r_cpu, r_stream, r_res_cold, r_res_warm, r_stream2, r_cpu2;
+    VisionTrace t_cpu, t_stream, t_res_cold, t_res_warm, t_stream2, t_cpu2;
+    vis.set_gpu_mode(VisionGpuMode::Off);
     CHECK_TRUE(vis.encode_image_file_traced(bmp_path.string(), r_cpu, &t_cpu, err), "CPU encode failed: " + err);
-    vis.set_gpu_options(true, false);
+    vis.set_gpu_mode(VisionGpuMode::Stream2Slot);
     CHECK_TRUE(vis.encode_image_file_traced(bmp_path.string(), r_stream, &t_stream, err), "GPU stream failed: " + err);
-    vis.set_gpu_options(true, true);
-    CHECK_TRUE(vis.encode_image_file_traced(bmp_path.string(), r_res, &t_res, err), "GPU resident failed: " + err);
-    vis.set_gpu_options(false, false);
+    vis.set_gpu_mode(VisionGpuMode::Resident);
+    CHECK_TRUE(vis.encode_image_file_traced(bmp_path.string(), r_res_cold, &t_res_cold, err), "GPU resident cold failed: " + err);
+    CHECK_TRUE(vis.encode_image_file_traced(bmp_path.string(), r_res_warm, &t_res_warm, err), "GPU resident cached failed: " + err);
+    // Switching back to Stream2Slot must release persistent cache cleanly and match 0-ULP.
+    vis.set_gpu_mode(VisionGpuMode::Stream2Slot);
+    CHECK_TRUE(vis.encode_image_file_traced(bmp_path.string(), r_stream2, &t_stream2, err), "GPU stream2 failed: " + err);
+    vis.release_gpu_cache();
+    vis.set_gpu_mode(VisionGpuMode::Off);
     CHECK_TRUE(vis.encode_image_file_traced(bmp_path.string(), r_cpu2, &t_cpu2, err), "CPU restore failed: " + err);
 
-    // 2-slot streaming vs resident must be 0-ULP bit-exact.
-    check_zero_ulp_bits(t_stream.layer0_out, t_res.layer0_out, "vision_gpu stream vs res layer0");
-    check_zero_ulp_bits(t_stream.mid_out,    t_res.mid_out,    "vision_gpu stream vs res mid");
-    check_zero_ulp_bits(t_stream.final_out,  t_res.final_out,  "vision_gpu stream vs res final");
-    check_zero_ulp_bits(t_stream.merged_out, t_res.merged_out, "vision_gpu stream vs res merged");
-    check_zero_ulp_bits(t_stream.proj_out,   t_res.proj_out,   "vision_gpu stream vs res proj");
+    // 2-slot streaming vs resident (cold-upload and cached) must be 0-ULP bit-exact.
+    check_zero_ulp_bits(t_stream.layer0_out, t_res_cold.layer0_out, "vision_gpu stream vs res_cold layer0");
+    check_zero_ulp_bits(t_stream.mid_out,    t_res_cold.mid_out,    "vision_gpu stream vs res_cold mid");
+    check_zero_ulp_bits(t_stream.final_out,  t_res_cold.final_out,  "vision_gpu stream vs res_cold final");
+    check_zero_ulp_bits(t_stream.merged_out, t_res_cold.merged_out, "vision_gpu stream vs res_cold merged");
+    check_zero_ulp_bits(t_stream.proj_out,   t_res_cold.proj_out,   "vision_gpu stream vs res_cold proj");
+    check_zero_ulp_bits(t_res_cold.proj_out, t_res_warm.proj_out,   "vision_gpu res_cold vs res_cached proj");
+    check_zero_ulp_bits(t_stream.proj_out,   t_stream2.proj_out,    "vision_gpu stream vs post-res stream proj");
     // Restored CPU path must stay 0-ULP bit-exact vs initial CPU run.
     check_zero_ulp_bits(r_cpu.emb, r_cpu2.emb, "vision CPU restore 0-ULP");
 
@@ -5490,7 +5497,7 @@ static void test_vision_gpu_parity(const TempDir& tmp, const cudaDeviceProp& pro
     check_obs_parity(t_cpu.final_out,  t_stream.final_out,  5e-2, 1e-2, 0.999, "vision_gpu vs CPU final");
     check_obs_parity(t_cpu.merged_out, t_stream.merged_out, 5e-2, 1e-2, 0.999, "vision_gpu vs CPU merged");
     check_obs_parity(t_cpu.proj_out,   t_stream.proj_out,   5e-2, 1e-2, 0.999, "vision_gpu vs CPU proj");
-    std::printf("[PASS] test_vision_gpu_parity (stream==res 0-ULP, GPU vs CPU observable parity)\n");
+    std::printf("[PASS] test_vision_gpu_parity (stream==res_cold==res_cached 0-ULP, GPU vs CPU observable parity)\n");
 }
 
 } // namespace

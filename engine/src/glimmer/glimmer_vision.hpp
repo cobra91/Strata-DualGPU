@@ -88,9 +88,16 @@ struct GpuResult {
     std::vector<float> proj_out;
 };
 
+struct CudaVisionState;
+struct CudaVisionStateDeleter {
+    void operator()(CudaVisionState* p) const noexcept;
+};
+using CudaVisionStatePtr = std::unique_ptr<CudaVisionState, CudaVisionStateDeleter>;
+
 bool cuda_vision_available() noexcept;
 bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32, int grid,
-                        bool resident, bool capture_trace, GpuResult& out, std::string& err);
+                        VisionGpuMode mode, bool capture_trace,
+                        CudaVisionStatePtr& state, GpuResult& out, std::string& err);
 
 } // namespace vision_detail
 
@@ -106,10 +113,16 @@ public:
     int patch_size() const { return patch_size_; }
     int merge_size() const { return merge_size_; }
 
-    // Configure opt-in GPU BF16 execution (default: disabled, CPU path unchanged).
+    // Configure opt-in GPU BF16 execution (default: VisionGpuMode::Off, CPU path unchanged).
+    // Stream2Slot uses ~141 MiB transient VRAM per call (0 MiB held idle).
+    // Resident caches BF16 weights persistently in GlimmerVision::Impl (~3.5 GiB VRAM) until
+    // release_gpu_cache(), mode change, reload, or destruction.
+    void set_gpu_mode(VisionGpuMode mode);
     void set_gpu_options(bool enabled, bool resident = false);
-    bool gpu_enabled() const { return gpu_enabled_; }
-    bool gpu_resident() const { return gpu_resident_; }
+    VisionGpuMode gpu_mode() const { return gpu_mode_; }
+    bool gpu_enabled() const { return gpu_mode_ != VisionGpuMode::Off; }
+    bool gpu_resident() const { return gpu_mode_ == VisionGpuMode::Resident; }
+    void release_gpu_cache() noexcept;
 
     // Encode a PNG/JPEG/BMP image file into [n_tokens, proj_dim] float32 embeddings.
     bool encode_image_file(const std::string& image_path, VisionImageResult& out, std::string& err) const;
@@ -123,8 +136,7 @@ private:
     std::unique_ptr<Impl> impl_;
     bool loaded_ = false;
     bool gpu_opt_explicit_ = false;
-    bool gpu_enabled_ = false;
-    bool gpu_resident_ = false;
+    VisionGpuMode gpu_mode_ = VisionGpuMode::Off;
     int proj_dim_ = 0;
     int image_size_ = kMuseGlimmerDescriptor.default_image_size;
     int patch_size_ = kMuseGlimmerDescriptor.default_patch_size;

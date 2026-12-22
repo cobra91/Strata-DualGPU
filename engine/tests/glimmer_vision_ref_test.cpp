@@ -432,18 +432,27 @@ int main(int argc, char** argv) {
 
     // Explicit opt-in GPU request on host-only build must fail cleanly (never silently fall back).
     if (!strata::glimmer::vision_detail::cuda_vision_available()) {
-        vis.set_gpu_options(true, false);
-        assert(vis.gpu_enabled());
-        strata::glimmer::VisionImageResult res_gpu;
-        std::string gpu_err;
-        const bool ok_gpu = vis.encode_image_file(img_path.string(), res_gpu, gpu_err);
-        assert(!ok_gpu);
-        assert(!gpu_err.empty());
+        assert(vis.gpu_mode() == strata::glimmer::VisionGpuMode::Off);
+        for (strata::glimmer::VisionGpuMode m : {
+                 strata::glimmer::VisionGpuMode::Stream2Slot,
+                 strata::glimmer::VisionGpuMode::Resident}) {
+            vis.set_gpu_mode(m);
+            assert(vis.gpu_enabled());
+            assert(vis.gpu_mode() == m);
+            strata::glimmer::VisionImageResult res_gpu;
+            std::string gpu_err;
+            const bool ok_gpu = vis.encode_image_file(img_path.string(), res_gpu, gpu_err);
+            assert(!ok_gpu);
+            assert(!gpu_err.empty());
+        }
+        vis.release_gpu_cache();
         // Restoring opt-out returns exact 0-ULP bitwise CPU output.
-        vis.set_gpu_options(false, false);
+        vis.set_gpu_mode(strata::glimmer::VisionGpuMode::Off);
         assert(!vis.gpu_enabled());
+        assert(vis.gpu_mode() == strata::glimmer::VisionGpuMode::Off);
+        std::string cpu_err;
         strata::glimmer::VisionImageResult res_restored;
-        assert(vis.encode_image_file(img_path.string(), res_restored, gpu_err));
+        assert(vis.encode_image_file(img_path.string(), res_restored, cpu_err));
         assert_bitwise_eq(res_default.emb, res_restored.emb);
     }
 
