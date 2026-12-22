@@ -6,6 +6,7 @@
 #include "glimmer_dp4a_pp.cuh"
 #include "glimmer_dp4a_t16.cuh"
 #include "glimmer_kernels.cuh"
+#include "glimmer_prefill70.cuh"
 #include "glimmer_suffix.hpp"
 #include "glimmer_tc16.cuh"
 #include "glimmer_vision.hpp"
@@ -1985,6 +1986,19 @@ struct GlimmerEngine::Impl {
                             w.q, w.cache_k8[l], w.cache_v8[l], w.attn_out,
                             w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
                     }
+                } else if (w.sm_major == 7 && w.sm_minor == 0 && T > 16 &&
+                           cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
+                    static bool p70_q8_cfg = false;
+                    if (!p70_q8_cfg) {
+                        GLIMMER_CUDA_CHECK(cudaFuncSetAttribute(
+                            kernels::k_prefill_attention70<true>,
+                            cudaFuncAttributeMaxDynamicSharedMemorySize,
+                            kernels::prefill70::kSmemBytes));
+                        p70_q8_cfg = true;
+                    }
+                    kernels::k_prefill_attention70<true><<<dim3((T + 7) / 8, cfg.n_kv), kernels::prefill70::kWarps * 32, kernels::prefill70::kSmemBytes, w.stream>>>(
+                        w.q, w.cache_k8[l], w.cache_v8[l], w.attn_out,
+                        w.d_pos, T, cfg.n_head, cfg.n_kv, sw_win, kv_cap, attn_scale);
                 } else if (enable_kv_flash_fp32 && w.sm_major < 8 && T > 16 &&
                            cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
                     kernels::k_gqa_flash_prefill_q8<<<dim3((T + 3) / 4, 2 * cfg.n_kv), 256, 0, w.stream>>>(
@@ -2198,6 +2212,18 @@ struct GlimmerEngine::Impl {
                                 w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
                                 w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
                         }
+                    } else if (w.sm_major == 7 && w.sm_minor == 0) {
+                        static bool p70_fp16_cfg = false;
+                        if (!p70_fp16_cfg) {
+                            GLIMMER_CUDA_CHECK(cudaFuncSetAttribute(
+                                kernels::k_prefill_attention70<false>,
+                                cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                kernels::prefill70::kSmemBytes));
+                            p70_fp16_cfg = true;
+                        }
+                        kernels::k_prefill_attention70<false><<<dim3((T + 7) / 8, cfg.n_kv), kernels::prefill70::kWarps * 32, kernels::prefill70::kSmemBytes, w.stream>>>(
+                            w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, sw_win, kv_cap, attn_scale);
                     } else {
                         kernels::k_gqa_flash_prefill<<<dim3((T + 3) / 4, 2 * cfg.n_kv), 256, 0, w.stream>>>(
                             w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
