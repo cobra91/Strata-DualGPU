@@ -6,6 +6,7 @@
 #include "glimmer_model.hpp"
 #include "glimmer_plan.hpp"
 #include "glimmer_spec_ctrl.hpp"
+#include "glimmer_workspace_layout.hpp"
 #include "glimmer_dp4a_pp.cuh"
 #include "glimmer_dp4a_t16.cuh"
 #include "glimmer_kernels.cuh"
@@ -532,12 +533,268 @@ struct GlimmerEngine::Impl {
     };
     DevIntGuard d_peer_blk_fin;
     uint32_t peer_seq = 0;
-    cudaGraphExec_t graph_t1 = nullptr;
-    bool graph_t1_tried = false;
-    cudaGraphExec_t graph_t16 = nullptr;
-    bool graph_t16_tried = false;
-    cudaGraphExec_t graph_draft = nullptr;
-    bool graph_draft_tried = false;
+    struct GraphCache {
+        layout::GraphCacheState state{3, 4};
+        struct Slot {
+            layout::GraphCacheKey key;
+            cudaGraphExec_t exec = nullptr;
+        };
+        std::vector<Slot> slots;
+
+        Slot* find_slot(const layout::GraphCacheKey& key) noexcept {
+            for (auto& s : slots) {
+                if (s.key == key) return &s;
+            }
+            return nullptr;
+        }
+
+        bool has_ready(int bucket_width, int dev = 0) const noexcept {
+            for (const auto& s : slots) {
+                if (s.key.bucket_width == bucket_width && s.key.device_id == dev && s.exec != nullptr) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        void destroy_all() noexcept {
+            for (auto& s : slots) {
+                if (s.exec) {
+                    cudaSetDevice(s.key.device_id);
+                    cudaGraphExecDestroy(s.exec);
+                    s.exec = nullptr;
+                }
+            }
+            slots.clear();
+            state.bump_pointer_epoch();
+        }
+
+        template <typename Fn>
+        bool run_or_capture(int dev, cudaStream_t stream,
+                            const layout::GraphCacheKey& key, Fn&& body) {
+            state.advance_step(1u);
+            const layout::GraphLookupAction action = state.begin_lookup(key);
+            if (action == layout::GraphLookupAction::SkipCooldown ||
+                action == layout::GraphLookupAction::SkipDisabled) {
+                return false;
+            }
+            GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
+            Slot* slot = find_slot(key);
+            if (!slot) {
+                slots.push_back(Slot{key, nullptr});
+                slot = &slots.back();
+            }
+            if (action == layout::GraphLookupAction::Capture) {
+                if (slot->exec) {
+                    cudaGraphExecDestroy(slot->exec);
+                    slot->exec = nullptr;
+                }
+                cudaGraph_t g = nullptr;
+                if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                    try {
+                        body();
+                    } catch (...) {
+                        cudaStreamEndCapture(stream, &g);
+                        if (g) cudaGraphDestroy(g);
+                        state.record_capture_failure(key);
+                        throw;
+                    }
+                    if (cudaStreamEndCapture(stream, &g) == cudaSuccess && g) {
+                        cudaGraphExec_t exec = nullptr;
+                        const cudaError_t inst_err = cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0);
+                        cudaGraphDestroy(g);
+                        if (inst_err != cudaSuccess || !exec) {
+                            cudaGetLastError();
+                            state.record_capture_failure(key);
+                        } else if (cudaGraphUpload(exec, stream) != cudaSuccess) {
+                            cudaGetLastError();
+                            cudaGraphExecDestroy(exec);
+                            state.record_capture_failure(key);
+                        } else {
+                            slot->exec = exec;
+                            state.record_capture_success(key);
+                        }
+                    } else {
+                        cudaGetLastError();
+                        if (g) cudaGraphDestroy(g);
+                        state.record_capture_failure(key);
+                    }
+                } else {
+                    cudaGetLastError();
+                    state.record_capture_failure(key);
+                }
+            }
+            if (slot->exec) {
+                if (cudaGraphLaunch(slot->exec, stream) == cudaSuccess) {
+                    return true;
+                }
+                cudaGetLastError();
+                cudaSetDevice(dev);
+                cudaGraphExecDestroy(slot->exec);
+                slot->exec = nullptr;
+                state.record_launch_failure(key);
+            }
+            return false;
+        }
+    };
+    GraphCache graph_cache;
+    layout::WorkspaceLayoutPlan layout_plans[2];
+
+    layout::GraphCacheKey make_graph_key(int width, KvMode km, int ring_cap,
+                                         bool capture_taps, bool compute_logits, int dev) const noexcept {
+        return layout::GraphCacheKey{
+            width, km, ring_cap, 1, graph_cache.state.pointer_epoch,
+            capture_taps, compute_logits, dev};
+    }
+
+    void wait_stage_h2d_idle() {
+        if (!stage_h2d_pending) return;
+        GLIMMER_CUDA_CHECK(cudaSetDevice(stage_h2d_dev));
+        GLIMMER_CUDA_CHECK(cudaEventSynchronize(ev_stage_h2d[stage_h2d_dev].get()));
+        stage_h2d_pending = false;
+    }
+
+    // Single DualGpuTransfer path replacing duplicate peer/staged copies across target, batch, taps, and draft.
+    void transfer_residual_dev0_to_dev1(int n_floats) {
+        const size_t bytes = static_cast<size_t>(n_floats) * sizeof(float);
+        if (peer_direct_signal && d_peer_res_dev0 && d_peer_res_dev1) {
+            const uint32_t seq = ++peer_seq;
+            const int n4 = n_floats >> 2;
+            int blocks = ((n4 > 0 ? n4 : n_floats) + 255) / 256;
+            if (blocks < 1) blocks = 1;
+            if (blocks > 32) blocks = 32;
+            GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+            if (peer_done_pending) {
+                GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(ws[0].stream, ev_peer_done.get(), 0));
+                peer_done_pending = false;
+            }
+            kernels::k_peer_copy_and_signal<<<blocks, 256, 0, ws[0].stream>>>(
+                ws[0].res, d_peer_res_dev0, n_floats, d_peer_blk_fin.get(), d_peer_flag_dev0, seq);
+            GLIMMER_CUDA_CHECK(cudaSetDevice(1));
+            kernels::k_wait_flag_ge<<<1, 1, 0, ws[1].stream>>>(d_peer_flag_dev1, seq);
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(ws[1].res, d_peer_res_dev1, bytes,
+                                               cudaMemcpyDeviceToDevice, ws[1].stream));
+            GLIMMER_CUDA_CHECK(cudaEventRecord(ev_peer_done.get(), ws[1].stream));
+            peer_done_pending = true;
+            return;
+        }
+        wait_stage_h2d_idle();
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_stage_res.get(), ws[0].res, bytes,
+                                           cudaMemcpyDeviceToHost, ws[0].stream));
+        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
+        GLIMMER_CUDA_CHECK(cudaSetDevice(1));
+        try {
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(ws[1].res, h_stage_res.get(), bytes,
+                                               cudaMemcpyHostToDevice, ws[1].stream));
+            GLIMMER_CUDA_CHECK(cudaEventRecord(ev_stage_h2d[1].get(), ws[1].stream));
+            stage_h2d_dev = 1;
+            stage_h2d_pending = true;
+        } catch (...) {
+            (void)cudaSetDevice(1);
+            (void)cudaStreamSynchronize(ws[1].stream);
+            stage_h2d_pending = false;
+            throw;
+        }
+    }
+
+    void transfer_tap_cross_device(int src_dev, int tap_idx, int T, int H) {
+        const int dst_dev = model.draft_device;
+        auto& w = ws[src_dev];
+        auto& tw = ws[dst_dev];
+        const size_t elem_b = taps_bf16 ? sizeof(__nv_bfloat16) : sizeof(float);
+        const size_t bytes = static_cast<size_t>(T) * static_cast<size_t>(H) * elem_b;
+        const size_t row_b = static_cast<size_t>(H) * elem_b;
+        void* dst_ptr = taps_bf16 ? static_cast<void*>(tw.taps_bf16 + tap_idx * H)
+                                  : static_cast<void*>(tw.taps + tap_idx * H);
+        if (tap_pinned) {
+            wait_stage_h2d_idle();
+            GLIMMER_CUDA_CHECK(cudaSetDevice(src_dev));
+            const void* src_ptr = w.res;
+            if (taps_bf16) {
+                auto* stage_bf16 = reinterpret_cast<__nv_bfloat16*>(w.tap_stage);
+                kernels::k_f32_to_bf16<<<(T * H + 255) / 256, 256, 0, w.stream>>>(w.res, stage_bf16, T * H);
+                src_ptr = stage_bf16;
+            }
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_stage_res.get(), src_ptr, bytes,
+                                               cudaMemcpyDeviceToHost, w.stream));
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+            GLIMMER_CUDA_CHECK(cudaSetDevice(dst_dev));
+            try {
+                GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(dst_ptr, 5ULL * row_b, h_stage_res.get(),
+                                                   row_b, row_b, T, cudaMemcpyHostToDevice, tw.stream));
+                GLIMMER_CUDA_CHECK(cudaEventRecord(ev_stage_h2d[dst_dev].get(), tw.stream));
+                stage_h2d_dev = dst_dev;
+                stage_h2d_pending = true;
+            } catch (...) {
+                (void)cudaSetDevice(dst_dev);
+                (void)cudaStreamSynchronize(tw.stream);
+                stage_h2d_pending = false;
+                throw;
+            }
+            GLIMMER_CUDA_CHECK(cudaSetDevice(src_dev));
+            return;
+        }
+        if (w.tap_stage_busy) {
+            GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(w.stream, ev_tap_done.get(), 0));
+        }
+        const void* src_ptr = w.tap_stage;
+        if (taps_bf16) {
+            auto* stage_bf16 = reinterpret_cast<__nv_bfloat16*>(w.tap_stage);
+            kernels::k_f32_to_bf16<<<(T * H + 255) / 256, 256, 0, w.stream>>>(w.res, stage_bf16, T * H);
+        } else {
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(w.tap_stage, w.res, bytes,
+                                               cudaMemcpyDeviceToDevice, w.stream));
+        }
+        GLIMMER_CUDA_CHECK(cudaEventRecord(ev_tap[src_dev].get(), w.stream));
+        GLIMMER_CUDA_CHECK(cudaSetDevice(dst_dev));
+        GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(tw.stream, ev_tap[src_dev].get(), 0));
+        GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(dst_ptr, 5ULL * row_b, src_ptr,
+                                           row_b, row_b, T, cudaMemcpyDefault, tw.stream));
+        GLIMMER_CUDA_CHECK(cudaEventRecord(ev_tap_done.get(), tw.stream));
+        w.tap_stage_busy = true;
+        GLIMMER_CUDA_CHECK(cudaSetDevice(src_dev));
+    }
+
+    void transfer_draft_out_to_tail(const DeviceWorkspace& w, DeviceWorkspace& tw, int M) {
+        const int src_dev = model.draft_device;
+        const int dst_dev = model.num_gpus - 1;
+        const size_t b_ids = static_cast<size_t>(M) * sizeof(int32_t);
+        const size_t b_cands = 15u * 16u * sizeof(kernels::DraftCand);
+        const size_t b_cand_q = 15u * 16u * sizeof(float);
+        if (tap_pinned) {
+            wait_stage_h2d_idle();
+            GLIMMER_CUDA_CHECK(cudaSetDevice(src_dev));
+            auto* st_bytes = reinterpret_cast<uint8_t*>(h_stage_res.get());
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(st_bytes, w.df_ids, b_ids, cudaMemcpyDeviceToHost, w.stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(st_bytes + b_ids, w.df_cands, b_cands, cudaMemcpyDeviceToHost, w.stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(st_bytes + b_ids + b_cands, w.df_cand_q, b_cand_q, cudaMemcpyDeviceToHost, w.stream));
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+            GLIMMER_CUDA_CHECK(cudaSetDevice(dst_dev));
+            try {
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(tw.df_ids, st_bytes, b_ids, cudaMemcpyHostToDevice, tw.stream));
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(tw.df_cands, st_bytes + b_ids, b_cands, cudaMemcpyHostToDevice, tw.stream));
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(tw.df_cand_q, st_bytes + b_ids + b_cands, b_cand_q, cudaMemcpyHostToDevice, tw.stream));
+                GLIMMER_CUDA_CHECK(cudaEventRecord(ev_stage_h2d[dst_dev].get(), tw.stream));
+                stage_h2d_dev = dst_dev;
+                stage_h2d_pending = true;
+            } catch (...) {
+                (void)cudaSetDevice(dst_dev);
+                (void)cudaStreamSynchronize(tw.stream);
+                stage_h2d_pending = false;
+                throw;
+            }
+            GLIMMER_CUDA_CHECK(cudaSetDevice(src_dev));
+            return;
+        }
+        GLIMMER_CUDA_CHECK(cudaEventRecord(ev_draft_out.get(), w.stream));
+        GLIMMER_CUDA_CHECK(cudaSetDevice(dst_dev));
+        GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(tw.stream, ev_draft_out.get(), 0));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(tw.df_ids, w.df_ids, b_ids, cudaMemcpyDefault, tw.stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(tw.df_cands, w.df_cands, b_cands, cudaMemcpyDefault, tw.stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(tw.df_cand_q, w.df_cand_q, b_cand_q, cudaMemcpyDefault, tw.stream));
+        GLIMMER_CUDA_CHECK(cudaSetDevice(src_dev));
+    }
 
     bool will_consume_q8_1(const DeviceWorkspace& w, const GpuMatrix& mat, int T) const {
         const bool aligned_4 = (mat.d_ptr != nullptr) && ((reinterpret_cast<uintptr_t>(mat.d_ptr) & 3u) == 0u);
@@ -566,54 +823,104 @@ struct GlimmerEngine::Impl {
         if (ledger && T > 0) ledger->note_draft_write(pos0, T);
     }
 
-    template <typename Fn>
-    bool run_or_capture_graph(int dev, cudaStream_t stream,
-                              cudaGraphExec_t& exec, bool& tried, Fn&& body) {
-        GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
-        if (!tried) {
-            tried = true;
-            cudaGraph_t g = nullptr;
-            if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-                try {
-                    body();
-                } catch (...) {
-                    cudaStreamEndCapture(stream, &g);
-                    if (g) cudaGraphDestroy(g);
-                    throw;
+    void run_block_qkvg(DeviceWorkspace& w, const GlimmerLayerWeights& lw, int T, bool is_batch) {
+        const FusedLinearRequest qkvg_req{
+            T, is_batch, lw.wq.n_in, lw.wq.n_out,
+            lw.wgate.ggml_type, lw.wffn_up.ggml_type,
+            lw.wq.ggml_type, lw.wk.ggml_type, lw.wv.ggml_type, false};
+        const FusedLinearRecipe qkvg_rec =
+            DispatchPlanner::select_fused_linear(dev_profile(w), runtime_flags, qkvg_req);
+        if (qkvg_rec.fuse_qkvg_q4k) {
+            const bool time_this = !is_batch && prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
+            if (time_this) cudaEventRecord(ev_op0.get(), w.stream);
+            const int n_total = lw.wq.n_in * T;
+            kernels::k_quantize_q8_1<<<static_cast<unsigned>((static_cast<size_t>(n_total) + 255u) / 256u), 256, 0, w.stream>>>(
+                w.x_norm, static_cast<kernels::Q81BlockRaw*>(w.q8_1), n_total);
+            w.apply_act(ActBufAction::FusedQkvgQ8_1, T);
+            if (!tc16::launch_tc16_q4k_multi(
+                    lw.wq.d_ptr, w.q, lw.wq.n_out,
+                    lw.wk.d_ptr, w.k, lw.wk.n_out,
+                    lw.wv.d_ptr, w.v, lw.wv.n_out,
+                    lw.wgate.d_ptr, w.attn_gate, lw.wgate.n_out,
+                    w.q8_1, lw.wq.n_in, T, w.stream)) {
+                project(w, lw.wq, w.x_norm, w.q, T, true);
+                project(w, lw.wk, w.x_norm, w.k, T, true);
+                project(w, lw.wv, w.x_norm, w.v, T, true);
+                project(w, lw.wgate, w.x_norm, w.attn_gate, T, true);
+            } else if (time_this) {
+                cudaEventRecord(ev_op1.get(), w.stream);
+                cudaEventSynchronize(ev_op1.get());
+                float ms = 0.0f;
+                cudaEventElapsedTime(&ms, ev_op0.get(), ev_op1.get());
+                const double btot = static_cast<double>(lw.wq.bytes + lw.wk.bytes + lw.wv.bytes + lw.wgate.bytes);
+                op_stats[0].ms += ms;
+                op_stats[0].calls += 4;
+                op_stats[0].bytes += btot;
+                qtype_stats[12].ms += ms;
+                qtype_stats[12].calls += 4;
+                qtype_stats[12].bytes += btot;
+            }
+            return;
+        }
+        project(w, lw.wq, w.x_norm, w.q, T, false);
+        project(w, lw.wk, w.x_norm, w.k, T, true);
+        project(w, lw.wv, w.x_norm, w.v, T, true);
+        project(w, lw.wgate, w.x_norm, w.attn_gate, T, true);
+    }
+
+    void run_block_ffn(DeviceWorkspace& w, const GlimmerLayerWeights& lw,
+                       int T, bool is_batch, int H, int I) {
+        const bool dn_q8 = will_consume_q8_1(w, lw.wffn_down, T);
+        const bool can_fuse_dn = runtime_flags.fuse_q8_epi && dn_q8 &&
+                                 T <= DispatchPlanner::kDecodeTileMaxRows && ((I & 31) == 0);
+        const FusedLinearRequest ffn_req{
+            T, is_batch, H, I,
+            lw.wffn_gate.ggml_type, lw.wffn_up.ggml_type,
+            lw.wq.ggml_type, lw.wk.ggml_type, lw.wv.ggml_type, can_fuse_dn};
+        const FusedLinearRecipe ffn_rec =
+            DispatchPlanner::select_fused_linear(dev_profile(w), runtime_flags, ffn_req);
+        bool did_fuse_ffn_gu = false;
+        if (ffn_rec.fuse_ffn_gu) {
+            const bool time_gu = !is_batch && prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
+            if (time_gu) cudaEventRecord(ev_op0.get(), w.stream);
+            const int n_total = H * T;
+            kernels::k_quantize_q8_1<<<static_cast<unsigned>((static_cast<size_t>(n_total) + 255u) / 256u), 256, 0, w.stream>>>(
+                w.x_norm, reinterpret_cast<kernels::Q81BlockRaw*>(w.ffn_g), n_total);
+            if (tc16::launch_tc16_q4k_ffn_gu_swiglu_q8_1(
+                    lw.wffn_gate.d_ptr, lw.wffn_up.d_ptr, w.ffn_g, w.q8_1, H, I, T, w.stream)) {
+                w.apply_act(ActBufAction::FusedSwigluQ8_1, T);
+                did_fuse_ffn_gu = true;
+                if (time_gu) {
+                    cudaEventRecord(ev_op1.get(), w.stream);
+                    cudaEventSynchronize(ev_op1.get());
+                    float ms = 0.0f;
+                    cudaEventElapsedTime(&ms, ev_op0.get(), ev_op1.get());
+                    const double btot = static_cast<double>(lw.wffn_gate.bytes + lw.wffn_up.bytes);
+                    op_stats[3].ms += ms;
+                    op_stats[3].calls += 2;
+                    op_stats[3].bytes += btot;
+                    qtype_stats[12].ms += ms;
+                    qtype_stats[12].calls += 2;
+                    qtype_stats[12].bytes += btot;
                 }
-                if (cudaStreamEndCapture(stream, &g) == cudaSuccess && g) {
-                    const cudaError_t inst_err = cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0);
-                    cudaGraphDestroy(g);
-                    if (inst_err != cudaSuccess) {
-                        cudaGetLastError();
-                        exec = nullptr;
-                    } else if (exec) {
-                        const cudaError_t up_err = cudaGraphUpload(exec, stream);
-                        if (up_err != cudaSuccess) {
-                            cudaGetLastError();
-                            cudaSetDevice(dev);
-                            cudaGraphExecDestroy(exec);
-                            exec = nullptr;
-                        }
-                    }
-                } else {
-                    cudaGetLastError();
-                    if (g) cudaGraphDestroy(g);
-                }
+            }
+        }
+        if (!did_fuse_ffn_gu) {
+            if (!is_batch) prof_op_cat = 3;
+            project(w, lw.wffn_gate, w.x_norm, w.ffn_g, T, false);
+            project(w, lw.wffn_up, w.x_norm, w.ffn_u, T, true);
+            if (can_fuse_dn) {
+                kernels::k_swiglu_quant_q8_1<<<(T * I + 255) / 256, 256, 0, w.stream>>>(
+                    w.ffn_g, w.ffn_u, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), T * I, false);
+                w.apply_act(ActBufAction::FusedSwigluQ8_1, T);
             } else {
-                cudaGetLastError();
+                kernels::k_swiglu_inplace<<<(((T * I + 3) >> 2) + 255) / 256, 256, 0, w.stream>>>(
+                    w.ffn_g, w.ffn_u, T * I);
             }
         }
-        if (exec) {
-            if (cudaGraphLaunch(exec, stream) == cudaSuccess) {
-                return true;
-            }
-            cudaGetLastError();
-            cudaSetDevice(dev);
-            cudaGraphExecDestroy(exec);
-            exec = nullptr;
-        }
-        return false;
+        if (!is_batch) prof_op_cat = 4;
+        project(w, lw.wffn_down, w.ffn_act, w.branch, T, can_fuse_dn);
+        if (!is_batch) prof_op_cat = -1;
     }
 
     static void compute_swa_ring_caps(int max_ctx, int sw_win, int max_write_t,
@@ -1099,6 +1406,49 @@ struct GlimmerEngine::Impl {
                     track_alloc(w.bytes_draft_kv, b0);
                 }
             }
+            {
+                layout::WorkspaceLayoutConfig lcfg{};
+                lcfg.n_embd = static_cast<size_t>(H);
+                lcfg.n_ff = static_cast<size_t>(I);
+                lcfg.n_head = static_cast<size_t>(cfg.n_head);
+                lcfg.n_kv = static_cast<size_t>(cfg.n_kv);
+                lcfg.head_dim = static_cast<size_t>(cfg.head_dim);
+                lcfg.vocab_size = static_cast<size_t>(cfg.vocab_size);
+                lcfg.max_chunk = static_cast<size_t>(kMaxChunk);
+                lcfg.max_draft = static_cast<size_t>(max_verify_rows);
+                lcfg.verify_tokens = static_cast<size_t>(max_verify_rows);
+                lcfg.max_kv_splits = static_cast<size_t>(DeviceWorkspace::kMaxKvSplits);
+                lcfg.max_batch = static_cast<size_t>(max_batch);
+                lcfg.target_layers_on_dev = 0u;
+                for (int l = 0; l < cfg.n_layers; ++l) {
+                    if (model.layers[l].device == d) ++lcfg.target_layers_on_dev;
+                }
+                lcfg.slot_global_cap = static_cast<size_t>(slot_global_cap);
+                lcfg.slot_swa_cap = static_cast<size_t>(slot_swa_cap);
+                lcfg.draft_kv_cap = static_cast<size_t>(draft_kv_alloc_cap);
+                lcfg.kv_row_bytes = row_bytes;
+                lcfg.max_k = static_cast<size_t>(max_k);
+                lcfg.nc_deq_bytes = w.bytes_nc_deq;
+                lcfg.pf_scratch_bytes = w.bytes_pf_scratch;
+                lcfg.taps_bytes = w.bytes_taps;
+                lcfg.lt_ws_bytes = w.bytes_lt_ws;
+                lcfg.nc_act_img_bytes = 6u * strata::nemochonk::nc_act_img_col_bytes(max_k);
+                lcfg.is_tail = is_tail;
+                lcfg.is_draft = is_draft;
+                lcfg.need_kv_split = need_kv_split;
+                lcfg.draft_layers = is_draft ? static_cast<size_t>(model.df_cfg.n_layers) : 0u;
+                lcfg.draft_n_kv = is_draft ? static_cast<size_t>(model.df_cfg.n_kv) : 0u;
+                lcfg.draft_head_dim = is_draft ? static_cast<size_t>(model.df_cfg.head_dim) : 0u;
+                lcfg.draft_selector_rank = is_draft ? static_cast<size_t>(model.df_cfg.selector_rank) : 0u;
+                lcfg.allow_logits_alias_res = w.logits_aliased;
+                lcfg.allow_kv_part_o_alias_nc_deq = w.kv_part_o_aliased;
+                lcfg.allow_df_ctx_alias_branch = is_draft;
+                std::string lerr;
+                if (!layout::build_workspace_layout_plan(lcfg, layout_plans[d], lerr)) {
+                    throw std::runtime_error("WorkspaceLayoutPlan verification failed on dev=" +
+                                             std::to_string(d) + ": " + lerr);
+                }
+            }
         }
 
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
@@ -1170,9 +1520,7 @@ struct GlimmerEngine::Impl {
             cudaSetDevice(d);
             if (ws[d].stream) cudaStreamSynchronize(ws[d].stream);
         }
-        if (graph_t1) { cudaSetDevice(0); cudaGraphExecDestroy(graph_t1); graph_t1 = nullptr; }
-        if (graph_t16) { cudaSetDevice(0); cudaGraphExecDestroy(graph_t16); graph_t16 = nullptr; }
-        if (graph_draft) { cudaSetDevice(model.draft_device); cudaGraphExecDestroy(graph_draft); graph_draft = nullptr; }
+        graph_cache.destroy_all();
         if (d_pen_rows || d_pen_ids || d_pen_cnts || d_pen_rep || d_pen_freq || d_pen_pres) {
             cudaSetDevice(model.num_gpus - 1);
             if (d_pen_rows) { cudaFree(d_pen_rows); d_pen_rows = nullptr; }
@@ -1589,57 +1937,9 @@ struct GlimmerEngine::Impl {
             auto& w = ws[d];
 
             if (model.num_gpus == 2 && l == model.split_layer) {
-                const int n_floats = T * H;
-                const size_t bytes = static_cast<size_t>(n_floats) * sizeof(float);
-                if (peer_direct_signal && d_peer_res_dev0 && d_peer_res_dev1) {
-                    const uint32_t seq = ++peer_seq;
-                    const int n4 = n_floats >> 2;
-                    int blocks = ((n4 > 0 ? n4 : n_floats) + 255) / 256;
-                    if (blocks < 1) blocks = 1;
-                    if (blocks > 32) blocks = 32;
-                    GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-                    if (peer_done_pending) {
-                        GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(ws[0].stream, ev_peer_done.get(), 0));
-                        peer_done_pending = false;
-                    }
-                    kernels::k_peer_copy_and_signal<<<blocks, 256, 0, ws[0].stream>>>(
-                        ws[0].res, d_peer_res_dev0, n_floats, d_peer_blk_fin.get(), d_peer_flag_dev0, seq);
-                    GLIMMER_CUDA_CHECK(cudaSetDevice(1));
-                    kernels::k_wait_flag_ge<<<1, 1, 0, ws[1].stream>>>(d_peer_flag_dev1, seq);
-                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(ws[1].res, d_peer_res_dev1, bytes,
-                                                       cudaMemcpyDeviceToDevice, ws[1].stream));
-                    GLIMMER_CUDA_CHECK(cudaEventRecord(ev_peer_done.get(), ws[1].stream));
-                    peer_done_pending = true;
-                    kernels::launch_rmsnorm(
-                        ws[1].res, lw.attn_norm.d_ptr, ws[1].x_norm, T, H, cfg.rms_eps, ws[1].stream);
-                } else {
-                    // Pipeline transfer via pinned host staging (safe under Windows WDDM peer=0).
-                    // Wait for the previous H2D read from h_stage_res before overwriting it.
-                    if (stage_h2d_pending) {
-                        if (stage_h2d_dev != 1) {
-                            GLIMMER_CUDA_CHECK(cudaSetDevice(stage_h2d_dev));
-                        }
-                        GLIMMER_CUDA_CHECK(cudaEventSynchronize(ev_stage_h2d[stage_h2d_dev].get()));
-                        stage_h2d_pending = false;
-                    }
-                    GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_stage_res.get(), ws[0].res, bytes, cudaMemcpyDeviceToHost, ws[0].stream));
-                    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
-                    GLIMMER_CUDA_CHECK(cudaSetDevice(1));
-                    try {
-                        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(ws[1].res, h_stage_res.get(), bytes, cudaMemcpyHostToDevice, ws[1].stream));
-                        GLIMMER_CUDA_CHECK(cudaEventRecord(ev_stage_h2d[1].get(), ws[1].stream));
-                        stage_h2d_dev = 1;
-                        stage_h2d_pending = true;
-                    } catch (...) {
-                        (void)cudaSetDevice(1);
-                        (void)cudaStreamSynchronize(ws[1].stream);
-                        stage_h2d_pending = false;
-                        throw;
-                    }
-                    kernels::launch_rmsnorm(
-                        ws[1].res, lw.attn_norm.d_ptr, ws[1].x_norm, T, H, cfg.rms_eps, ws[1].stream);
-                }
+                transfer_residual_dev0_to_dev1(T * H);
+                kernels::launch_rmsnorm(
+                    ws[1].res, lw.attn_norm.d_ptr, ws[1].x_norm, T, H, cfg.rms_eps, ws[1].stream);
             } else {
                 GLIMMER_CUDA_CHECK(cudaSetDevice(d));
             }
@@ -1679,50 +1979,9 @@ struct GlimmerEngine::Impl {
                 }
                 break;
             }
-            // Q, K, V, Gate (reuse x_norm quantization; fuse uniform Q4_K into 1 launch via DispatchPlanner)
+            // Q, K, V, Gate via unified BlockRunner
             prof_op_cat = 0;
-            const FusedLinearRequest qkvg_req{
-                T, false, lw.wq.n_in, lw.wq.n_out,
-                lw.wgate.ggml_type, lw.wffn_up.ggml_type,
-                lw.wq.ggml_type, lw.wk.ggml_type, lw.wv.ggml_type, false};
-            const FusedLinearRecipe qkvg_rec =
-                DispatchPlanner::select_fused_linear(dev_profile(w), runtime_flags, qkvg_req);
-            if (qkvg_rec.fuse_qkvg_q4k) {
-                const bool time_this = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
-                if (time_this) cudaEventRecord(ev_op0.get(), w.stream);
-                const int n_total = lw.wq.n_in * T;
-                kernels::k_quantize_q8_1<<<static_cast<unsigned>((static_cast<size_t>(n_total) + 255u) / 256u), 256, 0, w.stream>>>(
-                    w.x_norm, static_cast<kernels::Q81BlockRaw*>(w.q8_1), n_total);
-                w.apply_act(ActBufAction::FusedQkvgQ8_1, T);
-                if (!tc16::launch_tc16_q4k_multi(
-                        lw.wq.d_ptr, w.q, lw.wq.n_out,
-                        lw.wk.d_ptr, w.k, lw.wk.n_out,
-                        lw.wv.d_ptr, w.v, lw.wv.n_out,
-                        lw.wgate.d_ptr, w.attn_gate, lw.wgate.n_out,
-                        w.q8_1, lw.wq.n_in, T, w.stream)) {
-                    project(w, lw.wq, w.x_norm, w.q, T, true);
-                    project(w, lw.wk, w.x_norm, w.k, T, true);
-                    project(w, lw.wv, w.x_norm, w.v, T, true);
-                    project(w, lw.wgate, w.x_norm, w.attn_gate, T, true);
-                } else if (time_this) {
-                    cudaEventRecord(ev_op1.get(), w.stream);
-                    cudaEventSynchronize(ev_op1.get());
-                    float ms = 0.0f;
-                    cudaEventElapsedTime(&ms, ev_op0.get(), ev_op1.get());
-                    const double btot = static_cast<double>(lw.wq.bytes + lw.wk.bytes + lw.wv.bytes + lw.wgate.bytes);
-                    op_stats[0].ms += ms;
-                    op_stats[0].calls += 4;
-                    op_stats[0].bytes += btot;
-                    qtype_stats[12].ms += ms;
-                    qtype_stats[12].calls += 4;
-                    qtype_stats[12].bytes += btot;
-                }
-            } else {
-                project(w, lw.wq, w.x_norm, w.q, T, false);
-                project(w, lw.wk, w.x_norm, w.k, T, true);
-                project(w, lw.wv, w.x_norm, w.v, T, true);
-                project(w, lw.wgate, w.x_norm, w.attn_gate, T, true);
-            }
+            run_block_qkvg(w, lw, T, /*is_batch=*/false);
 
             const bool time_attn = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
             if (time_attn) cudaEventRecord(ev_op0.get(), w.stream);
@@ -1961,59 +2220,8 @@ struct GlimmerEngine::Impl {
             kernels::launch_residual_rmsnorm(
                 w.res, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, w.x_norm, T, H, cfg.rms_eps, w.stream);
 
-            // FFN: gate, up, SwiGLU (in-place into ffn_g == ffn_act), down via DispatchPlanner
-            const bool fuse_q8_epi_ffn = runtime_flags.fuse_q8_epi;
-            const bool dn_q8 = will_consume_q8_1(w, lw.wffn_down, T);
-            const bool can_fuse_dn = fuse_q8_epi_ffn && dn_q8 && T <= DispatchPlanner::kDecodeTileMaxRows && ((I & 31) == 0);
-            const FusedLinearRequest ffn_req{
-                T, false, H, I,
-                lw.wffn_gate.ggml_type, lw.wffn_up.ggml_type,
-                lw.wq.ggml_type, lw.wk.ggml_type, lw.wv.ggml_type, can_fuse_dn};
-            const FusedLinearRecipe ffn_rec =
-                DispatchPlanner::select_fused_linear(dev_profile(w), runtime_flags, ffn_req);
-            bool did_fuse_ffn_gu = false;
-            if (ffn_rec.fuse_ffn_gu) {
-                const bool time_gu = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
-                if (time_gu) cudaEventRecord(ev_op0.get(), w.stream);
-                const int n_total = H * T;
-                // Stage input Q8_1 into unused w.ffn_g (never alias input & output w.q8_1 across CTAs).
-                kernels::k_quantize_q8_1<<<static_cast<unsigned>((static_cast<size_t>(n_total) + 255u) / 256u), 256, 0, w.stream>>>(
-                    w.x_norm, reinterpret_cast<kernels::Q81BlockRaw*>(w.ffn_g), n_total);
-                if (tc16::launch_tc16_q4k_ffn_gu_swiglu_q8_1(
-                        lw.wffn_gate.d_ptr, lw.wffn_up.d_ptr, w.ffn_g, w.q8_1,
-                        H, I, T, w.stream)) {
-                    w.apply_act(ActBufAction::FusedSwigluQ8_1, T);
-                    did_fuse_ffn_gu = true;
-                    if (time_gu) {
-                        cudaEventRecord(ev_op1.get(), w.stream);
-                        cudaEventSynchronize(ev_op1.get());
-                        float ms = 0.0f;
-                        cudaEventElapsedTime(&ms, ev_op0.get(), ev_op1.get());
-                        const double btot = static_cast<double>(lw.wffn_gate.bytes + lw.wffn_up.bytes);
-                        op_stats[3].ms += ms;
-                        op_stats[3].calls += 2;
-                        op_stats[3].bytes += btot;
-                        qtype_stats[12].ms += ms;
-                        qtype_stats[12].calls += 2;
-                        qtype_stats[12].bytes += btot;
-                    }
-                }
-            }
-            if (!did_fuse_ffn_gu) {
-                prof_op_cat = 3;
-                project(w, lw.wffn_gate, w.x_norm, w.ffn_g, T, false);
-                project(w, lw.wffn_up, w.x_norm, w.ffn_u, T, true);
-                if (can_fuse_dn) {
-                    kernels::k_swiglu_quant_q8_1<<<(T * I + 255) / 256, 256, 0, w.stream>>>(
-                        w.ffn_g, w.ffn_u, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), T * I, /*write_f32=*/false);
-                    w.apply_act(ActBufAction::FusedSwigluQ8_1, T);
-                } else {
-                    kernels::k_swiglu_inplace<<<(((T * I + 3) >> 2) + 255) / 256, 256, 0, w.stream>>>(w.ffn_g, w.ffn_u, T * I);
-                }
-            }
-            prof_op_cat = 4;
-            project(w, lw.wffn_down, w.ffn_act, w.branch, T, can_fuse_dn);
-            prof_op_cat = -1;
+            // FFN: gate, up, SwiGLU, down via unified BlockRunner
+            run_block_ffn(w, lw, T, /*is_batch=*/false, H, I);
 
             const bool last = (l == cfg.n_layers - 1);
             const bool cross = (model.num_gpus == 2 && l + 1 == model.split_layer);
@@ -2038,97 +2246,8 @@ struct GlimmerEngine::Impl {
                             static_cast<size_t>(H) * sizeof(float), T,
                             cudaMemcpyDeviceToDevice, w.stream));
                     }
-                } else if (tap_pinned) {
-                    // Opt-in pinned-host bounce avoids the ~49 ms P2P DMA stall observed on
-                    // dual TITAN Xp (sm_61 NODE, driver 580.196.07). Handles both BF16 and FP32 taps
-                    // and either draft_device (0 or tail).
-                    if (stage_h2d_pending) {
-                        GLIMMER_CUDA_CHECK(cudaSetDevice(stage_h2d_dev));
-                        GLIMMER_CUDA_CHECK(cudaEventSynchronize(ev_stage_h2d[stage_h2d_dev].get()));
-                        stage_h2d_pending = false;
-                    }
-                    GLIMMER_CUDA_CHECK(cudaSetDevice(d));
-                    if (taps_bf16) {
-                        auto* stage_bf16 = reinterpret_cast<__nv_bfloat16*>(w.tap_stage);
-                        const size_t bytes = static_cast<size_t>(T) * H * sizeof(__nv_bfloat16);
-                        kernels::k_f32_to_bf16<<<(T * H + 255) / 256, 256, 0, w.stream>>>(
-                            w.res, stage_bf16, T * H);
-                        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                            h_stage_res.get(), stage_bf16, bytes,
-                            cudaMemcpyDeviceToHost, w.stream));
-                        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
-                        GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
-                        try {
-                            GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(
-                                tw.taps_bf16 + tap_idx * H, 5ULL * H * sizeof(__nv_bfloat16),
-                                h_stage_res.get(), static_cast<size_t>(H) * sizeof(__nv_bfloat16),
-                                static_cast<size_t>(H) * sizeof(__nv_bfloat16), T,
-                                cudaMemcpyHostToDevice, tw.stream));
-                            GLIMMER_CUDA_CHECK(cudaEventRecord(ev_stage_h2d[model.draft_device].get(), tw.stream));
-                            stage_h2d_dev = model.draft_device;
-                            stage_h2d_pending = true;
-                        } catch (...) {
-                            (void)cudaSetDevice(model.draft_device);
-                            (void)cudaStreamSynchronize(tw.stream);
-                            stage_h2d_pending = false;
-                            throw;
-                        }
-                    } else {
-                        const size_t bytes = static_cast<size_t>(T) * H * sizeof(float);
-                        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                            h_stage_res.get(), w.res, bytes,
-                            cudaMemcpyDeviceToHost, w.stream));
-                        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
-                        GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
-                        try {
-                            GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(
-                                tw.taps + tap_idx * H, 5ULL * H * sizeof(float),
-                                h_stage_res.get(), static_cast<size_t>(H) * sizeof(float),
-                                static_cast<size_t>(H) * sizeof(float), T,
-                                cudaMemcpyHostToDevice, tw.stream));
-                            GLIMMER_CUDA_CHECK(cudaEventRecord(ev_stage_h2d[model.draft_device].get(), tw.stream));
-                            stage_h2d_dev = model.draft_device;
-                            stage_h2d_pending = true;
-                        } catch (...) {
-                            (void)cudaSetDevice(model.draft_device);
-                            (void)cudaStreamSynchronize(tw.stream);
-                            stage_h2d_pending = false;
-                            throw;
-                        }
-                    }
-                    GLIMMER_CUDA_CHECK(cudaSetDevice(d));
                 } else {
-                    if (w.tap_stage_busy) {
-                        GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(w.stream, ev_tap_done.get(), 0));
-                    }
-                    if (taps_bf16) {
-                        auto* stage_bf16 = reinterpret_cast<__nv_bfloat16*>(w.tap_stage);
-                        kernels::k_f32_to_bf16<<<(T * H + 255) / 256, 256, 0, w.stream>>>(
-                            w.res, stage_bf16, T * H);
-                        GLIMMER_CUDA_CHECK(cudaEventRecord(ev_tap[d].get(), w.stream));
-                        GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
-                        GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(tw.stream, ev_tap[d].get(), 0));
-                        GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(
-                            tw.taps_bf16 + tap_idx * H, 5ULL * H * sizeof(__nv_bfloat16),
-                            stage_bf16, static_cast<size_t>(H) * sizeof(__nv_bfloat16),
-                            static_cast<size_t>(H) * sizeof(__nv_bfloat16), T,
-                            cudaMemcpyDefault, tw.stream));
-                    } else {
-                        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                            w.tap_stage, w.res, static_cast<size_t>(T) * H * sizeof(float),
-                            cudaMemcpyDeviceToDevice, w.stream));
-                        GLIMMER_CUDA_CHECK(cudaEventRecord(ev_tap[d].get(), w.stream));
-                        GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
-                        GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(tw.stream, ev_tap[d].get(), 0));
-                        GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(
-                            tw.taps + tap_idx * H, 5ULL * H * sizeof(float),
-                            w.tap_stage, static_cast<size_t>(H) * sizeof(float),
-                            static_cast<size_t>(H) * sizeof(float), T,
-                            cudaMemcpyDefault, tw.stream));
-                    }
-                    GLIMMER_CUDA_CHECK(cudaEventRecord(ev_tap_done.get(), tw.stream));
-                    w.tap_stage_busy = true;
-                    GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+                    transfer_tap_cross_device(d, tap_idx, T, H);
                 }
                 ++tap_idx;
             }
@@ -2182,14 +2301,16 @@ struct GlimmerEngine::Impl {
         note_target_kv_write(pos0, T, active_slot, active_slot == 0);
 
         if (allow_graph && active_slot == 0 && !prof_ops_active && model.num_gpus == 1 && T == 1 && compute_logits && !capture_taps) {
-            if (run_or_capture_graph(0, ws[0].stream, graph_t1, graph_t1_tried, [&]() {
+            const auto key = make_graph_key(1, kv_mode, target_swa_ring_cap, false, true, 0);
+            if (graph_cache.run_or_capture(0, ws[0].stream, key, [&]() {
                     forward_target_body(1, true, false, -1, 0);
                 })) {
                 return;
             }
         }
         if (allow_graph && active_slot == 0 && !tree_active && !prof_ops_active && model.num_gpus == 1 && T == 16 && compute_logits && capture_taps) {
-            if (run_or_capture_graph(0, ws[0].stream, graph_t16, graph_t16_tried, [&]() {
+            const auto key = make_graph_key(16, kv_mode, target_swa_ring_cap, true, true, 0);
+            if (graph_cache.run_or_capture(0, ws[0].stream, key, [&]() {
                     forward_target_body(16, true, true, -1, 0);
                 })) {
                 return;
@@ -2273,6 +2394,49 @@ struct GlimmerEngine::Impl {
                                                cudaMemcpyHostToDevice, ws[d].stream));
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_slot_sbase[d], h_sbase.data(), B * sizeof(size_t),
                                                cudaMemcpyHostToDevice, ws[d].stream));
+            {
+                layout::WorkspaceLayoutConfig lcfg{};
+                lcfg.n_embd = static_cast<size_t>(H);
+                lcfg.n_ff = static_cast<size_t>(I);
+                lcfg.n_head = static_cast<size_t>(cfg.n_head);
+                lcfg.n_kv = static_cast<size_t>(cfg.n_kv);
+                lcfg.head_dim = static_cast<size_t>(cfg.head_dim);
+                lcfg.vocab_size = static_cast<size_t>(cfg.vocab_size);
+                lcfg.max_chunk = static_cast<size_t>(kMaxChunk);
+                lcfg.max_draft = static_cast<size_t>(max_verify_rows);
+                lcfg.verify_tokens = static_cast<size_t>(max_verify_rows);
+                lcfg.max_kv_splits = static_cast<size_t>(DeviceWorkspace::kMaxKvSplits);
+                lcfg.max_batch = static_cast<size_t>(max_batch);
+                lcfg.target_layers_on_dev = 0u;
+                for (int l = 0; l < cfg.n_layers; ++l) {
+                    if (model.layers[l].device == d) ++lcfg.target_layers_on_dev;
+                }
+                lcfg.slot_global_cap = static_cast<size_t>(slot_global_cap);
+                lcfg.slot_swa_cap = static_cast<size_t>(slot_swa_cap);
+                lcfg.draft_kv_cap = static_cast<size_t>(draft_kv_alloc_cap);
+                lcfg.kv_row_bytes = row_bytes;
+                lcfg.max_k = static_cast<size_t>(max_k);
+                lcfg.nc_deq_bytes = w.bytes_nc_deq;
+                lcfg.pf_scratch_bytes = w.bytes_pf_scratch;
+                lcfg.taps_bytes = w.bytes_taps;
+                lcfg.lt_ws_bytes = w.bytes_lt_ws;
+                lcfg.nc_act_img_bytes = 6u * strata::nemochonk::nc_act_img_col_bytes(max_k);
+                lcfg.is_tail = is_tail;
+                lcfg.is_draft = is_draft;
+                lcfg.need_kv_split = need_kv_split;
+                lcfg.draft_layers = is_draft ? static_cast<size_t>(model.df_cfg.n_layers) : 0u;
+                lcfg.draft_n_kv = is_draft ? static_cast<size_t>(model.df_cfg.n_kv) : 0u;
+                lcfg.draft_head_dim = is_draft ? static_cast<size_t>(model.df_cfg.head_dim) : 0u;
+                lcfg.draft_selector_rank = is_draft ? static_cast<size_t>(model.df_cfg.selector_rank) : 0u;
+                lcfg.allow_logits_alias_res = w.logits_aliased;
+                lcfg.allow_kv_part_o_alias_nc_deq = w.kv_part_o_aliased;
+                lcfg.allow_df_ctx_alias_branch = is_draft;
+                std::string lerr;
+                if (!layout::build_workspace_layout_plan(lcfg, layout_plans[d], lerr)) {
+                    throw std::runtime_error("WorkspaceLayoutPlan verification failed on dev=" +
+                                             std::to_string(d) + ": " + lerr);
+                }
+            }
         }
 
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
@@ -2285,78 +2449,14 @@ struct GlimmerEngine::Impl {
             auto& w = ws[d];
 
             if (model.num_gpus == 2 && l == model.split_layer) {
-                const int n_floats = B * H;
-                const size_t bytes = static_cast<size_t>(n_floats) * sizeof(float);
-                if (peer_direct_signal && d_peer_res_dev0 && d_peer_res_dev1) {
-                    const uint32_t seq = ++peer_seq;
-                    const int n4 = n_floats >> 2;
-                    int blocks = ((n4 > 0 ? n4 : n_floats) + 255) / 256;
-                    if (blocks < 1) blocks = 1;
-                    if (blocks > 32) blocks = 32;
-                    GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-                    if (peer_done_pending) {
-                        GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(ws[0].stream, ev_peer_done.get(), 0));
-                        peer_done_pending = false;
-                    }
-                    kernels::k_peer_copy_and_signal<<<blocks, 256, 0, ws[0].stream>>>(
-                        ws[0].res, d_peer_res_dev0, n_floats, d_peer_blk_fin.get(), d_peer_flag_dev0, seq);
-                    GLIMMER_CUDA_CHECK(cudaSetDevice(1));
-                    kernels::k_wait_flag_ge<<<1, 1, 0, ws[1].stream>>>(d_peer_flag_dev1, seq);
-                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(ws[1].res, d_peer_res_dev1, bytes,
-                                                       cudaMemcpyDeviceToDevice, ws[1].stream));
-                    GLIMMER_CUDA_CHECK(cudaEventRecord(ev_peer_done.get(), ws[1].stream));
-                    peer_done_pending = true;
-                } else {
-                    if (stage_h2d_pending) {
-                        GLIMMER_CUDA_CHECK(cudaSetDevice(stage_h2d_dev));
-                        GLIMMER_CUDA_CHECK(cudaEventSynchronize(ev_stage_h2d[stage_h2d_dev].get()));
-                        stage_h2d_pending = false;
-                    }
-                    GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_stage_res.get(), ws[0].res, bytes,
-                                                       cudaMemcpyDeviceToHost, ws[0].stream));
-                    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
-                    GLIMMER_CUDA_CHECK(cudaSetDevice(1));
-                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(ws[1].res, h_stage_res.get(), bytes,
-                                                       cudaMemcpyHostToDevice, ws[1].stream));
-                    GLIMMER_CUDA_CHECK(cudaEventRecord(ev_stage_h2d[1].get(), ws[1].stream));
-                    stage_h2d_dev = 1;
-                    stage_h2d_pending = true;
-                }
+                transfer_residual_dev0_to_dev1(B * H);
                 kernels::launch_rmsnorm(ws[1].res, lw.attn_norm.d_ptr,
                                         ws[1].x_norm, B, H, cfg.rms_eps, ws[1].stream);
             } else {
                 GLIMMER_CUDA_CHECK(cudaSetDevice(d));
             }
 
-            const FusedLinearRequest b_qkvg_req{
-                B, true, lw.wq.n_in, lw.wq.n_out,
-                lw.wgate.ggml_type, lw.wffn_up.ggml_type,
-                lw.wq.ggml_type, lw.wk.ggml_type, lw.wv.ggml_type, false};
-            const FusedLinearRecipe b_qkvg_rec =
-                DispatchPlanner::select_fused_linear(dev_profile(w), runtime_flags, b_qkvg_req);
-            if (b_qkvg_rec.fuse_qkvg_q4k) {
-                const int n_total = lw.wq.n_in * B;
-                kernels::k_quantize_q8_1<<<static_cast<unsigned>((static_cast<size_t>(n_total) + 255u) / 256u), 256, 0, w.stream>>>(
-                    w.x_norm, static_cast<kernels::Q81BlockRaw*>(w.q8_1), n_total);
-                w.apply_act(ActBufAction::FusedQkvgQ8_1, B);
-                if (!tc16::launch_tc16_q4k_multi(
-                        lw.wq.d_ptr, w.q, lw.wq.n_out,
-                        lw.wk.d_ptr, w.k, lw.wk.n_out,
-                        lw.wv.d_ptr, w.v, lw.wv.n_out,
-                        lw.wgate.d_ptr, w.attn_gate, lw.wgate.n_out,
-                        w.q8_1, lw.wq.n_in, B, w.stream)) {
-                    project(w, lw.wq, w.x_norm, w.q, B, true);
-                    project(w, lw.wk, w.x_norm, w.k, B, true);
-                    project(w, lw.wv, w.x_norm, w.v, B, true);
-                    project(w, lw.wgate, w.x_norm, w.attn_gate, B, true);
-                }
-            } else {
-                project(w, lw.wq, w.x_norm, w.q, B, false);
-                project(w, lw.wk, w.x_norm, w.k, B, true);
-                project(w, lw.wv, w.x_norm, w.v, B, true);
-                project(w, lw.wgate, w.x_norm, w.attn_gate, B, true);
-            }
+            run_block_qkvg(w, lw, B, /*is_batch=*/true);
 
             const bool fuse_q8_epi = runtime_flags.fuse_q8_epi;
             const bool can_fuse_wo = fuse_q8_epi && will_consume_q8_1(w, lw.wo, B) && ((q_dim & 31) == 0);
@@ -2448,37 +2548,7 @@ struct GlimmerEngine::Impl {
             kernels::launch_residual_rmsnorm(
                 w.res, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, w.x_norm, B, H, cfg.rms_eps, w.stream);
 
-            const bool can_fuse_dn = fuse_q8_epi && will_consume_q8_1(w, lw.wffn_down, B) && ((I & 31) == 0);
-            const FusedLinearRequest b_ffn_req{
-                B, true, H, I,
-                lw.wffn_gate.ggml_type, lw.wffn_up.ggml_type,
-                lw.wq.ggml_type, lw.wk.ggml_type, lw.wv.ggml_type, can_fuse_dn};
-            const FusedLinearRecipe b_ffn_rec =
-                DispatchPlanner::select_fused_linear(dev_profile(w), runtime_flags, b_ffn_req);
-            bool did_fuse_ffn_gu = false;
-            if (b_ffn_rec.fuse_ffn_gu) {
-                const int n_total = H * B;
-                kernels::k_quantize_q8_1<<<static_cast<unsigned>((static_cast<size_t>(n_total) + 255u) / 256u), 256, 0, w.stream>>>(
-                    w.x_norm, reinterpret_cast<kernels::Q81BlockRaw*>(w.ffn_g), n_total);
-                if (tc16::launch_tc16_q4k_ffn_gu_swiglu_q8_1(
-                        lw.wffn_gate.d_ptr, lw.wffn_up.d_ptr, w.ffn_g, w.q8_1,
-                        H, I, B, w.stream)) {
-                    w.apply_act(ActBufAction::FusedSwigluQ8_1, B);
-                    did_fuse_ffn_gu = true;
-                }
-            }
-            if (!did_fuse_ffn_gu) {
-                project(w, lw.wffn_gate, w.x_norm, w.ffn_g, B, false);
-                project(w, lw.wffn_up, w.x_norm, w.ffn_u, B, true);
-                if (can_fuse_dn) {
-                    kernels::k_swiglu_quant_q8_1<<<(B * I + 255) / 256, 256, 0, w.stream>>>(
-                        w.ffn_g, w.ffn_u, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), B * I, false);
-                    w.apply_act(ActBufAction::FusedSwigluQ8_1, B);
-                } else {
-                    kernels::k_swiglu_inplace<<<(((B * I + 3) >> 2) + 255) / 256, 256, 0, w.stream>>>(w.ffn_g, w.ffn_u, B * I);
-                }
-            }
-            project(w, lw.wffn_down, w.ffn_act, w.branch, B, can_fuse_dn);
+            run_block_ffn(w, lw, B, /*is_batch=*/true, H, I);
             const bool last = (l == cfg.n_layers - 1);
             const bool cross = (model.num_gpus == 2 && l + 1 == model.split_layer);
             const float* next_w = last ? model.output_norm.d_ptr
@@ -3070,7 +3140,8 @@ struct GlimmerEngine::Impl {
             project(w, model.df_sel_hidden, w.df_norm, w.df_gate, 15, false);
         };
 
-        if (!run_or_capture_graph(model.draft_device, w.stream, graph_draft, graph_draft_tried, draft_propose_body)) {
+        const auto df_key = make_graph_key(M, KvMode::Fp16, draft_kv_ring_cap, false, false, model.draft_device);
+        if (!graph_cache.run_or_capture(model.draft_device, w.stream, df_key, draft_propose_body)) {
             draft_propose_body();
         }
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(w.df_anchor, &anchor_id, sizeof(int32_t),
@@ -3082,49 +3153,7 @@ struct GlimmerEngine::Impl {
             w.df_cand_cnt);
 
         if (model.num_gpus == 2 && model.draft_device != model.num_gpus - 1) {
-            auto& tw = ws[model.num_gpus - 1];
-            const size_t b_ids = static_cast<size_t>(M) * sizeof(int32_t);
-            const size_t b_cands = 15u * 16u * sizeof(kernels::DraftCand);
-            const size_t b_cand_q = 15u * 16u * sizeof(float);
-            if (tap_pinned) {
-                if (stage_h2d_pending) {
-                    GLIMMER_CUDA_CHECK(cudaSetDevice(stage_h2d_dev));
-                    GLIMMER_CUDA_CHECK(cudaEventSynchronize(ev_stage_h2d[stage_h2d_dev].get()));
-                    stage_h2d_pending = false;
-                }
-                GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
-                auto* st_bytes = reinterpret_cast<uint8_t*>(h_stage_res.get());
-                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(st_bytes, w.df_ids, b_ids, cudaMemcpyDeviceToHost, w.stream));
-                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(st_bytes + b_ids, w.df_cands, b_cands, cudaMemcpyDeviceToHost, w.stream));
-                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(st_bytes + b_ids + b_cands, w.df_cand_q, b_cand_q, cudaMemcpyDeviceToHost, w.stream));
-                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
-                GLIMMER_CUDA_CHECK(cudaSetDevice(model.num_gpus - 1));
-                try {
-                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(tw.df_ids, st_bytes, b_ids, cudaMemcpyHostToDevice, tw.stream));
-                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(tw.df_cands, st_bytes + b_ids, b_cands, cudaMemcpyHostToDevice, tw.stream));
-                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(tw.df_cand_q, st_bytes + b_ids + b_cands, b_cand_q, cudaMemcpyHostToDevice, tw.stream));
-                    GLIMMER_CUDA_CHECK(cudaEventRecord(ev_stage_h2d[model.num_gpus - 1].get(), tw.stream));
-                    stage_h2d_dev = model.num_gpus - 1;
-                    stage_h2d_pending = true;
-                } catch (...) {
-                    (void)cudaSetDevice(model.num_gpus - 1);
-                    (void)cudaStreamSynchronize(tw.stream);
-                    stage_h2d_pending = false;
-                    throw;
-                }
-                GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
-            } else {
-                GLIMMER_CUDA_CHECK(cudaEventRecord(ev_draft_out.get(), w.stream));
-                GLIMMER_CUDA_CHECK(cudaSetDevice(model.num_gpus - 1));
-                GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(tw.stream, ev_draft_out.get(), 0));
-                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(tw.df_ids, w.df_ids, b_ids,
-                                                   cudaMemcpyDefault, tw.stream));
-                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(tw.df_cands, w.df_cands, b_cands,
-                                                   cudaMemcpyDefault, tw.stream));
-                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(tw.df_cand_q, w.df_cand_q, b_cand_q,
-                                                   cudaMemcpyDefault, tw.stream));
-                GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
-            }
+            transfer_draft_out_to_tail(w, ws[model.num_gpus - 1], M);
         }
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_out_ids.get(), w.df_ids, M * sizeof(int32_t), cudaMemcpyDeviceToHost, w.stream));
         GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
