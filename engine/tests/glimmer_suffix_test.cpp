@@ -7,6 +7,7 @@
 #include "glimmer_suffix.hpp"
 
 #include <algorithm>
+#undef NDEBUG
 #include <cassert>
 #include <cmath>
 #include <cstdint>
