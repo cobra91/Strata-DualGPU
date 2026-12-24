@@ -1150,16 +1150,16 @@ __device__ __forceinline__ void row_mxfp4(const char* const (&wr)[S], int nb, co
     for (int b = lane; b < nb; b += 32) {
         const char* x_blk = xb + static_cast<size_t>(b) * 32;
         const size_t d_off = static_cast<size_t>(n_in) + static_cast<size_t>(b) * 4;
-        float d[S];
-        uint32_t q[S][4];
-#pragma unroll
-        for (int s = 0; s < S; ++s) {
-            const char* blk = wr[s] + static_cast<size_t>(b) * 17;
-            unsigned e;
-            ld_mxfp4_blk(blk, e, q[s]);
-            d[s] = e8m0_half_dev(e);
-        }
         if constexpr (NC == 1) {
+            float d[S];
+            uint32_t q[S][4];
+#pragma unroll
+            for (int s = 0; s < S; ++s) {
+                const char* blk = wr[s] + static_cast<size_t>(b) * 17;
+                unsigned e;
+                ld_mxfp4_blk(blk, e, q[s]);
+                d[s] = e8m0_half_dev(e);
+            }
             const int4 xa0 = ld_i32x4(x_blk);
             const int4 xa1 = ld_i32x4(x_blk + 16);
             const float da = ld_f32(xb + d_off);
@@ -1181,11 +1181,17 @@ __device__ __forceinline__ void row_mxfp4(const char* const (&wr)[S], int nb, co
                 acc[s][0] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(d[s], da), acc[s][0]);
             }
         } else {
+            float d[S];
             int wp[S][8];
 #pragma unroll
             for (int s = 0; s < S; ++s) {
+                const char* blk = wr[s] + static_cast<size_t>(b) * 17;
+                unsigned e;
+                uint32_t qs[4];
+                ld_mxfp4_blk(blk, e, qs);
+                d[s] = e8m0_half_dev(e);
 #pragma unroll
-                for (int j = 0; j < 4; ++j) pack_lut4(q[s][j], kvalues_fp4, wp[s][j], wp[s][j + 4]);
+                for (int j = 0; j < 4; ++j) pack_lut4(qs[j], kvalues_fp4, wp[s][j], wp[s][j + 4]);
             }
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
