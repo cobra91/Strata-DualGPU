@@ -143,6 +143,65 @@ bool dfly_fuse_lc_on() {
     return on;
 }
 
+bool dfly_draft_graph_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_DFLY_DRAFT_GRAPH");
+        if (v == nullptr || std::atoi(v) == 0) return false;
+        const char* g = std::getenv("STRATA_HY4_FLASH_GRAPHS");
+        if (g != nullptr && std::atoi(g) == 0) return false;
+        for (const char* diag : {"STRATA_HY4_FLASH_SEL_DIAG", "STRATA_HY4_FLASH_SPLIT_CHECK",
+                                 "STRATA_HY4_FLASH_FUSED_CHECK"}) {
+            const char* d = std::getenv(diag);
+            if (d != nullptr && std::atoi(d) != 0) return false;
+        }
+        return true;
+    }();
+    return on;
+}
+
+struct DraftRoundParams {
+    int32_t anchor;
+    int32_t a;
+    const float* ctx_hidden;
+    const int32_t* ctx_sel[5];
+};
+
+/// Populate d_pos, d_pq (n_kv + head_of), d_ctx_hidden, and emb_row[anchor] on device for graph replay.
+__global__ void draft_prep_k(const DraftRoundParams* __restrict__ p, const uint8_t* __restrict__ emb_src,
+                             std::size_t emb_row_bytes, int vocab, int n_embd, int w, int n_head,
+                             int32_t* __restrict__ d_pos, int32_t* __restrict__ d_pq,
+                             float* __restrict__ d_ctx_hidden, uint8_t* __restrict__ emb_row) {
+    const int32_t a = p->a;
+    const int32_t r = p->anchor;
+    const float* src_h = p->ctx_hidden;
+    const uint8_t* row = emb_src + (std::size_t) (r >= 0 && r < vocab ? r : 0) * emb_row_bytes;
+    const std::size_t idx0 = (std::size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const std::size_t stride = (std::size_t) gridDim.x * blockDim.x;
+    const std::size_t pq_n = (std::size_t) w * (std::size_t) n_head;
+    for (std::size_t i = idx0; i < (std::size_t) w; i += stride) {
+        d_pos[i] = a + (int32_t) i;
+        d_pq[i] = a + (int32_t) i + 1;
+    }
+    for (std::size_t i = idx0; i < pq_n; i += stride)
+        d_pq[(std::size_t) w + i] = (int32_t) (i / (std::size_t) w);
+    for (std::size_t i = idx0; i < (std::size_t) n_embd; i += stride)
+        d_ctx_hidden[i] = src_h[i];
+    for (std::size_t i = idx0; i < emb_row_bytes; i += stride)
+        emb_row[i] = row[i];
+}
+
+/// Device-parameterized sel_rows_k: reads ctx_sel[layer_idx] and `a` from d_params for graph replay.
+__global__ void sel_rows_dev_k(const DraftRoundParams* __restrict__ p, int layer_idx, int n_ctx, int w,
+                               int32_t* __restrict__ rows) {
+    const int j = (int) blockIdx.x, width = n_ctx + w;
+    const int32_t* ctx = p->ctx_sel[layer_idx];
+    const int32_t a = p->a;
+    for (int t = (int) threadIdx.x; t < width; t += (int) blockDim.x) {
+        const int b = t - n_ctx;
+        rows[(long long) j * width + t] = t < n_ctx ? ctx[t] : (b <= j ? a + b : -1);
+    }
+}
+
 /// Fill x[0] = e0 and x[1..q_w-1] = emask in one launch (replaces q_w D2D memcpys).
 __global__ void fill_block_embed_k(float* __restrict__ x, const float* __restrict__ e0,
                                    const float* __restrict__ emask, int n) {
@@ -369,11 +428,31 @@ struct DflyDrafter::Impl {
           *conf = nullptr;
     float *lc_delta = nullptr, *logits_lc = nullptr, *logits_base = nullptr, *conf_in = nullptr;
     void* lc_q8 = nullptr;
+    struct DraftGraph {
+        cudaGraphExec_t exec = nullptr;
+        int n_sel = -1;
+        bool warm = false;
+        bool failed = false;
+    };
+    DraftGraph graphs[DflyDrafter::kMaxK + 1][2]{};
+    DraftRoundParams* h_params = nullptr;         // pinned host staging for graph replay
+    DraftRoundParams* d_params = nullptr;         // device copy in scratch
+    float* d_ctx_hidden = nullptr;                // fixed device copy of ctx.hidden for graph replay
 
     ~Impl() { release_binding(); if (arena) cudaFree(arena); }
 
     void release_binding() {
-        if (stream) { cudaStreamSynchronize(stream); cudaStreamDestroy(stream); stream = nullptr; }
+        if (stream) { cudaStreamSynchronize(stream); }
+        for (int ki = 0; ki <= DflyDrafter::kMaxK; ++ki)
+            for (int ei = 0; ei < 2; ++ei) {
+                if (graphs[ki][ei].exec) {
+                    cudaGraphExecDestroy(graphs[ki][ei].exec);
+                    graphs[ki][ei].exec = nullptr;
+                }
+                graphs[ki][ei] = DraftGraph{};
+            }
+        if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
+        if (h_params) { cudaFreeHost(h_params); h_params = nullptr; }
         if (scratch) { cudaFree(scratch); scratch = nullptr; }
         scratch_bytes = 0;
         res = nullptr; cache = nullptr; tw = DflyTargetWeights{};
@@ -811,6 +890,8 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
         {(void**) &m.conf_in, f4(m.conf_with_lc ? (n + m.lc_rank) : 1)},
         {&m.lc_q8, own::act_size(std::max(32, m.lc_rank), 1)},
         {(void**) &m.logits, f4(m.vocab)}, {(void**) &m.conf, f4(DflyDrafter::kMaxK)},
+        {(void**) &m.d_params, sizeof(DraftRoundParams)},
+        {(void**) &m.d_ctx_hidden, f4(n)},
     };
     std::size_t total = 0;
     for (auto& e : plan) total += (e.second + 255) & ~(std::size_t) 255;
@@ -831,6 +912,13 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
         m.stream = nullptr;
         m.release_binding();
         err = "dfly bind: cannot create a stream";
+        return false;
+    }
+    if (cudaHostAlloc(&m.h_params, sizeof(DraftRoundParams), cudaHostAllocDefault) != cudaSuccess) {
+        cudaGetLastError();
+        m.h_params = nullptr;
+        m.release_binding();
+        err = "dfly bind: cannot allocate pinned round params";
         return false;
     }
     try {
@@ -919,6 +1007,7 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
                                   float* confidence, std::string& err) {
     const bool anchor_fix = dfly_anchor_fix_on();
     const bool fuse_lc = dfly_fuse_lc_on();
+    const bool batch_head = has_lc && dfly_batch_head_on();
     const bool use_anchor = anchor_fix && sample_from_anchor;
     const int n = n_embd, w = use_anchor ? k : (k + 1), slot_offset = use_anchor ? 0 : 1;
     cudaStream_t s = stream;
@@ -935,199 +1024,316 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
 
     // A non-sticky error left by an earlier, unrelated call must not be read as this round's failure below.
     (void) cudaGetLastError();
-    for (int j = 0; j < w; ++j) host_pos[(std::size_t) j] = a + j;
-    check(cudaMemcpyAsync(d_pos, host_pos.data(), (std::size_t) w * 4, cudaMemcpyHostToDevice, s), "positions");
-    // Each query's key count (its own position + 1) and the group -> head map, for the one-call attention.
-    MlaPerQuery pq{};
-    if (pq_ok) {
-        for (int j = 0; j < w; ++j) host_pq[(std::size_t) j] = a + j + 1;
-        for (int x = 0; x < n_head * w; ++x) host_pq[(std::size_t) (w + x)] = x / w;
-        check(cudaMemcpyAsync(d_pq, host_pq.data(), (std::size_t) (w + n_head * w) * 4, cudaMemcpyHostToDevice, s),
-              "per-query counts");
-        pq.n_kv = d_pq;
-        pq.head_of = d_pq + w;
-    }
 
-    // ---- x = E([anchor, MASK x (w - 1)]); fusion into slot 0 (and slots 1, 2 for fuse012)
-    if (!own::dequant_f32(tw.token_embd_type, tw.token_embd, anchor, 1, n, e0, s))
-        throw std::runtime_error("dequant_f32 failed for anchor embedding (type " +
-                                 std::to_string(tw.token_embd_type) + ")");
-    if (fuse_lc) {
-        fill_block_embed_k<<<dim3(blocks_for(n), (unsigned) w), kThreads, 0, s>>>(x, e0, emask, n);
-    } else {
-        check(cudaMemcpyAsync(x, e0, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "embedding");
-        for (int j = 1; j < w; ++j)
-            check(cudaMemcpyAsync(x + (std::size_t) j * n, emask, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s),
-                  "mask embedding");
-    }
-    own::rms_norm_block(e0, F(G_F_ENORM), f_in, 1, n, eps, s);            // E first
-    own::rms_norm_block(ctx.hidden, F(G_F_HNORM), f_in + n, 1, n, eps, s); // then H
-    own::quantize_act(f_in, f_q8, 2 * n, 1, s);
-    own::mmvq(glob[G_F_EH].type, glob[G_F_EH].p, f_q8, f_delta, 2 * n, n, 1, s);
-    gate_add_k<<<blocks_for(n), kThreads, 0, s>>>(x, f_delta, F(G_F_GATE), n);
-    if (fuse012 && w > 1) gate_add_k<<<blocks_for(n), kThreads, 0, s>>>(x + n, f_delta, F(G_F_GATE1), n);
-    if (fuse012 && w > 2) gate_add_k<<<blocks_for(n), kThreads, 0, s>>>(x + (std::size_t) 2 * n, f_delta, F(G_F_GATE2), n);
-
-    // ---- five layers
-    const float kq_scale = 1.0f / std::sqrt((float) qk);
-    for (int i = 0; i < 5; ++i) {
-        const Wt* L = layer[i];
-        const int blk = layers[(std::size_t) i];
-        norm_q8(x, (const float*) L[L_ATTN_NORM].p, u, u_q8, w, n);
-        const MatIn u_in = mat_q8_only(u_q8, n);
-        MlaProjected pj{};
-        mla_project(u, L[L_Q_A].p, L[L_Q_A].type, (const float*) L[L_Q_A_NORM].p, L[L_Q_B].p, L[L_Q_B].type,
-                    L[L_KV_A].p, L[L_KV_A].type, (const float*) L[L_KV_NORM].p, n, q_lora, kv_lora, qk, n_rot,
-                    n_head, w, d_pos, eps, rope_base, proj_sc, pj, u_in, s);
-        // The block's latents go to the target's rows [a, a+w) of this layer: past cache.len, so dead tail
-        // that the same-window verify overwrites before anything reads it.
-        if (!kv_cache_append(*cache, blk, a, pj.kv_cmpr, pj.k_pe, w, e, s)) throw std::runtime_error(e);
-        if (ctx.engaged)
-            sel_rows_k<<<w, kThreads, 0, s>>>(ctx.sel[(std::size_t) i], ctx.n_sel, a, w, d_sel);
-        const int width = ctx.engaged ? ctx.n_sel + w : 0;
-        // Every query as a decode step at its position would run it: in one call a stage (MlaPerQuery), the
-        // same arithmetic as the call-a-query loop below, which is kept for a geometry that has no such call.
-        if (pq_ok) {
-            mla_absorb(pj.q, L[L_K_B].p, L[L_K_B].type, qk, nope, kv_lora, n_head, w, absorbed, abs_sc, s, &pq);
-            mla_attention(absorbed, pj.q_pe, cache->kv_cmpr[(std::size_t) blk], cache->k_pe[(std::size_t) blk],
-                          kv_format(*cache), (const float*) L[L_SINKS].p, L[L_V_B].p, L[L_V_B].type, kv_lora, n_rot, v_head,
-                          n_head, w, a + w, d_pos, d_kv_pos, /*causal_window=*/0, kq_scale, kqv, att_sc, s,
-                          max_tokens, nullptr, ctx.engaged ? d_sel : nullptr, width, max_sel, &pq);
-        } else
-        for (int j = 0; j < w; ++j) {
-            float* abs_j = absorbed + (std::size_t) j * kv_lora * n_head;
-            mla_absorb(pj.q + (std::size_t) j * qk * n_head, L[L_K_B].p, L[L_K_B].type, qk, nope, kv_lora, n_head,
-                       1, abs_j, abs_sc, s);
-            mla_attention(abs_j, pj.q_pe + (std::size_t) j * n_rot * n_head, cache->kv_cmpr[(std::size_t) blk],
-                          cache->k_pe[(std::size_t) blk], kv_format(*cache), (const float*) L[L_SINKS].p, L[L_V_B].p,
-                          L[L_V_B].type, kv_lora, n_rot, v_head, n_head, 1, a + j + 1, d_pos + j, d_kv_pos,
-                          /*causal_window=*/0, kq_scale, kqv + (std::size_t) j * v_head * n_head, att_sc, s,
-                          max_tokens, nullptr, ctx.engaged ? d_sel + (std::size_t) j * width : nullptr, width,
-                          max_sel);
-        }
-        // gate(u) on the head-wide value, wo, then the DRAFTER's post_attention_norm
-        mla_output(kqv, u, L[L_GATE].p, L[L_GATE].type, L[L_WO].p, L[L_WO].type, (const float*) L[L_POST_NORM].p, n,
-                   v_head * n_head, w, eps, attn_out, out_sc, s, u_in);
-        kernels::add_inplace(x, attn_out, (int64_t) w * n, s);
-        // the MLP: no post-FFN norm, so not dense_ffn
-        norm_q8(x, (const float*) L[L_FFN_NORM].p, t, t_q8, w, n);
-        if (L[L_FFN_GATE].type != L[L_FFN_UP].type ||
-            !own::mmvq_pair(L[L_FFN_GATE].type, L[L_FFN_GATE].p, L[L_FFN_UP].p, t_q8, gate, up, n, n_ff,
-                                       w, s)) {
-            own::mmvq(L[L_FFN_GATE].type, L[L_FFN_GATE].p, t_q8, gate, n, n_ff, w, s);
-            own::mmvq(L[L_FFN_UP].type, L[L_FFN_UP].p, t_q8, up, n, n_ff, w, s);
-        }
-        own::swiglu_quantize_act(gate, up, ff_q8, n_ff, w, s);
-        own::mmvq(L[L_FFN_DOWN].type, L[L_FFN_DOWN].p, ff_q8, ffn_out, n_ff, n, w, s);
-        kernels::add_inplace(x, ffn_out, (int64_t) w * n, s);
-    }
-    own::rms_norm_block(x, F(G_OUT_NORM), hs, w, n, eps, s);
-
-    // When has_lc is true, hs[slot_offset..slot_offset+k) has no dependency on d_ids, so hoist the
-    // shared target LM head (tw.output) outside the autoregressive correction loop as one batched pass.
-    const bool batch_head = has_lc && dfly_batch_head_on();
-    int base_row = slot_offset;
-    if (batch_head) {
-        if (tw.output_type == 30) {
-            // bf16_gemv_cols decomposes ncols into {8,4,2,1}; pad non-power-of-two k (3,5,6,7)
-            // across the kRows-sized hs buffer so tw.output is streamed from DRAM once (0-ULP bit-exact).
-            const int pad_cols = (k == 1) ? 1 : (k == 2) ? 2 : (k <= 4) ? 4 : 8;
-            base_row = (k == 1 || k == 2 || k == 4) ? slot_offset : 0;
-            own::bf16_gemv_cols(hs + (std::size_t) base_row * n, static_cast<const uint16_t*>(tw.output),
-                                logits_base, n, vocab, pad_cols, s);
-        } else {
-            base_row = slot_offset;
-            own::quantize_act(hs + (std::size_t) slot_offset * n, h_q8, n, k, s);
-            own::mmvq(tw.output_type, tw.output, h_q8, logits_base, n, vocab, k, s);
-        }
-    }
-
-    // Keep correction-head picks on device. Break argmax ties by lowest ID.
-    const int fused_nb = std::min(kFusedArgBlocks, std::max(1, (vocab + 4095) / 4096));
-    const int fused_per_block = (vocab + fused_nb - 1) / fused_nb;
-    for (int step = 0; step < k; ++step) {
-        const float* hj = hs + (std::size_t) (step + slot_offset) * n;
-        const float* prev = step == 0 ? e0 : eprev;
-        own::rms_norm_block(hj, F(G_C_HNORM), c_in, 1, n, eps, s);       // H first
-        own::rms_norm_block(prev, F(G_C_ENORM), c_in + n, 1, n, eps, s); // then E
-        own::quantize_act(c_in, c_q8, 2 * n, 1, s);
-        if (fuse_lc && glob[G_C_GATE].type == glob[G_C_UP].type &&
-            own::mmvq_pair(glob[G_C_GATE].type, glob[G_C_GATE].p, glob[G_C_UP].p, c_q8, cg, cu, 2 * n, n_corr, 1, s)) {
-        } else {
-            own::mmvq(glob[G_C_GATE].type, glob[G_C_GATE].p, c_q8, cg, 2 * n, n_corr, 1, s);
-            own::mmvq(glob[G_C_UP].type, glob[G_C_UP].p, c_q8, cu, 2 * n, n_corr, 1, s);
-        }
-        own::swiglu_quantize_act(cg, cu, cff_q8, n_corr, 1, s);
-        if (has_lc) {
-            const int slot_idx = std::min(step, lc_slots - 1);
-            float* slot_logits = batch_head
-                                     ? (logits_base + (std::size_t) (step + slot_offset - base_row) * vocab)
-                                     : logits;
-            own::mmvq(glob[G_C_DOWN].type, glob[G_C_DOWN].p, cff_q8, lc_delta, n_corr, lc_rank, 1, s);
-            if (anchor_fix)
-                scale_vec_k<<<blocks_for(lc_rank), kThreads, 0, s>>>(lc_delta, F(G_C_SLOT_SCALE), slot_idx, lc_rank);
-            if (!batch_head) {
-                if (tw.output_type == 30) {
-                    own::bf16_gemv_cols(hj, static_cast<const uint16_t*>(tw.output), slot_logits, n, vocab, 1, s);
-                } else {
-                    own::quantize_act(hj, h_q8, n, 1, s);
-                    own::mmvq(tw.output_type, tw.output, h_q8, slot_logits, n, vocab, 1, s);
-                }
-            }
-            own::quantize_act(lc_delta, lc_q8, lc_rank, 1, s);
-            own::mmvq(glob[G_C_OUT].type, glob[G_C_OUT].p, lc_q8, logits_lc, lc_rank, vocab, 1, s);
-            if (fuse_lc) {
-                fused_add_argmax_nonfinite_k<<<(unsigned) fused_nb, kThreads, 0, s>>>(
-                    slot_logits, logits_lc, anchor_fix ? nullptr : F(G_C_SLOT_SCALE), slot_idx, vocab,
-                    fused_per_block, fused_arg_sc, d_ids + step,
-                    d_flags + (std::size_t) step * kernels::kNonfiniteBlocks);
-            } else {
-                if (anchor_fix)
-                    add_vec_k<<<blocks_for(vocab), kThreads, 0, s>>>(slot_logits, logits_lc, vocab);
-                else
-                    scaled_add_k<<<blocks_for(vocab), kThreads, 0, s>>>(slot_logits, logits_lc, F(G_C_SLOT_SCALE),
-                                                                        slot_idx, vocab);
-                kernels::argmax_rows(slot_logits, 1, vocab, arg_sc, d_ids + step, s);
-                kernels::logits_nonfinite_rows(slot_logits, 1, vocab,
-                                               d_flags + (std::size_t) step * kernels::kNonfiniteBlocks, s);
-            }
-            if (conf_with_lc) {
-                if (fuse_lc) {
-                    confidence_pair_k<<<1, kThreads, 0, s>>>(hj, n, lc_delta, lc_rank, F(G_CONF_W), F(G_CONF_B),
-                                                             conf + step);
-                } else {
-                    check(cudaMemcpyAsync(conf_in, hj, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "conf h");
-                    check(cudaMemcpyAsync(conf_in + n, lc_delta, (std::size_t) lc_rank * 4, cudaMemcpyDeviceToDevice, s),
-                          "conf lc");
-                    confidence_k<<<1, kThreads, 0, s>>>(conf_in, F(G_CONF_W), F(G_CONF_B), conf + step, n + lc_rank);
-                }
-            } else {
-                confidence_k<<<1, kThreads, 0, s>>>(hj, F(G_CONF_W), F(G_CONF_B), conf + step, n);
-            }
-        } else {
-            own::mmvq(glob[G_C_DOWN].type, glob[G_C_DOWN].p, cff_q8, c_delta, n_corr, n, 1, s);
-            check(cudaMemcpyAsync(h_corr, hj, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "h copy");
-            kernels::add_inplace(h_corr, c_delta, n, s);
-            if (tw.output_type == 30) {
-                // The shared BF16 head consumes the original F32 activation, as in the target.
-                own::bf16_gemv_cols(h_corr, static_cast<const uint16_t*>(tw.output), logits,
-                                                 n, vocab, 1, s);
-            } else {
-                own::quantize_act(h_corr, h_q8, n, 1, s);
-                own::mmvq(tw.output_type, tw.output, h_q8, logits, n, vocab, 1, s);
-            }
-            kernels::argmax_rows(logits, 1, vocab, arg_sc, d_ids + step, s);
-            kernels::logits_nonfinite_rows(logits, 1, vocab, d_flags + (std::size_t) step * kernels::kNonfiniteBlocks, s);
-            // The confidence head consumes the corrected hidden state.
-            confidence_k<<<1, kThreads, 0, s>>>(h_corr, F(G_CONF_W), F(G_CONF_B), conf + step, n);
-        }
-        if (step + 1 < k) {
-            row_by_id_k<<<blocks_for((int) emb_row_bytes), kThreads, 0, s>>>(
-                (const uint8_t*) tw.token_embd, emb_row_bytes, d_ids + step, vocab, emb_row);
-            if (!own::dequant_f32(tw.token_embd_type, emb_row, 0, 1, n, eprev, s))
-                throw std::runtime_error("dequant_f32 failed for slot embedding (type " +
+    const auto enqueue_body = [&](bool device_params) {
+        MlaPerQuery pq{};
+        const float* ctx_h_ptr = ctx.hidden;
+        if (device_params) {
+            const long long prep_n = std::max(
+                (long long) n, std::max((long long) emb_row_bytes, (long long) w * (long long) n_head));
+            draft_prep_k<<<blocks_for(prep_n), kThreads, 0, s>>>(
+                d_params, (const uint8_t*) tw.token_embd, emb_row_bytes, vocab, n, w, n_head,
+                d_pos, d_pq, d_ctx_hidden, emb_row);
+            pq.n_kv = d_pq;
+            pq.head_of = d_pq + w;
+            ctx_h_ptr = d_ctx_hidden;
+            if (!own::dequant_f32(tw.token_embd_type, emb_row, 0, 1, n, e0, s))
+                throw std::runtime_error("dequant_f32 failed for anchor embedding (type " +
                                          std::to_string(tw.token_embd_type) + ")");
+            fill_block_embed_k<<<dim3(blocks_for(n), (unsigned) w), kThreads, 0, s>>>(x, e0, emask, n);
+        } else {
+            for (int j = 0; j < w; ++j) host_pos[(std::size_t) j] = a + j;
+            check(cudaMemcpyAsync(d_pos, host_pos.data(), (std::size_t) w * 4, cudaMemcpyHostToDevice, s), "positions");
+            // Each query's key count (its own position + 1) and the group -> head map, for the one-call attention.
+            if (pq_ok) {
+                for (int j = 0; j < w; ++j) host_pq[(std::size_t) j] = a + j + 1;
+                for (int x = 0; x < n_head * w; ++x) host_pq[(std::size_t) (w + x)] = x / w;
+                check(cudaMemcpyAsync(d_pq, host_pq.data(), (std::size_t) (w + n_head * w) * 4,
+                                      cudaMemcpyHostToDevice, s),
+                      "per-query counts");
+                pq.n_kv = d_pq;
+                pq.head_of = d_pq + w;
+            }
+            // ---- x = E([anchor, MASK x (w - 1)]); fusion into slot 0 (and slots 1, 2 for fuse012)
+            if (!own::dequant_f32(tw.token_embd_type, tw.token_embd, anchor, 1, n, e0, s))
+                throw std::runtime_error("dequant_f32 failed for anchor embedding (type " +
+                                         std::to_string(tw.token_embd_type) + ")");
+            if (fuse_lc) {
+                fill_block_embed_k<<<dim3(blocks_for(n), (unsigned) w), kThreads, 0, s>>>(x, e0, emask, n);
+            } else {
+                check(cudaMemcpyAsync(x, e0, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "embedding");
+                for (int j = 1; j < w; ++j)
+                    check(cudaMemcpyAsync(x + (std::size_t) j * n, emask, (std::size_t) n * 4,
+                                          cudaMemcpyDeviceToDevice, s),
+                          "mask embedding");
+            }
         }
+        own::rms_norm_block(e0, F(G_F_ENORM), f_in, 1, n, eps, s);          // E first
+        own::rms_norm_block(ctx_h_ptr, F(G_F_HNORM), f_in + n, 1, n, eps, s); // then H
+        own::quantize_act(f_in, f_q8, 2 * n, 1, s);
+        own::mmvq(glob[G_F_EH].type, glob[G_F_EH].p, f_q8, f_delta, 2 * n, n, 1, s);
+        gate_add_k<<<blocks_for(n), kThreads, 0, s>>>(x, f_delta, F(G_F_GATE), n);
+        if (fuse012 && w > 1) gate_add_k<<<blocks_for(n), kThreads, 0, s>>>(x + n, f_delta, F(G_F_GATE1), n);
+        if (fuse012 && w > 2) gate_add_k<<<blocks_for(n), kThreads, 0, s>>>(x + (std::size_t) 2 * n, f_delta, F(G_F_GATE2), n);
+
+        // ---- five layers
+        const float kq_scale = 1.0f / std::sqrt((float) qk);
+        for (int i = 0; i < 5; ++i) {
+            const Wt* L = layer[i];
+            const int blk = layers[(std::size_t) i];
+            norm_q8(x, (const float*) L[L_ATTN_NORM].p, u, u_q8, w, n);
+            const MatIn u_in = mat_q8_only(u_q8, n);
+            MlaProjected pj{};
+            mla_project(u, L[L_Q_A].p, L[L_Q_A].type, (const float*) L[L_Q_A_NORM].p, L[L_Q_B].p, L[L_Q_B].type,
+                        L[L_KV_A].p, L[L_KV_A].type, (const float*) L[L_KV_NORM].p, n, q_lora, kv_lora, qk, n_rot,
+                        n_head, w, d_pos, eps, rope_base, proj_sc, pj, u_in, s);
+            // The block's latents go to the target's rows [a, a+w) of this layer: past cache.len, so dead tail
+            // that the same-window verify overwrites before anything reads it.
+            if (device_params) {
+                if (!kv_cache_append_dev(*cache, blk, &d_params->a, pj.kv_cmpr, pj.k_pe, w, e, s))
+                    throw std::runtime_error(e);
+            } else {
+                if (!kv_cache_append(*cache, blk, a, pj.kv_cmpr, pj.k_pe, w, e, s))
+                    throw std::runtime_error(e);
+            }
+            if (ctx.engaged) {
+                if (device_params)
+                    sel_rows_dev_k<<<w, kThreads, 0, s>>>(d_params, i, ctx.n_sel, w, d_sel);
+                else
+                    sel_rows_k<<<w, kThreads, 0, s>>>(ctx.sel[(std::size_t) i], ctx.n_sel, a, w, d_sel);
+            }
+            const int width = ctx.engaged ? ctx.n_sel + w : 0;
+            // Every query as a decode step at its position would run it: in one call a stage (MlaPerQuery), the
+            // same arithmetic as the call-a-query loop below, which is kept for a geometry that has no such call.
+            if (pq_ok) {
+                mla_absorb(pj.q, L[L_K_B].p, L[L_K_B].type, qk, nope, kv_lora, n_head, w, absorbed, abs_sc, s, &pq);
+                // When pq != nullptr, all kernels read per-query counts from pq.n_kv; passing max_tokens under
+                // graph capture keeps every host parameter invariant across replay positions.
+                mla_attention(absorbed, pj.q_pe, cache->kv_cmpr[(std::size_t) blk], cache->k_pe[(std::size_t) blk],
+                              kv_format(*cache), (const float*) L[L_SINKS].p, L[L_V_B].p, L[L_V_B].type, kv_lora, n_rot,
+                              v_head, n_head, w, device_params ? max_tokens : (a + w), d_pos, d_kv_pos,
+                              /*causal_window=*/0, kq_scale, kqv, att_sc, s, max_tokens, nullptr,
+                              ctx.engaged ? d_sel : nullptr, width, max_sel, &pq);
+            } else
+            for (int j = 0; j < w; ++j) {
+                float* abs_j = absorbed + (std::size_t) j * kv_lora * n_head;
+                mla_absorb(pj.q + (std::size_t) j * qk * n_head, L[L_K_B].p, L[L_K_B].type, qk, nope, kv_lora, n_head,
+                           1, abs_j, abs_sc, s);
+                mla_attention(abs_j, pj.q_pe + (std::size_t) j * n_rot * n_head, cache->kv_cmpr[(std::size_t) blk],
+                              cache->k_pe[(std::size_t) blk], kv_format(*cache), (const float*) L[L_SINKS].p,
+                              L[L_V_B].p, L[L_V_B].type, kv_lora, n_rot, v_head, n_head, 1, a + j + 1, d_pos + j,
+                              d_kv_pos, /*causal_window=*/0, kq_scale, kqv + (std::size_t) j * v_head * n_head,
+                              att_sc, s, max_tokens, nullptr,
+                              ctx.engaged ? d_sel + (std::size_t) j * width : nullptr, width, max_sel);
+            }
+            // gate(u) on the head-wide value, wo, then the DRAFTER's post_attention_norm
+            mla_output(kqv, u, L[L_GATE].p, L[L_GATE].type, L[L_WO].p, L[L_WO].type, (const float*) L[L_POST_NORM].p, n,
+                       v_head * n_head, w, eps, attn_out, out_sc, s, u_in);
+            kernels::add_inplace(x, attn_out, (int64_t) w * n, s);
+            // the MLP: no post-FFN norm, so not dense_ffn
+            norm_q8(x, (const float*) L[L_FFN_NORM].p, t, t_q8, w, n);
+            if (L[L_FFN_GATE].type != L[L_FFN_UP].type ||
+                !own::mmvq_pair(L[L_FFN_GATE].type, L[L_FFN_GATE].p, L[L_FFN_UP].p, t_q8, gate, up, n, n_ff,
+                                w, s)) {
+                own::mmvq(L[L_FFN_GATE].type, L[L_FFN_GATE].p, t_q8, gate, n, n_ff, w, s);
+                own::mmvq(L[L_FFN_UP].type, L[L_FFN_UP].p, t_q8, up, n, n_ff, w, s);
+            }
+            own::swiglu_quantize_act(gate, up, ff_q8, n_ff, w, s);
+            own::mmvq(L[L_FFN_DOWN].type, L[L_FFN_DOWN].p, ff_q8, ffn_out, n_ff, n, w, s);
+            kernels::add_inplace(x, ffn_out, (int64_t) w * n, s);
+        }
+        own::rms_norm_block(x, F(G_OUT_NORM), hs, w, n, eps, s);
+
+        // When has_lc is true, hs[slot_offset..slot_offset+k) has no dependency on d_ids, so hoist the
+        // shared target LM head (tw.output) outside the autoregressive correction loop as one batched pass.
+        int base_row = slot_offset;
+        if (batch_head) {
+            if (tw.output_type == 30) {
+                // bf16_gemv_cols decomposes ncols into {8,4,2,1}; pad non-power-of-two k (3,5,6,7)
+                // across the kRows-sized hs buffer so tw.output is streamed from DRAM once (0-ULP bit-exact).
+                const int pad_cols = (k == 1) ? 1 : (k == 2) ? 2 : (k <= 4) ? 4 : 8;
+                base_row = (k == 1 || k == 2 || k == 4) ? slot_offset : 0;
+                own::bf16_gemv_cols(hs + (std::size_t) base_row * n, static_cast<const uint16_t*>(tw.output),
+                                    logits_base, n, vocab, pad_cols, s);
+            } else {
+                base_row = slot_offset;
+                own::quantize_act(hs + (std::size_t) slot_offset * n, h_q8, n, k, s);
+                own::mmvq(tw.output_type, tw.output, h_q8, logits_base, n, vocab, k, s);
+            }
+        }
+
+        // Keep correction-head picks on device. Break argmax ties by lowest ID.
+        const int fused_nb = std::min(kFusedArgBlocks, std::max(1, (vocab + 4095) / 4096));
+        const int fused_per_block = (vocab + fused_nb - 1) / fused_nb;
+        for (int step = 0; step < k; ++step) {
+            const float* hj = hs + (std::size_t) (step + slot_offset) * n;
+            const float* prev = step == 0 ? e0 : eprev;
+            own::rms_norm_block(hj, F(G_C_HNORM), c_in, 1, n, eps, s);       // H first
+            own::rms_norm_block(prev, F(G_C_ENORM), c_in + n, 1, n, eps, s); // then E
+            own::quantize_act(c_in, c_q8, 2 * n, 1, s);
+            if (fuse_lc && glob[G_C_GATE].type == glob[G_C_UP].type &&
+                own::mmvq_pair(glob[G_C_GATE].type, glob[G_C_GATE].p, glob[G_C_UP].p, c_q8, cg, cu, 2 * n, n_corr, 1,
+                               s)) {
+            } else {
+                own::mmvq(glob[G_C_GATE].type, glob[G_C_GATE].p, c_q8, cg, 2 * n, n_corr, 1, s);
+                own::mmvq(glob[G_C_UP].type, glob[G_C_UP].p, c_q8, cu, 2 * n, n_corr, 1, s);
+            }
+            own::swiglu_quantize_act(cg, cu, cff_q8, n_corr, 1, s);
+            if (has_lc) {
+                const int slot_idx = std::min(step, lc_slots - 1);
+                float* slot_logits = batch_head
+                                         ? (logits_base + (std::size_t) (step + slot_offset - base_row) * vocab)
+                                         : logits;
+                own::mmvq(glob[G_C_DOWN].type, glob[G_C_DOWN].p, cff_q8, lc_delta, n_corr, lc_rank, 1, s);
+                if (anchor_fix)
+                    scale_vec_k<<<blocks_for(lc_rank), kThreads, 0, s>>>(lc_delta, F(G_C_SLOT_SCALE), slot_idx,
+                                                                         lc_rank);
+                if (!batch_head) {
+                    if (tw.output_type == 30) {
+                        own::bf16_gemv_cols(hj, static_cast<const uint16_t*>(tw.output), slot_logits, n, vocab, 1, s);
+                    } else {
+                        own::quantize_act(hj, h_q8, n, 1, s);
+                        own::mmvq(tw.output_type, tw.output, h_q8, slot_logits, n, vocab, 1, s);
+                    }
+                }
+                own::quantize_act(lc_delta, lc_q8, lc_rank, 1, s);
+                own::mmvq(glob[G_C_OUT].type, glob[G_C_OUT].p, lc_q8, logits_lc, lc_rank, vocab, 1, s);
+                if (fuse_lc) {
+                    fused_add_argmax_nonfinite_k<<<(unsigned) fused_nb, kThreads, 0, s>>>(
+                        slot_logits, logits_lc, anchor_fix ? nullptr : F(G_C_SLOT_SCALE), slot_idx, vocab,
+                        fused_per_block, fused_arg_sc, d_ids + step,
+                        d_flags + (std::size_t) step * kernels::kNonfiniteBlocks);
+                } else {
+                    if (anchor_fix)
+                        add_vec_k<<<blocks_for(vocab), kThreads, 0, s>>>(slot_logits, logits_lc, vocab);
+                    else
+                        scaled_add_k<<<blocks_for(vocab), kThreads, 0, s>>>(slot_logits, logits_lc, F(G_C_SLOT_SCALE),
+                                                                            slot_idx, vocab);
+                    kernels::argmax_rows(slot_logits, 1, vocab, arg_sc, d_ids + step, s);
+                    kernels::logits_nonfinite_rows(slot_logits, 1, vocab,
+                                                   d_flags + (std::size_t) step * kernels::kNonfiniteBlocks, s);
+                }
+                if (conf_with_lc) {
+                    if (fuse_lc) {
+                        confidence_pair_k<<<1, kThreads, 0, s>>>(hj, n, lc_delta, lc_rank, F(G_CONF_W), F(G_CONF_B),
+                                                                 conf + step);
+                    } else {
+                        check(cudaMemcpyAsync(conf_in, hj, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "conf h");
+                        check(cudaMemcpyAsync(conf_in + n, lc_delta, (std::size_t) lc_rank * 4,
+                                              cudaMemcpyDeviceToDevice, s),
+                              "conf lc");
+                        confidence_k<<<1, kThreads, 0, s>>>(conf_in, F(G_CONF_W), F(G_CONF_B), conf + step,
+                                                            n + lc_rank);
+                    }
+                } else {
+                    confidence_k<<<1, kThreads, 0, s>>>(hj, F(G_CONF_W), F(G_CONF_B), conf + step, n);
+                }
+            } else {
+                own::mmvq(glob[G_C_DOWN].type, glob[G_C_DOWN].p, cff_q8, c_delta, n_corr, n, 1, s);
+                check(cudaMemcpyAsync(h_corr, hj, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "h copy");
+                kernels::add_inplace(h_corr, c_delta, n, s);
+                if (tw.output_type == 30) {
+                    // The shared BF16 head consumes the original F32 activation, as in the target.
+                    own::bf16_gemv_cols(h_corr, static_cast<const uint16_t*>(tw.output), logits, n, vocab, 1, s);
+                } else {
+                    own::quantize_act(h_corr, h_q8, n, 1, s);
+                    own::mmvq(tw.output_type, tw.output, h_q8, logits, n, vocab, 1, s);
+                }
+                kernels::argmax_rows(logits, 1, vocab, arg_sc, d_ids + step, s);
+                kernels::logits_nonfinite_rows(logits, 1, vocab,
+                                               d_flags + (std::size_t) step * kernels::kNonfiniteBlocks, s);
+                // The confidence head consumes the corrected hidden state.
+                confidence_k<<<1, kThreads, 0, s>>>(h_corr, F(G_CONF_W), F(G_CONF_B), conf + step, n);
+            }
+            if (step + 1 < k) {
+                row_by_id_k<<<blocks_for((int) emb_row_bytes), kThreads, 0, s>>>(
+                    (const uint8_t*) tw.token_embd, emb_row_bytes, d_ids + step, vocab, emb_row);
+                if (!own::dequant_f32(tw.token_embd_type, emb_row, 0, 1, n, eprev, s))
+                    throw std::runtime_error("dequant_f32 failed for slot embedding (type " +
+                                             std::to_string(tw.token_embd_type) + ")");
+            }
+        }
+    };
+
+    const bool want_graph = dfly_draft_graph_on() && pq_ok;
+    if (want_graph) {
+        DraftGraph& dg = graphs[k][ctx.engaged ? 1 : 0];
+        const int need_sel = ctx.engaged ? ctx.n_sel : 0;
+        if (dg.exec != nullptr && dg.n_sel != need_sel) {
+            cudaGraphExecDestroy(dg.exec);
+            dg.exec = nullptr;
+            dg.n_sel = -1;
+            dg.warm = false;
+        }
+        if (!dg.failed) {
+            h_params->anchor = anchor;
+            h_params->a = a;
+            h_params->ctx_hidden = ctx.hidden;
+            for (int i = 0; i < 5; ++i)
+                h_params->ctx_sel[i] = ctx.engaged ? ctx.sel[(std::size_t) i] : nullptr;
+            check(cudaMemcpyAsync(d_params, h_params, sizeof(DraftRoundParams), cudaMemcpyHostToDevice, s),
+                  "draft params");
+            if (dg.exec != nullptr) {
+                check(cudaGraphLaunch(dg.exec, s), "draft graph launch");
+            } else if (!dg.warm) {
+                enqueue_body(/*device_params=*/true);
+                dg.warm = true;
+            } else {
+                struct CaptureGuard {
+                    cudaStream_t stream;
+                    bool active = false;
+                    ~CaptureGuard() {
+                        if (active) {
+                            cudaGraph_t abandoned = nullptr;
+                            cudaStreamEndCapture(stream, &abandoned);
+                            if (abandoned) cudaGraphDestroy(abandoned);
+                        }
+                    }
+                } cap_guard{s};
+                if (cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                    cap_guard.active = true;
+                    enqueue_body(/*device_params=*/true);
+                    cudaGraph_t graph = nullptr;
+                    const cudaError_t end_rc = cudaStreamEndCapture(s, &graph);
+                    cap_guard.active = false;
+                    if (end_rc == cudaSuccess && graph != nullptr) {
+                        std::size_t nodes = 0;
+                        cudaGraphGetNodes(graph, nullptr, &nodes);
+                        cudaGraphExec_t exec = nullptr;
+                        const cudaError_t inst_rc = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+                        cudaGraphDestroy(graph);
+                        if (inst_rc == cudaSuccess && exec != nullptr) {
+                            dg.exec = exec;
+                            dg.n_sel = need_sel;
+                            std::fprintf(stderr, "HY4_FLASH_DFLY_DRAFT_GRAPH captured k=%d engaged=%d nodes=%zu\n",
+                                         k, ctx.engaged ? 1 : 0, nodes);
+                            check(cudaGraphLaunch(dg.exec, s), "draft graph launch");
+                        } else {
+                            cudaGetLastError();
+                            std::fprintf(stderr, "HY4_FLASH_DFLY_DRAFT_GRAPH instantiate failed k=%d engaged=%d rc=%d\n",
+                                         k, ctx.engaged ? 1 : 0, (int) inst_rc);
+                            dg.failed = true;
+                            enqueue_body(/*device_params=*/true);
+                        }
+                    } else {
+                        if (graph) cudaGraphDestroy(graph);
+                        cudaGetLastError();
+                        std::fprintf(stderr, "HY4_FLASH_DFLY_DRAFT_GRAPH capture failed k=%d engaged=%d rc=%d\n",
+                                     k, ctx.engaged ? 1 : 0, (int) end_rc);
+                        dg.failed = true;
+                        enqueue_body(/*device_params=*/true);
+                    }
+                } else {
+                    cudaGetLastError();
+                    dg.failed = true;
+                    enqueue_body(/*device_params=*/true);
+                }
+            }
+        } else {
+            enqueue_body(/*device_params=*/false);
+        }
+    } else {
+        enqueue_body(/*device_params=*/false);
     }
     check(cudaMemcpyAsync(host_ids.data(), d_ids, (std::size_t) k * 4, cudaMemcpyDeviceToHost, s), "draft copy");
     check(cudaMemcpyAsync(host_flags.data(), d_flags, (std::size_t) k * kernels::kNonfiniteBlocks * 4,
