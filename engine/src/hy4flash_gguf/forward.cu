@@ -709,12 +709,85 @@ struct ExpertSlices {
     std::vector<int32_t> slot_of;          ///< [n_block * n_expert] -> POOL-LOCAL slot, -1 = not resident
     bool exclusive = false;
     std::vector<uint64_t> ram_offset; // keyed by block and expert; offsets into the compact host pool
-    std::unique_ptr<uint8_t[]> ram_pool; // pageable fallback
+    std::unique_ptr<uint8_t[]> ram_pool; // pageable fallback (or backing for registered_ram_base)
     uint8_t* pinned_ram = nullptr;
+    uint8_t* registered_ram_base = nullptr;
+    std::vector<std::pair<uintptr_t, uintptr_t>> registered_ram_ranges;
     uint8_t* exchange = nullptr; // two pinned expert blobs, reused after the copy stream completes
     uint64_t exchanges = 0;
     cudaStream_t plane_streams[2]{};
     cudaEvent_t planes_ready{};
+
+    static bool direct_swap_enabled() {
+        static const bool on = [] {
+            const char* v = std::getenv("STRATA_HY4_FLASH_DIRECT_SWAP");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on;
+    }
+
+    uint8_t* direct_ram_base() const { return pinned_ram ? pinned_ram : registered_ram_base; }
+
+    size_t ram_copy_span(const void* host_ptr, size_t bytes) const {
+        if (registered_ram_ranges.empty()) return bytes;
+        const auto addr = reinterpret_cast<uintptr_t>(host_ptr);
+        const auto it = std::upper_bound(registered_ram_ranges.begin(), registered_ram_ranges.end(),
+            addr, [](uintptr_t p, const auto& range) { return p < range.second; });
+        if (it == registered_ram_ranges.end()) return bytes;
+        const auto boundary = addr < it->first ? it->first : it->second;
+        return std::min<size_t>(bytes, boundary - addr);
+    }
+
+    cudaError_t copy_ram_async(void* dst, const void* src, size_t bytes, cudaMemcpyKind kind, cudaStream_t s) const {
+        if (registered_ram_ranges.empty()) return cudaMemcpyAsync(dst, src, bytes, kind, s);
+        auto* to = static_cast<char*>(dst);
+        const auto* from = static_cast<const char*>(src);
+        while (bytes) {
+            const void* host_ptr = (kind == cudaMemcpyHostToDevice) ? static_cast<const void*>(from) : static_cast<const void*>(to);
+            const size_t n = ram_copy_span(host_ptr, bytes);
+            const auto rc = cudaMemcpyAsync(to, from, n, kind, s);
+            if (rc != cudaSuccess) return rc;
+            to += n; from += n; bytes -= n;
+        }
+        return cudaSuccess;
+    }
+
+    bool register_ram_pool(size_t total) {
+#ifndef _WIN32
+        const long page = ::sysconf(_SC_PAGESIZE);
+        if (page <= 0 || total == 0) return false;
+        const size_t pmask = static_cast<size_t>(page - 1);
+        if ((static_cast<size_t>(page) & pmask) != 0) return false;
+        const size_t aligned_total = (total + pmask) & ~pmask;
+        if (aligned_total < total || aligned_total > std::numeric_limits<size_t>::max() - static_cast<size_t>(page))
+            return false;
+        ram_pool.reset(new uint8_t[aligned_total + static_cast<size_t>(page)]);
+        const uintptr_t base = (reinterpret_cast<uintptr_t>(ram_pool.get()) + pmask) & ~static_cast<uintptr_t>(pmask);
+        constexpr size_t kChunk = 32u << 20;
+        std::vector<std::pair<uintptr_t, uintptr_t>> done;
+        for (size_t off = 0; off < aligned_total; ) {
+            const size_t n = std::min(kChunk, aligned_total - off);
+            const auto st = cudaHostRegister(reinterpret_cast<void*>(base + off), n, cudaHostRegisterPortable);
+            if (st != cudaSuccess) {
+                std::fprintf(stderr, "HY4_FLASH_DIRECT_SWAP chunk register failed: %s (registered %zu chunks)\n",
+                             cudaGetErrorString(st), done.size());
+                (void) cudaGetLastError();
+                for (const auto& r : done) (void) cudaHostUnregister(reinterpret_cast<void*>(r.first));
+                (void) cudaGetLastError();
+                ram_pool.reset();
+                return false;
+            }
+            done.emplace_back(base + off, base + off + n);
+            off += n;
+        }
+        registered_ram_ranges = std::move(done);
+        registered_ram_base = reinterpret_cast<uint8_t*>(base);
+        return true;
+#else
+        (void) total;
+        return false;
+#endif
+    }
 
     uint8_t* ram_plane(int key, int role) const {
         const uint64_t offset = ram_offset[key];
@@ -722,7 +795,8 @@ struct ExpertSlices {
         const auto& layout = pools[pool_of[key / n_expert]];
         size_t plane = 0;
         for (int r = 0; r < role; ++r) plane += layout.stride_r[r];
-        return (pinned_ram ? pinned_ram : ram_pool.get()) + offset + plane;
+        uint8_t* base = direct_ram_base();
+        return (base ? base : ram_pool.get()) + offset + plane;
     }
 
     bool read_plane(const Gguf& file, int key, int role, uint64_t offset, void* dst, size_t bytes) const {
@@ -748,6 +822,8 @@ struct ExpertSlices {
         auto& q = pools[pool_of[layer]];
         size_t spare = q.ram_spare;
         const auto absent = core::detail::kNoCacheComplement;
+        uint8_t* const ram = direct_ram_base();
+        if (!ram) return false;
         // Each expert plane owns disjoint RAM and VRAM bytes. Keep each plane's
         // eviction/upload chain ordered, but let the PCIe copy engines overlap
         // opposite directions on different planes, without adding a host slot.
@@ -768,10 +844,10 @@ struct ExpertSlices {
             for (int r = 0; r < 3; ++r) {
                 cudaStream_t dma = overlap && r ? plane_streams[r-1] : copy;
                 auto* gpu = static_cast<uint8_t*>(tier.p) + q.plane[r] + size_t(m.slot) * q.stride_r[r];
-                const void* src = pinned_ram + incoming + plane;
-                if (swap && cudaMemcpyAsync(pinned_ram + spare + plane, gpu, q.stride_r[r],
-                                            cudaMemcpyDeviceToHost, dma) != cudaSuccess) return false;
-                if (cudaMemcpyAsync(gpu, src, sizes[r], cudaMemcpyHostToDevice, dma) != cudaSuccess)
+                const void* src = ram + incoming + plane;
+                if (swap && copy_ram_async(ram + spare + plane, gpu, q.stride_r[r],
+                                           cudaMemcpyDeviceToHost, dma) != cudaSuccess) return false;
+                if (copy_ram_async(gpu, src, sizes[r], cudaMemcpyHostToDevice, dma) != cudaSuccess)
                     return false;
                 plane += q.stride_r[r];
             }
@@ -799,7 +875,7 @@ struct ExpertSlices {
     // owner map is published by the caller only after the copy stream has completed.
     bool transfer_exclusive(int layer,
                             const size_t sizes[3], const std::vector<Miss>& missing) {
-        if (pinned_ram) return transfer_pinned_group(layer, sizes, missing);
+        if (direct_ram_base()) return transfer_pinned_group(layer, sizes, missing);
         const auto& q = pools[pool_of[layer]];
         for (const Miss& m : missing) {
             const int key = layer * n_expert + m.expert;
@@ -1845,6 +1921,10 @@ struct ExpertSlices {
         }
         if (planes_ready) cudaEventDestroy(planes_ready);
         if (pinned_ram) cudaFreeHost(pinned_ram);
+        for (const auto& range : registered_ram_ranges)
+            (void) cudaHostUnregister(reinterpret_cast<void*>(range.first));
+        registered_ram_ranges.clear();
+        registered_ram_base = nullptr;
         if (exchange) {
             cudaFreeHost(exchange);
             std::fprintf(stderr, "HY4_FLASH_RESIDENT swaps=%llu\n", (unsigned long long)exchanges);
@@ -2255,10 +2335,12 @@ struct ExpertSlices {
                 base[r] + (uint64_t) want[(std::size_t) i] * stride[r], stride[r]));
             direct = direct && sources[(std::size_t) r * n + i] != nullptr;
         }
-        if (exclusive && std::any_of(want.begin(), want.end(), [&](int e) {
+        if (exclusive && ((direct_swap_enabled() && direct_ram_base() != nullptr) ||
+            std::any_of(want.begin(), want.end(), [&](int e) {
                 return slot_of[block_id * n_expert + e] >= 0;
-            })) {
+            }))) {
             const auto& q = pools[pool_of[block_id]];
+            const bool direct_ram = direct_ram_base() != nullptr;
             for (int r = 0; r < 3; ++r) for (int i = 0; i < n; ++i) {
                 const int key = block_id * n_expert + want[i];
                 const int slot = slot_of[key];
@@ -2268,15 +2350,18 @@ struct ExpertSlices {
                 } else {
                     src = ram_plane(key, r);
                     if (!src) { err = "prefill ring: missing RAM expert"; return false; }
-                    if (!pinned_ram) {
+                    if (!direct_ram) {
                         auto* stage = static_cast<char*>(pring.pin[r]) + size_t(i) * pring.stride_r[r];
                         std::memcpy(stage, src, stride[r]);
                         src = stage;
                     }
                 }
                 auto* dst = static_cast<char*>(pring.dev) + pring.plane[r] + size_t(i) * pring.stride_r[r];
-                if (cudaMemcpyAsync(dst, src, stride[r], slot >= 0 ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice,
-                                    copy) != cudaSuccess) {
+                const cudaError_t rc = (slot >= 0)
+                    ? cudaMemcpyAsync(dst, src, stride[r], cudaMemcpyDeviceToDevice, copy)
+                    : (direct_ram ? copy_ram_async(dst, src, stride[r], cudaMemcpyHostToDevice, copy)
+                                  : cudaMemcpyAsync(dst, src, stride[r], cudaMemcpyHostToDevice, copy));
+                if (rc != cudaSuccess) {
                     err = "prefill ring: resident expert copy failed"; return false;
                 }
             }
@@ -3597,7 +3682,20 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
                 total += s.pools[i].slot_bytes;
             }
             const auto status = cudaHostAlloc((void**)&s.pinned_ram, total, strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault));
-            if (status == cudaSuccess) {
+            if (status != cudaSuccess) {
+                std::fprintf(stderr, "HY4_FLASH_RESIDENT host pin failed: %s; trying %s\n",
+                             cudaGetErrorString(status),
+                             ExpertSlices::direct_swap_enabled() ? "chunked cudaHostRegister" : "pageable pool");
+                cudaGetLastError();
+                if (ExpertSlices::direct_swap_enabled() && s.register_ram_pool(total)) {
+                    std::fprintf(stderr, "HY4_FLASH_RESIDENT transport=direct-registered chunks=%zu bytes=%zu spare_bytes=%zu\n",
+                                 s.registered_ram_ranges.size(), total, total - ram_bytes);
+                }
+            } else {
+                std::fprintf(stderr, "HY4_FLASH_RESIDENT transport=direct pinned_bytes=%zu spare_bytes=%zu\n",
+                             total, total - ram_bytes);
+            }
+            if (s.direct_ram_base() != nullptr) {
                 const bool overlap = [] {
                     if (const char* v3 = std::getenv("STRATA_HY4_FLASH_3STREAM_DMA"))
                         return std::atoi(v3) != 0;
@@ -3621,15 +3719,9 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
                     }
                     std::fprintf(stderr,"HY4_FLASH_RESIDENT exchange_plane_streams=3\n");
                 }
-                std::fprintf(stderr, "HY4_FLASH_RESIDENT transport=direct pinned_bytes=%zu spare_bytes=%zu\n",
-                             total, total - ram_bytes);
-            } else {
-                std::fprintf(stderr, "HY4_FLASH_RESIDENT host pin failed: %s; using pageable pool\n",
-                             cudaGetErrorString(status));
-                cudaGetLastError();
             }
         }
-        if (!s.pinned_ram) {
+        if (!s.direct_ram_base()) {
             s.ram_pool.reset(new uint8_t[ram_bytes]);
             std::fprintf(stderr, "HY4_FLASH_RESIDENT transport=staged pageable_bytes=%zu\n", ram_bytes);
         }
@@ -3677,8 +3769,8 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
         return false;
     }
     std::fprintf(stderr, "HY4_FLASH_EXPERT_HOST mode=resident pool_bytes=%zu spare_bytes=%zu\n",
-                 ram_bytes + (s.pinned_ram ? spare_bytes : 0),
-                 s.pinned_ram ? spare_bytes : 0);
+                 ram_bytes + (s.direct_ram_base() ? spare_bytes : 0),
+                 s.direct_ram_base() ? spare_bytes : 0);
     std::fprintf(stderr, "HY4_FLASH_RESIDENT gpu_slots=%d gpu_bytes=%zu ram_experts=%d ram_bytes=%zu "
                          "file_experts=0 exchange_bytes=%zu\n", gpu_count_total, s.tier_capacity,
                          ram_count, ram_bytes, 2*s.slot_bytes);
@@ -5589,12 +5681,20 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                             if(slot<0 ? next>=0 : (next!=slot+run || pool.stride_r[r]!=per[r]))break;++run;}
                         if (slices.exclusive && slot < 0) {
                             auto* dst = static_cast<char*>(lm.weights.p) + off[r] + size_t(e)*per[r];
+                            const bool direct_ram = ExpertSlices::direct_swap_enabled() && slices.direct_ram_base() != nullptr;
                             for (int j = e; j < e + run; ++j) {
-                                const uint64_t from = gg.data_start() + ts[r]->offset + size_t(j)*per[r];
-                                if (!slices.read_plane(gg, il*n_expert+j, r, from, slices.exchange, per[r]) ||
-                                    cudaMemcpyAsync(dst, slices.exchange, per[r], cudaMemcpyHostToDevice, stream) != cudaSuccess ||
-                                    cudaStreamSynchronize(stream) != cudaSuccess) {
-                                    err = "layer-major: resident expert staging failed"; return false;
+                                if (direct_ram) {
+                                    const uint8_t* src = slices.ram_plane(il*n_expert+j, r);
+                                    if (!src || slices.copy_ram_async(dst, src, per[r], cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                                        err = "layer-major: direct resident expert DMA failed"; return false;
+                                    }
+                                } else {
+                                    const uint64_t from = gg.data_start() + ts[r]->offset + size_t(j)*per[r];
+                                    if (!slices.read_plane(gg, il*n_expert+j, r, from, slices.exchange, per[r]) ||
+                                        cudaMemcpyAsync(dst, slices.exchange, per[r], cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+                                        cudaStreamSynchronize(stream) != cudaSuccess) {
+                                        err = "layer-major: resident expert staging failed"; return false;
+                                    }
                                 }
                                 dst += per[r];
                             }
