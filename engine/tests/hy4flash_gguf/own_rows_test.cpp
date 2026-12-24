@@ -493,9 +493,9 @@ static void row_checks(const rows::Kernels& K, const char* name, Stats& st) {
                 std::vector<std::vector<float>> got(kNt, std::vector<float>(kRows)), want(kNt, std::vector<float>(kRows));
                 std::vector<float*> gp(kNt), wp(kNt);
                 for (int t = 0; t < kNt; ++t) { gp[t] = got[t].data(); wp[t] = want[t].data(); }
-                const rows::DotRowsFn fn_k = K.for_type(type);
-                const rows::DotRowsFn fn_s = S.for_type(type);
-                check(fn_k != nullptr && fn_s != nullptr, "tier %s: for_type(%d) is non-null", name, type);
+                const rows::DotRowsFn fn_k = K.for_type_tier(type);
+                const rows::DotRowsFn fn_s = S.for_type_tier(type);
+                check(fn_k != nullptr && fn_s != nullptr, "tier %s: for_type_tier(%d) is non-null", name, type);
                 if (!fn_k || !fn_s) continue;
                 fn_k(w.data(), rb, k, ap.data(), kNt, 0, kRows, gp.data());
                 fn_s(w.data(), rb, k, ap.data(), kNt, 0, kRows, wp.data());
@@ -545,6 +545,13 @@ static void row_checks(const rows::Kernels& K, const char* name, Stats& st) {
     check(K.for_type(rows::kTypeIQ4_NL) == nullptr, "tier %s: for_type(IQ4_NL=20) returns nullptr", name);
     check(K.for_type(1) == nullptr, "tier %s: for_type(F16=1) returns nullptr", name);
     check(K.for_type(-1) == nullptr, "tier %s: for_type(-1) returns nullptr", name);
+    check(K.for_type_tier(rows::kTypeIQ4_NL) == nullptr, "tier %s: for_type_tier(IQ4_NL=20) returns nullptr", name);
+    // Opt-in gating check: without STRATA_HY4_FLASH_CPU_IQ_SIMD=1, for_type on PR #11407 formats dispatches to scalar.
+    const bool simd_on = rows::iq_simd_enabled();
+    for (const int t : {rows::kTypeIQ2_S, rows::kTypeIQ3_S, rows::kTypeIQ4_XS, rows::kTypeQ5_K, rows::kTypeMXFP4, rows::kTypeNVFP4}) {
+        const rows::DotRowsFn want_fn = (K.tier == rows::Tier::Scalar || simd_on) ? K.for_type_tier(t) : S.for_type_tier(t);
+        check(K.for_type(t) == want_fn, "tier %s: for_type(%d) matches opt-in IQ_SIMD=%d policy", name, t, simd_on ? 1 : 0);
+    }
 }
 
 static void golden_rows(const rows::Kernels& K, const char* name, Stats& st) {

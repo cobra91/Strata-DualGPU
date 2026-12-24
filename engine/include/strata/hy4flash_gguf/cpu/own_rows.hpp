@@ -75,27 +75,38 @@ struct Kernels {
     const char* name;
     QuantFn quant;
     DotRowsFn q4k, q6k, q8_0;
-    /// Returns the row-dot kernel for `type`, or nullptr if `type` is not supported (for example IQ4_NL = 20).
-    DotRowsFn for_type(int type) const {
+    DotRowsFn q2k, q3k, q5k;
+    DotRowsFn iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s, iq4_xs;
+    DotRowsFn mxfp4, nvfp4;
+
+    /// Direct lookup of this tier's row-dot kernel for `type`, or nullptr if `type` is unsupported (e.g. IQ4_NL = 20).
+    DotRowsFn for_type_tier(int type) const noexcept {
         switch (type) {
             case kTypeQ8_0:    return q8_0;
-            case kTypeQ2_K:    return q2_k_rows_fn();
-            case kTypeQ3_K:    return q3_k_rows_fn();
+            case kTypeQ2_K:    return q2k;
+            case kTypeQ3_K:    return q3k;
             case kTypeQ4_K:    return q4k;
-            case kTypeQ5_K:    return q5_k_rows_fn();
+            case kTypeQ5_K:    return q5k;
             case kTypeQ6_K:    return q6k;
-            case kTypeIQ2_XXS: return iq2_xxs_rows_fn();
-            case kTypeIQ2_XS:  return iq2_xs_rows_fn();
-            case kTypeIQ2_S:   return iq2_s_rows_fn();
-            case kTypeIQ3_XXS: return iq3_xxs_rows_fn();
-            case kTypeIQ3_S:   return iq3_s_rows_fn();
-            case kTypeIQ4_XS:  return iq4_xs_rows_fn();
-            case kTypeMXFP4:   return mxfp4_rows_fn();
-            case kTypeNVFP4:   return nvfp4_rows_fn();
+            case kTypeIQ2_XXS: return iq2_xxs;
+            case kTypeIQ2_XS:  return iq2_xs;
+            case kTypeIQ2_S:   return iq2_s;
+            case kTypeIQ3_XXS: return iq3_xxs;
+            case kTypeIQ3_S:   return iq3_s;
+            case kTypeIQ4_XS:  return iq4_xs;
+            case kTypeMXFP4:   return mxfp4;
+            case kTypeNVFP4:   return nvfp4;
             default:           return nullptr;
         }
     }
+
+    /// Runtime dispatch: Q4_K, Q6_K and Q8_0 always use this tier; the 11 PR #11407 formats use this tier when
+    /// STRATA_HY4_FLASH_CPU_IQ_SIMD=1 (opt-in, default OFF -> scalar fallback). Returns nullptr for unsupported types.
+    DotRowsFn for_type(int type) const noexcept;
 };
+
+/// Whether opt-in x86 SIMD kernels for the 11 PR #11407 quant formats are enabled (`STRATA_HY4_FLASH_CPU_IQ_SIMD=1`).
+bool iq_simd_enabled() noexcept;
 
 /// Whether this CPU (and OS) can run the tier and this build contains it.
 bool available(Tier tier);

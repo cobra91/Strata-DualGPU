@@ -87,7 +87,8 @@ static int run_pair(int gt, int dt, int nt, bool bench_quant) {
     }
     std::vector<float> x(dim);
     for (int i = 0; i < dim; ++i) x[i] = std::sin(i * .051f) * 1.7f;
-    std::printf("expert %zu bytes (%s/%s, types %d/%d), %d token(s)\n", f.bytes, type_name(gt), type_name(dt), gt, dt, nt);
+    std::printf("expert %zu bytes (%s/%s, types %d/%d), %d token(s), STRATA_HY4_FLASH_CPU_IQ_SIMD=%d\n",
+                f.bytes, type_name(gt), type_name(dt), gt, dt, nt, rows::iq_simd_enabled() ? 1 : 0);
     for (rows::Tier tier : {rows::Tier::Scalar, rows::Tier::Avx2, rows::Tier::Vnni}) {
         if (!rows::available(tier)) continue;
         const rows::Kernels& K = rows::kernels(tier);
@@ -104,7 +105,7 @@ static int run_pair(int gt, int dt, int nt, bool bench_quant) {
                 const size_t rb = mtx == 2 ? f.d_row : f.gu_row;
                 const long k = mtx == 2 ? ff : dim;
                 const size_t off = mtx == 0 ? 0 : mtx == 1 ? f.up_off : f.down_off;
-                const rows::DotRowsFn fn = K.for_type(type);
+                const rows::DotRowsFn fn = K.for_type_tier(type);
                 std::vector<double> t;
                 for (int it = 0; it < 200; ++it) {
                     const std::uint8_t* w = blobs[cold ? it % nexp : 0].data() + off;

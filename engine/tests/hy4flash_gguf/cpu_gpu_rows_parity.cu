@@ -218,8 +218,8 @@ void test_rows(cudaStream_t st) {
                     const auto gy = dy.get();
                     for (rows::Tier tier : tiers) {
                         const rows::Kernels& k = rows::kernels(tier);
-                        const rows::DotRowsFn fn = k.for_type(c.type);
-                        CHECK(fn != nullptr, "type %d tier %s: for_type returned nullptr", c.type, k.name);
+                        const rows::DotRowsFn fn = k.for_type_tier(c.type);
+                        CHECK(fn != nullptr, "type %d tier %s: for_type_tier returned nullptr", c.type, k.name);
                         if (!fn) continue;
                         std::vector<std::vector<own::ActBlock>> act(ncols, std::vector<own::ActBlock>(c.K / 32));
                         std::vector<const void*> ap(ncols);

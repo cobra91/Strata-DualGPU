@@ -761,7 +761,14 @@ void nvfp4_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, co
     }
 }
 
-const Kernels g_scalar = {Tier::Scalar, "scalar", quant_scalar, q4k_rows_scalar, q6k_rows_scalar, q8_0_rows_scalar};
+const Kernels g_scalar = {
+    Tier::Scalar, "scalar", quant_scalar,
+    q4k_rows_scalar, q6k_rows_scalar, q8_0_rows_scalar,
+    q2_k_rows_scalar, q3_k_rows_scalar, q5_k_rows_scalar,
+    iq2_xxs_rows_scalar, iq2_xs_rows_scalar, iq2_s_rows_scalar,
+    iq3_xxs_rows_scalar, iq3_s_rows_scalar, iq4_xs_rows_scalar,
+    mxfp4_rows_scalar, nvfp4_rows_scalar,
+};
 
 #if defined(STRATA_OWN_ROWS_X86)
 struct CpuFeatures {
@@ -842,6 +849,36 @@ DotRowsFn q3_k_rows_fn() { return q3_k_rows_scalar; }
 DotRowsFn q5_k_rows_fn() { return q5_k_rows_scalar; }
 DotRowsFn mxfp4_rows_fn() { return mxfp4_rows_scalar; }
 DotRowsFn nvfp4_rows_fn() { return nvfp4_rows_scalar; }
+
+bool iq_simd_enabled() noexcept {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_HY4_FLASH_CPU_IQ_SIMD");
+        return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
+    }();
+    return on;
+}
+
+DotRowsFn Kernels::for_type(int type) const noexcept {
+    switch (type) {
+        case kTypeQ8_0: return q8_0;
+        case kTypeQ4_K: return q4k;
+        case kTypeQ6_K: return q6k;
+        case kTypeQ2_K:
+        case kTypeQ3_K:
+        case kTypeQ5_K:
+        case kTypeIQ2_XXS:
+        case kTypeIQ2_XS:
+        case kTypeIQ2_S:
+        case kTypeIQ3_XXS:
+        case kTypeIQ3_S:
+        case kTypeIQ4_XS:
+        case kTypeMXFP4:
+        case kTypeNVFP4:
+            return (tier == Tier::Scalar || iq_simd_enabled()) ? for_type_tier(type) : g_scalar.for_type_tier(type);
+        default:
+            return nullptr;
+    }
+}
 
 bool available(Tier tier) {
     if (tier == Tier::Scalar) return true;
