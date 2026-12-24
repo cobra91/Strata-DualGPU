@@ -19,8 +19,13 @@
 
 namespace strata::hy4_flash::pgemm {
 
-/// GGUF type ids handled: F32 0, F16 1, Q8_0 8, Q4_K 12, Q6_K 14, BF16 30.
+/// GGUF type ids handled: F32 0, F16 1, Q8_0 8, Q4_K 12, Q6_K 14, BF16 30 always, plus
+/// Q2_K 10, Q3_K 11, Q5_K 13, IQ2_XXS 16, IQ2_XS 17, IQ3_XXS 18, IQ3_S 21, IQ2_S 22, IQ4_XS 23,
+/// MXFP4 39, NVFP4 40 when STRATA_HY4_FLASH_PGEMM_DENSE_IQ=1 (opt-in, default off).
 bool dequant_supported(int type);
+
+/// Test hook: -1 = read STRATA_HY4_FLASH_PGEMM_DENSE_IQ, 0 = force off, 1 = force on.
+void test_force_dense_iq(int mode);
 
 /// Rows [row0, row0 + rows) of the [*, cols] matrix `w` (type as above; `w` points at row 0) as float32, row-major [rows][cols].
 /// Returns false (and launches nothing) for an unsupported type or a `cols` that is not a whole number of blocks.

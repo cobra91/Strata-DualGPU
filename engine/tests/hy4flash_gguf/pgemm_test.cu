@@ -26,6 +26,8 @@
 #include "pgemm/dense_gemm.hpp"
 #include "pgemm/prompt_gemm.hpp"
 #include "pgemm_ref.hpp"
+#define GGML_COMMON_IMPL_CPP
+#include "strata/quant/strata-quant-common.h"
 
 namespace P = strata::hy4_flash::pgemm;
 namespace own = strata::hy4_flash::own;
@@ -50,7 +52,285 @@ static void check(bool ok, const std::string& what) {
     if (!ok) ++g_fail;
 }
 
-static const char* tname(int t) { return t == 8 ? "Q8_0" : (t == 12 ? "Q4_K" : "Q6_K"); }
+static const char* tname(int t) {
+    switch (t) {
+        case 8:  return "Q8_0";
+        case 10: return "Q2_K";
+        case 11: return "Q3_K";
+        case 12: return "Q4_K";
+        case 13: return "Q5_K";
+        case 14: return "Q6_K";
+        case 16: return "IQ2_XXS";
+        case 17: return "IQ2_XS";
+        case 18: return "IQ3_XXS";
+        case 21: return "IQ3_S";
+        case 22: return "IQ2_S";
+        case 23: return "IQ4_XS";
+        case 39: return "MXFP4";
+        case 40: return "NVFP4";
+        default: return "?";
+    }
+}
+
+namespace pgext {
+
+constexpr int kIqTypes[11] = {10, 11, 13, 16, 17, 18, 21, 22, 23, 39, 40};
+
+inline int block_elems(int t) {
+    return (t == 8 || t == 39) ? 32 : (t == 40 ? 64 : 256);
+}
+
+inline int block_bytes(int t) {
+    switch (t) {
+        case 8:  return 34;
+        case 10: return 84;
+        case 11: return 110;
+        case 12: return 144;
+        case 13: return 176;
+        case 14: return 210;
+        case 16: return 66;
+        case 17: return 74;
+        case 18: return 98;
+        case 21: return 110;
+        case 22: return 82;
+        case 23: return 136;
+        case 39: return 17;
+        case 40: return 36;
+        default: return 0;
+    }
+}
+
+inline size_t row_bytes(int t, int64_t k) {
+    return static_cast<size_t>(k / block_elems(t)) * static_cast<size_t>(block_bytes(t));
+}
+
+inline uint32_t rd32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+inline double ue4m3_half_d(uint8_t raw) {
+    const int e = (raw >> 3) & 15, m = raw & 7;
+    if (e == 0) return 0.5 * std::ldexp(static_cast<double>(m), -9);
+    if (e == 15 && m == 7) return 0.0;
+    return 0.5 * std::ldexp(1.0 + static_cast<double>(m) / 8.0, e - 7);
+}
+
+inline void dequant_block(int type, const uint8_t* b, double* y) {
+    if (type == 8 || type == 12 || type == 14) {
+        pgref::dequant_block(type, b, y);
+        return;
+    }
+    if (type == 10) {
+        const double d = pgref::half_to_double(pgref::rd16(b + 80));
+        const double dmin = pgref::half_to_double(pgref::rd16(b + 82));
+        for (int ib = 0; ib < 8; ++ib) {
+            const int n128 = ib >> 2, sub = ib & 3;
+            const uint8_t* q = b + 16 + 32 * n128;
+            const int sc0 = b[2 * ib] & 15, m0 = b[2 * ib] >> 4;
+            const int sc1 = b[2 * ib + 1] & 15, m1 = b[2 * ib + 1] >> 4;
+            for (int l = 0; l < 16; ++l) {
+                y[32 * ib + l] = d * sc0 * ((q[l] >> (2 * sub)) & 3) - dmin * m0;
+                y[32 * ib + 16 + l] = d * sc1 * ((q[l + 16] >> (2 * sub)) & 3) - dmin * m1;
+            }
+        }
+    } else if (type == 11) {
+        const double d = pgref::half_to_double(pgref::rd16(b + 108));
+        const uint8_t* sc = b + 96;
+        for (int s16 = 0; s16 < 16; ++s16) {
+            const int ib = s16 >> 1, hh = s16 & 1, n128 = ib >> 2, sub = ib & 3;
+            const int lo = s16 < 8 ? (sc[s16] & 15) : (sc[s16 - 8] >> 4);
+            const int hi = (sc[8 + (s16 & 3)] >> (2 * (s16 >> 2))) & 3;
+            const int sv = (lo | (hi << 4)) - 32;
+            const uint8_t mask = static_cast<uint8_t>(1u << ib);
+            const uint8_t* q = b + 32 + 32 * n128 + 16 * hh;
+            const uint8_t* hm = b + 16 * hh;
+            for (int i = 0; i < 16; ++i) {
+                const int w = ((q[i] >> (2 * sub)) & 3) - ((hm[i] & mask) ? 0 : 4);
+                y[16 * s16 + i] = d * sv * w;
+            }
+        }
+    } else if (type == 13) {
+        const double d = pgref::half_to_double(pgref::rd16(b));
+        const double dmin = pgref::half_to_double(pgref::rd16(b + 2));
+        for (int j = 0; j < 8; ++j) {
+            int s, m;
+            pgref::q4k_scales(b, j, s, m);
+            const int g = j >> 1, h = j & 1;
+            const uint8_t hm = static_cast<uint8_t>(1u << j);
+            const uint8_t* qs = b + 48 + 32 * g;
+            for (int l = 0; l < 32; ++l) {
+                const int q = (h == 0 ? (qs[l] & 15) : (qs[l] >> 4)) + ((b[16 + l] & hm) ? 16 : 0);
+                y[32 * j + l] = d * s * q - dmin * m;
+            }
+        }
+    } else if (type == 16) {
+        const double d = pgref::half_to_double(pgref::rd16(b));
+        for (int ib = 0; ib < 8; ++ib) {
+            const uint32_t aux0 = rd32(b + 2 + 8 * ib), aux1 = rd32(b + 6 + 8 * ib);
+            const double db = d * (0.5 + static_cast<double>(aux1 >> 28)) * 0.25;
+            for (int l = 0; l < 4; ++l) {
+                const uint64_t g64 = iq2xxs_grid[(aux0 >> (8 * l)) & 255u];
+                const uint8_t sn = ksigns_iq2xs[(aux1 >> (7 * l)) & 127u];
+                for (int j = 0; j < 8; ++j) {
+                    const double mag = static_cast<double>((g64 >> (8 * j)) & 255u);
+                    y[32 * ib + 8 * l + j] = db * ((sn & (1u << j)) ? -mag : mag);
+                }
+            }
+        }
+    } else if (type == 17) {
+        const double d = pgref::half_to_double(pgref::rd16(b));
+        for (int ib = 0; ib < 8; ++ib) {
+            const double db0 = d * (0.5 + static_cast<double>(b[66 + ib] & 15)) * 0.25;
+            const double db1 = d * (0.5 + static_cast<double>(b[66 + ib] >> 4)) * 0.25;
+            for (int l = 0; l < 4; ++l) {
+                const uint16_t q16 = pgref::rd16(b + 2 + 8 * ib + 2 * l);
+                const uint64_t g64 = iq2xs_grid[q16 & 511u];
+                const uint8_t sn = ksigns_iq2xs[q16 >> 9];
+                const double db = l < 2 ? db0 : db1;
+                for (int j = 0; j < 8; ++j) {
+                    const double mag = static_cast<double>((g64 >> (8 * j)) & 255u);
+                    y[32 * ib + 8 * l + j] = db * ((sn & (1u << j)) ? -mag : mag);
+                }
+            }
+        }
+    } else if (type == 18) {
+        const double d = pgref::half_to_double(pgref::rd16(b));
+        for (int ib = 0; ib < 8; ++ib) {
+            const uint32_t aux32 = rd32(b + 66 + 4 * ib);
+            const double db = d * (0.5 + static_cast<double>(aux32 >> 28)) * 0.5;
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t g0 = iq3xxs_grid[b[2 + 8 * ib + 2 * l]];
+                const uint32_t g1 = iq3xxs_grid[b[2 + 8 * ib + 2 * l + 1]];
+                const uint8_t sn = ksigns_iq2xs[(aux32 >> (7 * l)) & 127u];
+                for (int j = 0; j < 4; ++j) {
+                    const double m0 = static_cast<double>((g0 >> (8 * j)) & 255u);
+                    const double m1 = static_cast<double>((g1 >> (8 * j)) & 255u);
+                    y[32 * ib + 8 * l + j] = db * ((sn & (1u << j)) ? -m0 : m0);
+                    y[32 * ib + 8 * l + 4 + j] = db * ((sn & (1u << (4 + j))) ? -m1 : m1);
+                }
+            }
+        }
+    } else if (type == 21) {
+        const double d = pgref::half_to_double(pgref::rd16(b));
+        for (int ib = 0; ib < 8; ++ib) {
+            const int sc = (ib & 1) ? (b[106 + (ib >> 1)] >> 4) : (b[106 + (ib >> 1)] & 15);
+            const double db = d * (1.0 + 2.0 * sc);
+            const uint32_t qhb = b[66 + ib];
+            for (int l = 0; l < 4; ++l) {
+                const int i0 = static_cast<int>(b[2 + 8 * ib + 2 * l]) | static_cast<int>((qhb << (8 - 2 * l)) & 0x100u);
+                const int i1 = static_cast<int>(b[2 + 8 * ib + 2 * l + 1]) | static_cast<int>((qhb << (7 - 2 * l)) & 0x100u);
+                const uint32_t g0 = iq3s_grid[i0], g1 = iq3s_grid[i1];
+                const uint8_t sn = b[74 + 4 * ib + l];
+                for (int j = 0; j < 4; ++j) {
+                    const double m0 = static_cast<double>((g0 >> (8 * j)) & 255u);
+                    const double m1 = static_cast<double>((g1 >> (8 * j)) & 255u);
+                    y[32 * ib + 8 * l + j] = db * ((sn & (1u << j)) ? -m0 : m0);
+                    y[32 * ib + 8 * l + 4 + j] = db * ((sn & (1u << (4 + j))) ? -m1 : m1);
+                }
+            }
+        }
+    } else if (type == 22) {
+        const double d = pgref::half_to_double(pgref::rd16(b));
+        for (int ib = 0; ib < 8; ++ib) {
+            const double db0 = d * (0.5 + static_cast<double>(b[74 + ib] & 15)) * 0.25;
+            const double db1 = d * (0.5 + static_cast<double>(b[74 + ib] >> 4)) * 0.25;
+            const uint32_t qhb = b[66 + ib];
+            for (int l = 0; l < 4; ++l) {
+                const int idx = static_cast<int>(b[2 + 4 * ib + l]) | static_cast<int>((qhb << (8 - 2 * l)) & 0x300u);
+                const uint64_t g64 = iq2s_grid[idx];
+                const uint8_t sn = b[34 + 4 * ib + l];
+                const double db = l < 2 ? db0 : db1;
+                for (int j = 0; j < 8; ++j) {
+                    const double mag = static_cast<double>((g64 >> (8 * j)) & 255u);
+                    y[32 * ib + 8 * l + j] = db * ((sn & (1u << j)) ? -mag : mag);
+                }
+            }
+        }
+    } else if (type == 23) {
+        const double d = pgref::half_to_double(pgref::rd16(b));
+        const uint16_t sh = pgref::rd16(b + 2);
+        for (int ib = 0; ib < 8; ++ib) {
+            const int ls = ((b[4 + (ib >> 1)] >> (4 * (ib & 1))) & 15) | (((sh >> (2 * ib)) & 3) << 4);
+            const double dl = d * static_cast<double>(ls - 32);
+            const uint8_t* q = b + 8 + 16 * ib;
+            for (int j = 0; j < 16; ++j) {
+                y[32 * ib + j] = dl * static_cast<double>(kvalues_iq4nl[q[j] & 15]);
+                y[32 * ib + 16 + j] = dl * static_cast<double>(kvalues_iq4nl[q[j] >> 4]);
+            }
+        }
+    } else if (type == 39) {
+        const double d = std::ldexp(0.5, static_cast<int>(b[0]) - 127);
+        for (int j = 0; j < 16; ++j) {
+            y[j] = d * static_cast<double>(kvalues_fp4[b[1 + j] & 15]);
+            y[16 + j] = d * static_cast<double>(kvalues_fp4[b[1 + j] >> 4]);
+        }
+    } else if (type == 40) {
+        for (int sub = 0; sub < 4; ++sub) {
+            const double d = ue4m3_half_d(b[sub]);
+            const uint8_t* q = b + 4 + 8 * sub;
+            for (int j = 0; j < 8; ++j) {
+                y[16 * sub + j] = d * static_cast<double>(kvalues_fp4[q[j] & 15]);
+                y[16 * sub + 8 + j] = d * static_cast<double>(kvalues_fp4[q[j] >> 4]);
+            }
+        }
+    }
+}
+
+inline void random_block(Rng& r, int type, uint8_t* b, int style) {
+    if (type == 8 || type == 12 || type == 14) {
+        pgref::random_block(r, type, b, style);
+        return;
+    }
+    const int nb = block_bytes(type);
+    for (int i = 0; i < nb; ++i) b[i] = static_cast<uint8_t>(r.u());
+    auto dval = [&](int which) -> uint16_t {
+        if (style == 2) return which == 0 ? static_cast<uint16_t>(r.range(1, 40)) : static_cast<uint16_t>(0x7bff);
+        return pgref::rand_half(r, -14, -6);
+    };
+    if (type == 10) {
+        pgref::wr16(b + 80, dval(0));
+        pgref::wr16(b + 82, dval(1));
+        if (style == 1) {
+            std::memset(b, 0xff, 16);
+            std::memset(b + 16, (r.u() & 1) ? 0xff : 0x00, 64);
+        }
+    } else if (type == 11) {
+        pgref::wr16(b + 108, dval(0));
+        if (style == 1) {
+            std::memset(b, (r.u() & 1) ? 0xff : 0x00, 32);
+            std::memset(b + 32, (r.u() & 1) ? 0xff : 0x00, 64);
+            std::memset(b + 96, (r.u() & 1) ? 0xff : 0x00, 12);
+        }
+    } else if (type == 13) {
+        pgref::wr16(b, dval(0));
+        pgref::wr16(b + 2, dval(1));
+        if (style == 1) {
+            std::memset(b + 4, 0xff, 12);
+            std::memset(b + 16, (r.u() & 1) ? 0xff : 0x00, 32);
+            std::memset(b + 48, (r.u() & 1) ? 0xff : 0x00, 128);
+        }
+    } else if (type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 23) {
+        pgref::wr16(b, dval(0));
+    } else if (type == 39) {
+        static const uint8_t kEdgeE[6] = {0, 1, 2, 127, 254, 255};
+        b[0] = (style == 2) ? kEdgeE[r.u() % 6] : static_cast<uint8_t>(r.range(114, 124));
+    } else if (type == 40) {
+        static const uint8_t kEdgeU[6] = {0x00, 0x01, 0x07, 0x77, 0x7f, 0xff};
+        for (int s = 0; s < 4; ++s) {
+            b[s] = (style == 2) ? kEdgeU[r.u() % 6] : static_cast<uint8_t>((r.range(1, 7) << 3) | r.range(0, 7));
+        }
+    }
+}
+
+inline std::vector<uint8_t> random_matrix(Rng& r, int type, int64_t rows, int64_t K, int style = 0) {
+    std::vector<uint8_t> m(static_cast<size_t>(rows) * row_bytes(type, K));
+    const size_t nb = static_cast<size_t>(rows) * static_cast<size_t>(K / block_elems(type));
+    for (size_t i = 0; i < nb; ++i) random_block(r, type, m.data() + i * static_cast<size_t>(block_bytes(type)), style);
+    return m;
+}
+
+}  // namespace pgext
 
 // ------------------------------------------------------------------------------------------------ golden vectors
 
@@ -670,6 +950,64 @@ static void test_dequant() {
             cudaFree(dw); cudaFree(d32);
         }
     }
+    {   // opt-in STRATA_HY4_FLASH_PGEMM_DENSE_IQ=1: default OFF + all 11 PR #11407 types bit-exact vs float64 oracle
+        P::test_force_dense_iq(0);
+        bool off_ok = true;
+        for (int type : pgext::kIqTypes) off_ok = off_ok && !P::dequant_supported(type);
+        check(off_ok, "dense IQ dequantizers stay OFF when STRATA_HY4_FLASH_PGEMM_DENSE_IQ=0");
+
+        P::test_force_dense_iq(1);
+        Rng r(11407);
+        for (int type : pgext::kIqTypes) {
+            const int64_t K = type == 39 ? 96 : (type == 40 ? 192 : 512);
+            const int64_t rows = 18;
+            const size_t rb = pgext::row_bytes(type, K);
+            std::vector<uint8_t> m(static_cast<size_t>(rows) * rb);
+            for (int64_t j = 0; j < rows; ++j) {
+                std::vector<uint8_t> row = pgext::random_matrix(r, type, 1, K, static_cast<int>(j % 3));
+                std::memcpy(m.data() + static_cast<size_t>(j) * rb, row.data(), rb);
+            }
+            const size_t align_off = (type == 39) ? 1 : 2;
+            void* dw = nullptr;
+            float* d32 = nullptr;
+            uint16_t* d16 = nullptr;
+            CK(cudaMalloc(&dw, m.size() + align_off));
+            CK(cudaMemcpy(static_cast<uint8_t*>(dw) + align_off, m.data(), m.size(), cudaMemcpyHostToDevice));
+            const int64_t row0 = 2, nr = rows - 4;
+            CK(cudaMalloc(reinterpret_cast<void**>(&d32), static_cast<size_t>(nr * K) * 4));
+            CK(cudaMalloc(reinterpret_cast<void**>(&d16), static_cast<size_t>(nr * K) * 2));
+            const bool sup = P::dequant_supported(type);
+            const bool ok32 = P::dequant_f32(type, static_cast<uint8_t*>(dw) + align_off, row0, nr, K, d32, nullptr);
+            const bool ok16 = P::dequant_f16(type, static_cast<uint8_t*>(dw) + align_off, row0, nr, K, d16, nullptr);
+            CK(cudaDeviceSynchronize());
+            std::vector<float> h32(static_cast<size_t>(nr * K));
+            std::vector<uint16_t> h16(h32.size());
+            CK(cudaMemcpy(h32.data(), d32, h32.size() * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(h16.data(), d16, h16.size() * 2, cudaMemcpyDeviceToHost));
+            size_t bad32 = 0, bad16 = 0;
+            const int be = pgext::block_elems(type), bb = pgext::block_bytes(type);
+            for (int64_t j = 0; j < nr; ++j) {
+                for (int64_t kb = 0; kb < K / be; ++kb) {
+                    double y[256];
+                    pgext::dequant_block(type, m.data() + static_cast<size_t>(row0 + j) * rb + static_cast<size_t>(kb) * bb, y);
+                    for (int i = 0; i < be; ++i) {
+                        const float ef = to_f32(y[i]);
+                        const float g32 = h32[static_cast<size_t>(j * K + kb * be + i)];
+                        if (std::memcmp(&g32, &ef, 4) != 0 && !(g32 == 0 && ef == 0)) ++bad32;
+                        const uint16_t eh = pgref::float_to_half(ef);
+                        const uint16_t g16 = h16[static_cast<size_t>(j * K + kb * be + i)];
+                        if (g16 != eh && !((eh & 0x7fff) == 0 && (g16 & 0x7fff) == 0)) ++bad16;
+                    }
+                }
+            }
+            check(sup && ok32 && ok16 && bad32 == 0 && bad16 == 0,
+                  std::string("dense IQ dequant ") + tname(type) + " rows [2," + std::to_string(rows - 2) +
+                      ") K=" + std::to_string(K) + ": f32/f16 == oracle (" + std::to_string(bad32) + "/" +
+                      std::to_string(bad16) + " differ)");
+            cudaFree(dw); cudaFree(d32); cudaFree(d16);
+        }
+        P::test_force_dense_iq(-1);
+    }
 }
 
 /// Dense product through DenseGemm (own dequantise to fp16 + cuBLAS) against the float64 product of the fp16-ROUNDED inputs (weights
@@ -757,6 +1095,63 @@ static void test_dense_cublas() {
         cudaFree(dxh); cudaFree(scratch); cudaFree(ws); cudaFree(dy);
         free_data(d);
     }
+    // DenseGemm with all 11 PR #11407 quant formats (opt-in STRATA_HY4_FLASH_PGEMM_DENSE_IQ=1), including slabbing
+    P::test_force_dense_iq(1);
+    for (int type : pgext::kIqTypes) {
+        const int64_t rows = 256, K = (type == 39) ? 96 : (type == 40 ? 192 : 512);
+        const int T = 33;
+        const int64_t scratch_rows = 100;   // exercises multi-slab DenseGemm loop
+        Rng r(seed++);
+        const std::vector<uint8_t> W = pgext::random_matrix(r, type, rows, K, 0);
+        std::vector<float> X(static_cast<size_t>(T * K));
+        for (int64_t i = 0; i < T; ++i) gen_x(r, &X[static_cast<size_t>(i * K)], K, 0, i);
+        std::vector<uint16_t> xh(X.size());
+        for (size_t i = 0; i < xh.size(); ++i) xh[i] = pgref::float_to_half(X[i]);
+        const size_t align_off = (type == 39) ? 1 : 2;
+        uint8_t* dwbase = nullptr;
+        CK(cudaMalloc(reinterpret_cast<void**>(&dwbase), W.size() + align_off));
+        CK(cudaMemcpy(dwbase + align_off, W.data(), W.size(), cudaMemcpyHostToDevice));
+        uint16_t* dxh = dup(xh);
+        std::uint16_t* scratch = nullptr;
+        const int64_t selems = scratch_rows * K;
+        CK(cudaMalloc(reinterpret_cast<void**>(&scratch), static_cast<size_t>(selems) * 2));
+        void* ws = nullptr;
+        CK(cudaMalloc(&ws, 32u << 20));
+        float* dy = nullptr;
+        CK(cudaMalloc(reinterpret_cast<void**>(&dy), static_cast<size_t>(T * rows) * 4));
+        P::DenseGemm g;
+        std::string err;
+        const bool init = g.init_external(nullptr, scratch, selems, ws, 32u << 20, err);
+        const bool ran = init && g.native(dxh, type, dwbase + align_off, dy, T, rows, K);
+        CK(cudaDeviceSynchronize());
+        std::vector<float> y(static_cast<size_t>(T * rows));
+        CK(cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost));
+        const size_t rbytes = pgext::row_bytes(type, K);
+        const int be = pgext::block_elems(type), bb = pgext::block_bytes(type);
+        Rng rr(seed++);
+        double worst_bound = 0;
+        std::vector<double> yw(static_cast<size_t>(K));
+        for (int s = 0; s < 500; ++s) {
+            const int64_t t = rr.u() % static_cast<uint32_t>(T), j = rr.u() % static_cast<uint32_t>(rows);
+            const uint8_t* wrow = W.data() + static_cast<size_t>(j) * rbytes;
+            for (int64_t kb = 0; kb < K / be; ++kb) pgext::dequant_block(type, wrow + static_cast<size_t>(kb) * bb, &yw[static_cast<size_t>(kb * be)]);
+            double o = 0, mag = 0;
+            for (int64_t i = 0; i < K; ++i) {
+                const double wv = via_half(yw[static_cast<size_t>(i)]);
+                const double xv = pgref::half_to_double(xh[static_cast<size_t>(t * K + i)]);
+                o += wv * xv;
+                mag += std::fabs(wv * xv);
+            }
+            const double got = y[static_cast<size_t>(t * rows + j)];
+            worst_bound = std::max(worst_bound, std::fabs(got - o) / (mag + 1e-30));
+        }
+        char buf[256];
+        std::snprintf(buf, sizeof buf, "DenseGemm IQ %-7s rows=%-4lld K=%-4lld T=%-2d slab=%lld: vs fp16-rounded inputs %.2e",
+                      tname(type), static_cast<long long>(rows), static_cast<long long>(K), T, static_cast<long long>(scratch_rows), worst_bound);
+        check(ran && worst_bound <= 3e-5, buf);
+        cudaFree(dwbase); cudaFree(dxh); cudaFree(scratch); cudaFree(ws); cudaFree(dy);
+    }
+    P::test_force_dense_iq(-1);
 }
 
 // ------------------------------------------------------------------------------------------------ cases
