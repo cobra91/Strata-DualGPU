@@ -679,7 +679,6 @@ struct ExpertSlices {
     uint64_t peer_promotions = 0;
     std::atomic<uint64_t> peer_compute_experts{0};
     std::size_t tier_capacity = 0;
-    static constexpr int kMaxPools = 4;
     struct TierPool {
         std::size_t stride_r[3] = {0, 0, 0};   ///< bytes between one expert and the next, per role
         std::size_t plane[3] = {0, 0, 0};      ///< absolute byte offset of each role's plane in `tier`
@@ -693,7 +692,7 @@ struct ExpertSlices {
         int overflow = 0;    ///< rotating slots at the pool's end, for misses the pool cannot keep
         unsigned overflow_at = 0;
     };
-    TierPool pools[kMaxPools];
+    std::vector<TierPool> pools;
     int n_pools = 0;
     std::vector<int> pool_of;              ///< [n_block] -> pool index, -1 for a block with no experts
     std::vector<int> block_base;           ///< [n_block] -> this block's first POOL-LOCAL slot, -1 if none
@@ -1868,22 +1867,20 @@ struct ExpertSlices {
     void open_tier(std::size_t budget, int n_block, int experts, int k,
                    const std::vector<BlockSizes>& sizes, std::size_t reserve_bytes = 0, Buf reuse = {}) {
         n_expert = experts;
+        pools.clear();
+        n_pools = 0;
         pool_of.assign((std::size_t) (n_block > 0 ? n_block : 0), -1);
         block_base.assign((std::size_t) (n_block > 0 ? n_block : 0), -1);
         if (n_block <= 0 || experts <= 0 || k <= 0 || sizes.empty()) return;
         // Store gate, up and down separately so plane strides are whole quantization blocks.
         const auto round_up = [](std::size_t n, std::size_t m) { return m == 0 ? n : (n + m - 1) / m * m; };
-        // 144 covers Q4_K and 210 Q6_K; a size that is a whole number of neither rounds to the 5040 both
-        // divide, which is the old behaviour and still correct, only wasteful.
+        // Recognize exact block byte sizes across all supported quant formats so strides stay packed.
         const auto align_for = [&](std::size_t bytes) -> std::size_t {
-            if (bytes % 144 == 0) return 144;
-            if (bytes % 210 == 0) return 210;
-            if (bytes % 82 == 0) return 82;
-            if (bytes % 110 == 0) return 110;
-            if (bytes % 18 == 0) return 18;
+            static constexpr std::size_t kBlockBytes[] = {210, 176, 144, 136, 110, 98, 84, 82, 74, 66, 34, 18, 17};
+            for (std::size_t b : kBlockBytes) if (bytes % b == 0) return b;
             return 5040;
         };
-        // ---- group the routing blocks into pools by their three sizes
+        // ---- group the routing blocks into pools by their three sizes (dynamic count for mixed-quant packs)
         for (const BlockSizes& b : sizes) {
             if (b.block < 0 || b.block >= n_block) continue;
             int at = -1;
@@ -1897,24 +1894,11 @@ struct ExpertSlices {
                 }
             }
             if (at < 0) {
-                if (n_pools == kMaxPools) {
-                    // More distinct shapes than pools. Fold this block into the widest pool: its slots are
-                    // large enough for anything narrower, so this is the old padding behaviour for that
-                    // block alone rather than a refusal.
-                    int widest = 0;
-                    for (int p = 1; p < n_pools; ++p)
-                        if (pools[p].slot_bytes > pools[widest].slot_bytes) widest = p;
-                    bool fits = true;
-                    for (int r = 0; r < 3; ++r)
-                        if (pools[widest].stride_r[r] < b.per[r]) fits = false;
-                    if (!fits) continue;   // cannot hold it; that block keeps streaming
-                    at = widest;
-                } else {
-                    at = n_pools++;
-                    TierPool& q = pools[at];
-                    for (int r = 0; r < 3; ++r) q.stride_r[r] = round_up(b.per[r], align_for(b.per[r]));
-                    q.slot_bytes = q.stride_r[0] + q.stride_r[1] + q.stride_r[2];
-                }
+                at = n_pools++;
+                pools.emplace_back();
+                TierPool& q = pools[at];
+                for (int r = 0; r < 3; ++r) q.stride_r[r] = round_up(b.per[r], align_for(b.per[r]));
+                q.slot_bytes = q.stride_r[0] + q.stride_r[1] + q.stride_r[2];
             }
             pool_of[(std::size_t) b.block] = at;
             // Each block gets a contiguous run of its pool's slots, so a full pool needs no plan at all:
@@ -2150,12 +2134,15 @@ struct ExpertSlices {
             err = "prefill ring: no pool to size against";
             return false;
         }
-        const TierPool& q = pools[pool_i];
+        std::size_t max_stride[3] = {0, 0, 0};
+        for (int p = 0; p < n_pools; ++p)
+            for (int r = 0; r < 3; ++r)
+                max_stride[r] = std::max(max_stride[r], pools[p].stride_r[r]);
         std::size_t total = 0;
         for (int r = 0; r < 3; ++r) {
-            pring.stride_r[r] = q.stride_r[r];
+            pring.stride_r[r] = max_stride[r];
             pring.plane[r] = total;
-            total += (std::size_t) slots * q.stride_r[r];
+            total += (std::size_t) slots * max_stride[r];
         }
         // The MMQ tail guard, as everywhere else a sized slot is read by MMQ.
         total += strata::hy4_flash::pgemm::kSlotGuard;
@@ -2170,7 +2157,7 @@ struct ExpertSlices {
             return false;
         }
         for (int r = 0; r < 3; ++r) {
-            pring.pin_bytes[r] = (std::size_t) slots * q.stride_r[r];
+            pring.pin_bytes[r] = (std::size_t) slots * max_stride[r];
             if (cudaHostAlloc(&pring.pin[r], pring.pin_bytes[r], strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault)) != cudaSuccess) {
                 cudaGetLastError();
                 err = "prefill ring: no pinned staging";
@@ -3206,7 +3193,7 @@ bool prefill_phase_transition(DenseResidency* res,const Geometry& g,const Forwar
             std::fill(wk.async_engram_valid_cap.begin(),wk.async_engram_valid_cap.end(),0);
             const auto old_slot_of=wk.slices.slot_of;
             const auto old_pool_of=wk.slices.pool_of;
-            std::vector<ExpertSlices::TierPool> old_pools(wk.slices.pools,wk.slices.pools+wk.slices.n_pools);
+            std::vector<ExpertSlices::TierPool> old_pools = wk.slices.pools;
             std::vector<int32_t> live;
             for(std::size_t key=0;key<wk.slices.slot_of.size();++key)
                 if(wk.slices.slot_of[key]>=0)live.push_back((int32_t)key);
@@ -3348,7 +3335,7 @@ bool prefill_phase_transition(DenseResidency* res,const Geometry& g,const Forwar
                     // Do not return a mostly empty cold decode cache merely because prefill borrowed
                     // its capacity. Admit prompt-observed experts into FREE slots after restoring all
                     // original keys. This uses the same no-eviction policy as prefill_ring_admit.
-                    int free_at[ExpertSlices::kMaxPools]={};
+                    std::vector<int> free_at((std::size_t) es.n_pools, 0);
                     for(std::size_t key=0;key<wk.borrowed_observed.size();++key){
                         if(!wk.borrowed_observed[key]||es.slot_of[key]>=0)continue;
                         const int il=(int)key/experts,e=(int)key%experts,pi=es.pool_of[il];if(pi<0)continue;
