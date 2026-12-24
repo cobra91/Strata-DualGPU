@@ -478,6 +478,7 @@ def expert_layout(model: Model, src: pathlib.Path):
     n_expert = int(T[routers[0]].shape[1])   # router rows = experts kept (pruned models ship < 512)
     if any(int(T[n].shape[1]) != n_expert for n in routers):
         return "the routers disagree on the expert count; a per-layer pruned model cannot be packed"
+    allow_mixed_gu = meta.get("general.architecture") == "hy_v4_flash"
     layout, lines, offset, split_layers, mixed_gu_layers = [], [], 0, [], []
     for b in blocks:
         # `l` is this block's EXPERT ORDINAL - the line's first column, which the engine requires contiguous
@@ -497,6 +498,8 @@ def expert_layout(model: Model, src: pathlib.Path):
             return "%s %d: empty expert tensor" % (noun, b)
         mixed_gu = ts[0].type_id != ts[1].type_id
         if mixed_gu:
+            if not allow_mixed_gu:
+                return "%s %d: gate and up differ in type" % (noun, b)
             mixed_gu_layers.append(l)
         gu_col = "%d,%d" % (ts[0].type_id, ts[1].type_id) if mixed_gu else str(ts[0].type_id)
         blob = per[0] + per[1] + per[2]
@@ -599,7 +602,10 @@ def hadamard_spec(meta: dict, layout, n_embd: int, n_ff: int):
         if bool(r & 1) != bool(r & 2):
             return "layer %d: prism.hadamard folds only one of gate/up (they share one input)" % l
         ts = layout[l][5]
-        if r and 42 in (ts[0].type_id if r & 1 else -1, ts[1].type_id if r & 2 else -1, ts[2].type_id if r & 4 else -1):
+        gt = ts[0].type_id if ts is not None else layout[l][1]
+        ut = ts[1].type_id if ts is not None else layout[l][1]
+        dt = ts[2].type_id if ts is not None else layout[l][2]
+        if r and 42 in (gt if r & 1 else -1, ut if r & 2 else -1, dt if r & 4 else -1):
             return "layer %d: a Hadamard-folded Q2_0 expert (the engine's Q2_0 rows cannot rotate)" % l
     lines = ["# strata hadamard v1: prism.hadamard (normalized-sylvester-walsh-hadamard, input-last-dimension, "
              "sign_mode %s), written by tools/iq_pack.py" % mode, "block %d" % block]
