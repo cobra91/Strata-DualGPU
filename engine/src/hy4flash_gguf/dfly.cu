@@ -127,6 +127,14 @@ bool dfly_anchor_fix_on() {
     return on;
 }
 
+bool dfly_batch_head_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_DFLY_BATCH_HEAD");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
 struct Expect {
     std::string name;
     int type;
@@ -234,7 +242,7 @@ struct DflyDrafter::Impl {
     float *absorbed = nullptr, *kqv = nullptr, *gate = nullptr, *up = nullptr;
     float *c_in = nullptr, *cg = nullptr, *cu = nullptr, *c_delta = nullptr, *h_corr = nullptr, *logits = nullptr,
           *conf = nullptr;
-    float *lc_delta = nullptr, *logits_lc = nullptr, *conf_in = nullptr;
+    float *lc_delta = nullptr, *logits_lc = nullptr, *logits_base = nullptr, *conf_in = nullptr;
     void* lc_q8 = nullptr;
 
     ~Impl() { release_binding(); if (arena) cudaFree(arena); }
@@ -669,9 +677,11 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
         {(void**) &m.c_in, f4(2 * n)}, {&m.c_q8, own::act_size(2 * n, 1)},
         {(void**) &m.cg, f4(m.n_corr)}, {(void**) &m.cu, f4(m.n_corr)},
         {&m.cff_q8, own::act_size(m.n_corr, 1)},
-        {(void**) &m.c_delta, f4(n)}, {(void**) &m.h_corr, f4(n)}, {&m.h_q8, own::act_size(n, 1)},
+        {(void**) &m.c_delta, f4(n)}, {(void**) &m.h_corr, f4(n)},
+        {&m.h_q8, own::act_size(n, m.has_lc ? DflyDrafter::kMaxK : 1)},
         {(void**) &m.lc_delta, f4(std::max(1, m.lc_rank))},
         {(void**) &m.logits_lc, f4(m.has_lc ? m.vocab : 1)},
+        {(void**) &m.logits_base, f4(m.has_lc ? (long long) W * m.vocab : 1)},
         {(void**) &m.conf_in, f4(m.conf_with_lc ? (n + m.lc_rank) : 1)},
         {&m.lc_q8, own::act_size(std::max(32, m.lc_rank), 1)},
         {(void**) &m.logits, f4(m.vocab)}, {(void**) &m.conf, f4(DflyDrafter::kMaxK)},
@@ -701,6 +711,8 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
         iota_k<<<blocks_for(m.max_tokens), kThreads, 0, m.stream>>>(m.d_kv_pos, m.max_tokens);
         if (cudaMemsetAsync(m.arg_sc, 0, (std::size_t) kernels::argmax_rows_scratch_bytes(1), m.stream) != cudaSuccess)
             throw std::runtime_error("the argmax scratch did not clear");
+        if (cudaMemsetAsync(m.hs, 0, f4((long long) W * n), m.stream) != cudaSuccess)
+            throw std::runtime_error("the hidden scratch did not clear");
         if (!own::dequant_f32(tw.token_embd_type, tw.token_embd, m.mask_id, 1, n, m.emask, m.stream))
             throw std::runtime_error("unsupported target token_embd type " + std::to_string(tw.token_embd_type) +
                                      " for dequant_f32");
@@ -878,6 +890,25 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
     }
     own::rms_norm_block(x, F(G_OUT_NORM), hs, w, n, eps, s);
 
+    // When has_lc is true, hs[slot_offset..slot_offset+k) has no dependency on d_ids, so hoist the
+    // shared target LM head (tw.output) outside the autoregressive correction loop as one batched pass.
+    const bool batch_head = has_lc && dfly_batch_head_on();
+    int base_row = slot_offset;
+    if (batch_head) {
+        if (tw.output_type == 30) {
+            // bf16_gemv_cols decomposes ncols into {8,4,2,1}; pad non-power-of-two k (3,5,6,7)
+            // across the kRows-sized hs buffer so tw.output is streamed from DRAM once (0-ULP bit-exact).
+            const int pad_cols = (k == 1) ? 1 : (k == 2) ? 2 : (k <= 4) ? 4 : 8;
+            base_row = (k == 1 || k == 2 || k == 4) ? slot_offset : 0;
+            own::bf16_gemv_cols(hs + (std::size_t) base_row * n, static_cast<const uint16_t*>(tw.output),
+                                logits_base, n, vocab, pad_cols, s);
+        } else {
+            base_row = slot_offset;
+            own::quantize_act(hs + (std::size_t) slot_offset * n, h_q8, n, k, s);
+            own::mmvq(tw.output_type, tw.output, h_q8, logits_base, n, vocab, k, s);
+        }
+    }
+
     // Keep correction-head picks on device. Break argmax ties by lowest ID.
     for (int step = 0; step < k; ++step) {
         const float* hj = hs + (std::size_t) (step + slot_offset) * n;
@@ -890,24 +921,30 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
         own::swiglu_quantize_act(cg, cu, cff_q8, n_corr, 1, s);
         if (has_lc) {
             const int slot_idx = std::min(step, lc_slots - 1);
+            float* slot_logits = batch_head
+                                     ? (logits_base + (std::size_t) (step + slot_offset - base_row) * vocab)
+                                     : logits;
             own::mmvq(glob[G_C_DOWN].type, glob[G_C_DOWN].p, cff_q8, lc_delta, n_corr, lc_rank, 1, s);
             if (anchor_fix)
                 scale_vec_k<<<blocks_for(lc_rank), kThreads, 0, s>>>(lc_delta, F(G_C_SLOT_SCALE), slot_idx, lc_rank);
-            if (tw.output_type == 30) {
-                own::bf16_gemv_cols(hj, static_cast<const uint16_t*>(tw.output), logits, n, vocab, 1, s);
-            } else {
-                own::quantize_act(hj, h_q8, n, 1, s);
-                own::mmvq(tw.output_type, tw.output, h_q8, logits, n, vocab, 1, s);
+            if (!batch_head) {
+                if (tw.output_type == 30) {
+                    own::bf16_gemv_cols(hj, static_cast<const uint16_t*>(tw.output), slot_logits, n, vocab, 1, s);
+                } else {
+                    own::quantize_act(hj, h_q8, n, 1, s);
+                    own::mmvq(tw.output_type, tw.output, h_q8, slot_logits, n, vocab, 1, s);
+                }
             }
             own::quantize_act(lc_delta, lc_q8, lc_rank, 1, s);
             own::mmvq(glob[G_C_OUT].type, glob[G_C_OUT].p, lc_q8, logits_lc, lc_rank, vocab, 1, s);
             if (anchor_fix)
-                add_vec_k<<<blocks_for(vocab), kThreads, 0, s>>>(logits, logits_lc, vocab);
+                add_vec_k<<<blocks_for(vocab), kThreads, 0, s>>>(slot_logits, logits_lc, vocab);
             else
-                scaled_add_k<<<blocks_for(vocab), kThreads, 0, s>>>(logits, logits_lc, F(G_C_SLOT_SCALE),
+                scaled_add_k<<<blocks_for(vocab), kThreads, 0, s>>>(slot_logits, logits_lc, F(G_C_SLOT_SCALE),
                                                                     slot_idx, vocab);
-            kernels::argmax_rows(logits, 1, vocab, arg_sc, d_ids + step, s);
-            kernels::logits_nonfinite_rows(logits, 1, vocab, d_flags + (std::size_t) step * kernels::kNonfiniteBlocks, s);
+            kernels::argmax_rows(slot_logits, 1, vocab, arg_sc, d_ids + step, s);
+            kernels::logits_nonfinite_rows(slot_logits, 1, vocab,
+                                           d_flags + (std::size_t) step * kernels::kNonfiniteBlocks, s);
             if (conf_with_lc) {
                 check(cudaMemcpyAsync(conf_in, hj, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "conf h");
                 check(cudaMemcpyAsync(conf_in + n, lc_delta, (std::size_t) lc_rank * 4, cudaMemcpyDeviceToDevice, s), "conf lc");
