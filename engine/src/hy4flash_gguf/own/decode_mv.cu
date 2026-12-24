@@ -25,10 +25,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
 #include "own/act_quant.cuh"
+#include "own/swiglu_math.hpp"
 
 namespace strata::hy4_flash::own {
 namespace {
@@ -80,23 +82,26 @@ __device__ __forceinline__ float dev_ue4m3_half(unsigned raw) {
 template <int T>
 struct GridSmem {
     unsigned dummy;
+    template <int THREADS = kBlockThreads>
     __device__ __forceinline__ void load() {}
 };
 template <>
 struct GridSmem<kTypeIQ2_S> {
-    uint64_t g[1024];  // 8 KB: 128 threads x 8 uint64_t loads
+    uint64_t g[1024];  // 8 KB
+    template <int THREADS = kBlockThreads>
     __device__ __forceinline__ void load() {
 #pragma unroll
-        for (int i = 0; i < 8; ++i) g[i * kBlockThreads + threadIdx.x] = __ldg(iq2s_grid + i * kBlockThreads + threadIdx.x);
+        for (int i = threadIdx.x; i < 1024; i += THREADS) g[i] = __ldg(iq2s_grid + i);
         __syncthreads();
     }
 };
 template <>
 struct GridSmem<kTypeIQ3_S> {
-    uint32_t g[512];  // 2 KB: 128 threads x 4 uint32_t loads
+    uint32_t g[512];  // 2 KB
+    template <int THREADS = kBlockThreads>
     __device__ __forceinline__ void load() {
 #pragma unroll
-        for (int i = 0; i < 4; ++i) g[i * kBlockThreads + threadIdx.x] = __ldg(iq3s_grid + i * kBlockThreads + threadIdx.x);
+        for (int i = threadIdx.x; i < 512; i += THREADS) g[i] = __ldg(iq3s_grid + i);
         __syncthreads();
     }
 };
@@ -104,10 +109,11 @@ template <>
 struct GridSmem<kTypeIQ2_XXS> {
     uint64_t g[256];
     uint8_t signs[128];
+    template <int THREADS = kBlockThreads>
     __device__ __forceinline__ void load() {
-        g[threadIdx.x] = __ldg(iq2xxs_grid + threadIdx.x);
-        g[kBlockThreads + threadIdx.x] = __ldg(iq2xxs_grid + kBlockThreads + threadIdx.x);
-        signs[threadIdx.x] = __ldg(ksigns_iq2xs + threadIdx.x);
+#pragma unroll
+        for (int i = threadIdx.x; i < 256; i += THREADS) g[i] = __ldg(iq2xxs_grid + i);
+        if (threadIdx.x < 128) signs[threadIdx.x] = __ldg(ksigns_iq2xs + threadIdx.x);
         __syncthreads();
     }
 };
@@ -115,10 +121,11 @@ template <>
 struct GridSmem<kTypeIQ2_XS> {
     uint64_t g[512];
     uint8_t signs[128];
+    template <int THREADS = kBlockThreads>
     __device__ __forceinline__ void load() {
 #pragma unroll
-        for (int i = 0; i < 4; ++i) g[i * kBlockThreads + threadIdx.x] = __ldg(iq2xs_grid + i * kBlockThreads + threadIdx.x);
-        signs[threadIdx.x] = __ldg(ksigns_iq2xs + threadIdx.x);
+        for (int i = threadIdx.x; i < 512; i += THREADS) g[i] = __ldg(iq2xs_grid + i);
+        if (threadIdx.x < 128) signs[threadIdx.x] = __ldg(ksigns_iq2xs + threadIdx.x);
         __syncthreads();
     }
 };
@@ -126,16 +133,18 @@ template <>
 struct GridSmem<kTypeIQ3_XXS> {
     uint32_t g[256];
     uint8_t signs[128];
+    template <int THREADS = kBlockThreads>
     __device__ __forceinline__ void load() {
-        g[threadIdx.x] = __ldg(iq3xxs_grid + threadIdx.x);
-        g[kBlockThreads + threadIdx.x] = __ldg(iq3xxs_grid + kBlockThreads + threadIdx.x);
-        signs[threadIdx.x] = __ldg(ksigns_iq2xs + threadIdx.x);
+#pragma unroll
+        for (int i = threadIdx.x; i < 256; i += THREADS) g[i] = __ldg(iq3xxs_grid + i);
+        if (threadIdx.x < 128) signs[threadIdx.x] = __ldg(ksigns_iq2xs + threadIdx.x);
         __syncthreads();
     }
 };
 template <>
 struct GridSmem<kTypeIQ4_XS> {
     int8_t lut[16];
+    template <int THREADS = kBlockThreads>
     __device__ __forceinline__ void load() {
         if (threadIdx.x < 16) lut[threadIdx.x] = __ldg(kvalues_iq4nl + threadIdx.x);
         __syncthreads();
@@ -144,6 +153,7 @@ struct GridSmem<kTypeIQ4_XS> {
 template <>
 struct GridSmem<kTypeMXFP4> {
     int8_t lut[16];
+    template <int THREADS = kBlockThreads>
     __device__ __forceinline__ void load() {
         if (threadIdx.x < 16) lut[threadIdx.x] = __ldg(kvalues_fp4 + threadIdx.x);
         __syncthreads();
@@ -152,6 +162,7 @@ struct GridSmem<kTypeMXFP4> {
 template <>
 struct GridSmem<kTypeNVFP4> {
     int8_t lut[16];
+    template <int THREADS = kBlockThreads>
     __device__ __forceinline__ void load() {
         if (threadIdx.x < 16) lut[threadIdx.x] = __ldg(kvalues_fp4 + threadIdx.x);
         __syncthreads();
@@ -1518,7 +1529,7 @@ struct DArgs {
 template <int T, int NC, bool PAIR, int MODE, int R>
 __global__ void __launch_bounds__(kBlockThreads, (PAIR && NC >= 4) ? 5 : 1) mv_kernel(const DArgs a) {
     __shared__ GridSmem<T> smem;
-    smem.load();
+    smem.template load<kBlockThreads>();
     constexpr int S = PAIR ? 2 * R : R;
     const int lane = threadIdx.x & 31;
     // MODE 0: the column chunks of one row block are ADJACENT blocks (the fastest grid index), so that two chunks reading the
@@ -1587,6 +1598,217 @@ __global__ void __launch_bounds__(kBlockThreads, (PAIR && NC >= 4) ? 5 : 1) mv_k
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Fused gate + up + SwiGLU + Rule-E activation quantisation (0-ULP bit-exact with mmvq_pair + swiglu_quantize_act)
+// ---------------------------------------------------------------------------------------------------------------
+constexpr int kGuWarps = 8;
+constexpr int kGuThreads = 32 * kGuWarps;
+
+struct GuSwigluArgs {
+    const char* wg;
+    size_t wsg;
+    const char* wu;
+    size_t wsu;
+    const int32_t* idx;
+    const char* x;
+    size_t xs;
+    size_t rowb;
+    size_t dsz;
+    char* y_q8;
+    size_t out_rowb;
+    size_t out_dsz;
+    float clamp;
+    int n_in, n_out, ncols, items, n_group;
+};
+
+/// Each threadblock owns one 32-row output block (`blk32 * 32 .. +31`), computes gate & up with the exact
+/// `row_dot` + `butterfly1` reduction contract, applies SwiGLU (+ optional clamp) into shared memory `s_h[NC][32]`,
+/// and cooperatively Rule-E quantises each active column `j < nc` straight into `y_q8`. Requires `n_out % 32 == 0`.
+template <int T, int NC, int MODE, int R>
+__global__ void __launch_bounds__(kGuThreads, 2) mv_gu_swiglu_kernel(const GuSwigluArgs a) {
+    __shared__ GridSmem<T> smem;
+    __shared__ float s_h[NC][32];
+    smem.template load<kGuThreads>();
+    constexpr int S = 2 * R;
+    constexpr int kPasses = 32 / (kGuWarps * R);
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int nchunk = (a.ncols + NC - 1) / NC;
+    const int chunk = MODE == 0 ? static_cast<int>(blockIdx.x % nchunk) : 0;
+    const int blk32 = MODE == 0 ? static_cast<int>(blockIdx.x / nchunk) : static_cast<int>(blockIdx.x);
+    const int row_base = blk32 * 32;
+    if (row_base >= a.n_out) return;
+    constexpr size_t kBlk = WType<T>::kBlockBytes;
+    const size_t wrow_bytes = static_cast<size_t>(a.n_in / WType<T>::kBlockElems) * kBlk;
+    const bool clamp_on = a.clamp > 0.0f;
+
+    for (int item = blockIdx.y; item < a.items; item += gridDim.y) {
+        int g, nc;
+        const char* xb;
+        size_t cs;
+        size_t out_col_base;
+        if (MODE == 0) {
+            g = item;
+            const int c0 = chunk * NC;
+            nc = min(NC, a.ncols - c0);
+            xb = a.x + static_cast<size_t>(g) * a.xs + static_cast<size_t>(c0) * a.rowb;
+            cs = a.rowb;
+            out_col_base = static_cast<size_t>(g) * a.ncols + c0;
+        } else {
+            g = item;
+            const int id = a.idx[g];
+            if (id < 0) continue;
+            int pos = 0;
+            while (g - 1 - pos >= 0 && a.idx[g - 1 - pos] == id) ++pos;
+            if (pos % NC != 0) continue;
+            nc = 1;
+            while (nc < NC && g + nc < a.n_group && a.idx[g + nc] == id) ++nc;
+            xb = a.x + static_cast<size_t>(g) * a.xs;
+            cs = a.xs;
+            out_col_base = static_cast<size_t>(g);
+        }
+        const int mi = a.idx != nullptr ? a.idx[g] : g;
+        if (mi < 0) continue;
+
+#pragma unroll
+        for (int pass = 0; pass < kPasses; ++pass) {
+            const int local_row0 = pass * (kGuWarps * R) + warp * R;
+            const int row0 = row_base + local_row0;
+            const char* wr[S];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const size_t rr = static_cast<size_t>(row0 + r) * wrow_bytes;
+                wr[r] = a.wg + static_cast<size_t>(mi) * a.wsg + rr;
+                wr[R + r] = a.wu + static_cast<size_t>(mi) * a.wsu + rr;
+            }
+            float acc[S][NC];
+#pragma unroll
+            for (int s = 0; s < S; ++s)
+#pragma unroll
+                for (int j = 0; j < NC; ++j) acc[s][j] = 0.0f;
+            row_dot<T, NC, S>(wr, a.n_in, a.dsz, xb, cs, nc, lane, smem, acc);
+#pragma unroll
+            for (int s = 0; s < S; ++s)
+#pragma unroll
+                for (int j = 0; j < NC; ++j) acc[s][j] = butterfly1(acc[s][j]);
+            if (lane == 0) {
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+#pragma unroll
+                    for (int j = 0; j < NC; ++j) {
+                        if (j < nc) {
+                            float gv = acc[r][j];
+                            float uv = acc[R + r][j];
+                            if (clamp_on) {
+                                gv = fminf(gv, a.clamp);
+                                uv = fminf(fmaxf(uv, -a.clamp), a.clamp);
+                            }
+                            s_h[j][local_row0 + r] = __fmul_rn(own_silu(gv), uv);
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        if (warp < nc) {
+            const float v = s_h[warp][lane];
+            float amax = fabsf(v);
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 16));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+            const bool live = amax >= kActFlush;
+            const float id = live ? __fdiv_rn(127.0f, amax) : 0.0f;
+            float rq = round_half_away_dev(__fmul_rn(v, id));
+            rq = fminf(127.0f, fmaxf(-127.0f, rq));
+            const int qi = static_cast<int>(rq);
+            char* col = a.y_q8 + (out_col_base + static_cast<size_t>(warp)) * a.out_rowb;
+            col[static_cast<size_t>(blk32) * 32 + lane] = static_cast<char>(static_cast<int8_t>(qi));
+            int sum_q = qi;
+            sum_q += __shfl_xor_sync(0xffffffffu, sum_q, 16);
+            sum_q += __shfl_xor_sync(0xffffffffu, sum_q, 8);
+            sum_q += __shfl_xor_sync(0xffffffffu, sum_q, 4);
+            sum_q += __shfl_xor_sync(0xffffffffu, sum_q, 2);
+            sum_q += __shfl_xor_sync(0xffffffffu, sum_q, 1);
+            if (lane == 0) {
+                const float d = live ? __fdiv_rn(amax, 127.0f) : 0.0f;
+                reinterpret_cast<float*>(col + a.n_out)[blk32] = d;
+                reinterpret_cast<float*>(col + a.n_out + a.out_dsz)[blk32] = __fmul_rn(d, static_cast<float>(sum_q));
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <int T, int NC, int MODE>
+void launch_gu_swiglu_nc(const GuSwigluArgs& a, int cap, cudaStream_t s) {
+    constexpr int R = (NC <= 2 && T != kTypeQ8_0) ? 2 : 1;
+    const int nchunk = MODE == 0 ? (a.ncols + NC - 1) / NC : 1;
+    const dim3 grid(static_cast<unsigned>((a.n_out / 32) * nchunk),
+                    static_cast<unsigned>(std::max(1, std::min(a.items, std::min(cap, kMaxGridY)))), 1);
+    mv_gu_swiglu_kernel<T, NC, MODE, R><<<grid, kGuThreads, 0, s>>>(a);
+}
+
+template <int T, int MODE>
+void launch_gu_swiglu_t(int nc_max, const GuSwigluArgs& a, int cap, cudaStream_t s) {
+    if (nc_max <= 1) launch_gu_swiglu_nc<T, 1, MODE>(a, cap, s);
+    else if (nc_max <= 2) launch_gu_swiglu_nc<T, 2, MODE>(a, cap, s);
+    else if (nc_max <= 4) launch_gu_swiglu_nc<T, 4, MODE>(a, cap, s);
+    else launch_gu_swiglu_nc<T, 8, MODE>(a, cap, s);
+}
+
+template <int MODE>
+bool launch_gu_swiglu_type(int type, int nc_max, const GuSwigluArgs& a, int cap, cudaStream_t s) {
+    switch (type) {
+        case kTypeQ8_0:    launch_gu_swiglu_t<kTypeQ8_0, MODE>(nc_max, a, cap, s); return true;
+        case kTypeQ2_K:    launch_gu_swiglu_t<kTypeQ2_K, MODE>(nc_max, a, cap, s); return true;
+        case kTypeQ3_K:    launch_gu_swiglu_t<kTypeQ3_K, MODE>(nc_max, a, cap, s); return true;
+        case kTypeQ4_K:    launch_gu_swiglu_t<kTypeQ4_K, MODE>(nc_max, a, cap, s); return true;
+        case kTypeQ5_K:    launch_gu_swiglu_t<kTypeQ5_K, MODE>(nc_max, a, cap, s); return true;
+        case kTypeQ6_K:    launch_gu_swiglu_t<kTypeQ6_K, MODE>(nc_max, a, cap, s); return true;
+        case kTypeIQ2_XXS: launch_gu_swiglu_t<kTypeIQ2_XXS, MODE>(nc_max, a, cap, s); return true;
+        case kTypeIQ2_XS:  launch_gu_swiglu_t<kTypeIQ2_XS, MODE>(nc_max, a, cap, s); return true;
+        case kTypeIQ3_XXS: launch_gu_swiglu_t<kTypeIQ3_XXS, MODE>(nc_max, a, cap, s); return true;
+        case kTypeIQ3_S:   launch_gu_swiglu_t<kTypeIQ3_S, MODE>(nc_max, a, cap, s); return true;
+        case kTypeIQ2_S:   launch_gu_swiglu_t<kTypeIQ2_S, MODE>(nc_max, a, cap, s); return true;
+        case kTypeIQ4_XS:  launch_gu_swiglu_t<kTypeIQ4_XS, MODE>(nc_max, a, cap, s); return true;
+        case kTypeMXFP4:   launch_gu_swiglu_t<kTypeMXFP4, MODE>(nc_max, a, cap, s); return true;
+        case kTypeNVFP4:   launch_gu_swiglu_t<kTypeNVFP4, MODE>(nc_max, a, cap, s); return true;
+        default: return false;
+    }
+}
+
+template <int MODE>
+bool run_gu_swiglu(const char* who, int type, const void* wg, size_t wsg, const void* wu, size_t wsu,
+                   const void* x, size_t xs, void* y_q8, int n_in, int n_out, int n_group, int ncols,
+                   float clamp, const int32_t* idx, int nc_max, int cap, void* stream) {
+    if (!mmvq_supported(type) || n_out <= 0 || n_out % 32 != 0 || y_q8 == nullptr) return false;
+    check_shape(who, type, n_in, n_out, ncols, stream);
+    if (MODE == 1 && idx == nullptr) return false;
+    if (n_group < 1) return true;
+    GuSwigluArgs a{};
+    a.wg = static_cast<const char*>(wg);
+    a.wsg = wsg;
+    a.wu = static_cast<const char*>(wu);
+    a.wsu = wsu;
+    a.idx = idx;
+    a.x = static_cast<const char*>(x);
+    a.xs = xs;
+    a.rowb = act_row_size(n_in);
+    a.dsz = row_dsz(n_in);
+    a.y_q8 = static_cast<char*>(y_q8);
+    a.out_rowb = act_row_size(n_out);
+    a.out_dsz = row_dsz(n_out);
+    a.clamp = clamp;
+    a.n_in = n_in;
+    a.n_out = n_out;
+    a.ncols = ncols;
+    a.n_group = n_group;
+    a.items = n_group;
+    return launch_gu_swiglu_type<MODE>(type, nc_max, a, cap, static_cast<cudaStream_t>(stream));
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1859,6 +2081,39 @@ bool mmvq_window_striped(int type, const void* w, std::size_t ws, const void* x,
                          int no, int entries, void* stream, const int32_t* ids, int stripes) {
     return run_grouped("mmvq_window_striped", type, w, ws, nullptr, 0, x, xs, y, nullptr, ni, no, entries, 1, stream, ids,
                        std::max(1, stripes), false);
+}
+
+bool fused_gu_swiglu_enabled() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_FUSED_GU_SWIGLU");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+bool mmvq_pair_swiglu_quant(int type, const void* w_gate, const void* w_up, const void* x, void* y_q8,
+                            int n_in, int n_out, int ncols, float clamp, void* stream) {
+    return run_gu_swiglu<0>("mmvq_pair_swiglu_quant", type, w_gate, 0, w_up, 0, x, 0, y_q8, n_in, n_out, 1, ncols,
+                            clamp, nullptr, std::min(ncols, 8), kMaxGridY, stream);
+}
+
+bool mmvq_grouped_pair_swiglu_quant(int type, const void* w_gate, std::size_t gate_stride,
+                                    const void* w_up, std::size_t up_stride,
+                                    const void* x, std::size_t x_stride, void* y_q8,
+                                    int n_in, int n_out, int n_group, float clamp,
+                                    const int32_t* w_index, void* stream, int grid_cap) {
+    return run_gu_swiglu<0>("mmvq_grouped_pair_swiglu_quant", type, w_gate, gate_stride, w_up, up_stride, x, x_stride,
+                            y_q8, n_in, n_out, n_group, 1, clamp, w_index, 1, std::max(1, grid_cap), stream);
+}
+
+bool mmvq_window_pair_swiglu_quant(int type, const void* w_gate, std::size_t gate_stride,
+                                   const void* w_up, std::size_t up_stride,
+                                   const void* x, std::size_t x_stride, void* y_q8,
+                                   int n_in, int n_out, int entries, float clamp,
+                                   const int32_t* indices, int tokens, void* stream) {
+    const int nc_max = std::min(8, std::max(1, tokens > 0 ? tokens : (entries + 15) / 16));
+    return run_gu_swiglu<1>("mmvq_window_pair_swiglu_quant", type, w_gate, gate_stride, w_up, up_stride, x, x_stride,
+                            y_q8, n_in, n_out, entries, 1, clamp, indices, nc_max, kMaxGridY, stream);
 }
 
 }  // namespace strata::hy4_flash::own

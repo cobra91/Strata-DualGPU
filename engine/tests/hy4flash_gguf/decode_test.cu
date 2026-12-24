@@ -1103,6 +1103,68 @@ void test_graph() {
     std::printf("PASS captured graph (quantise -> pair -> masked swiglu -> grouped down) replays eager bit for bit\n");
 }
 
+void test_fused_gu_swiglu() {
+    const int f0 = g_fail;
+    const int types[] = {own::kTypeQ4_K, own::kTypeQ6_K, own::kTypeQ8_0,
+                         own::kTypeIQ2_S, own::kTypeIQ3_S, own::kTypeIQ4_XS, own::kTypeQ5_K};
+    for (int type : types) {
+        const int K = 512, n_out = 128, slots = 10, n_group = 18;
+        const size_t wstride = row_bytes(type, K) * n_out;
+        const size_t xrow = own::act_size(K, 1);
+        const auto wg = make_weights(type, K, n_out * slots, 3100 + type);
+        const auto wu = make_weights(type, K, n_out * slots, 3200 + type);
+        const auto x = make_acts(K, n_group, 3300 + type);
+        Dev dwg(wg.size()), dwu(wu.size()), img(own::act_size(K, n_group));
+        dwg.put(wg); dwu.put(wu);
+        quant_dev(x, K, n_group, img);
+
+        // 1. Single/multi-column pair (unclamped and clamped)
+        for (int ncols : {1, 2, 4, 8, 9}) {
+            for (float clamp : {0.0f, 7.0f}) {
+                Dev gbuf((size_t) ncols * n_out * 4), ubuf((size_t) ncols * n_out * 4);
+                Dev ref_q8(own::act_size(n_out, ncols)), got_q8(own::act_size(n_out, ncols));
+                ref_q8.fill(0x33); got_q8.fill(0x33);
+                CHECK(own::mmvq_pair(type, dwg.p, dwu.p, img.p, gbuf.as<float>(), ubuf.as<float>(), K, n_out, ncols, g_stream),
+                      "%s pair ref refused", type_name(type));
+                if (clamp > 0.0f) own::swiglu_clamp_quantize_act(gbuf.as<float>(), ubuf.as<float>(), ref_q8.p, n_out, ncols, clamp, g_stream);
+                else own::swiglu_quantize_act(gbuf.as<float>(), ubuf.as<float>(), ref_q8.p, n_out, ncols, g_stream);
+                CHECK(own::mmvq_pair_swiglu_quant(type, dwg.p, dwu.p, img.p, got_q8.p, K, n_out, ncols, clamp, g_stream),
+                      "%s fused pair refused", type_name(type));
+                ck(cudaStreamSynchronize(g_stream));
+                const auto a = read_image(ref_q8, n_out, ncols);
+                const auto b = read_image(got_q8, n_out, ncols);
+                CHECK(std::memcmp(a.data(), b.data(), a.size() * sizeof(own::ActBlock)) == 0,
+                      "%s fused pair_swiglu_quant ncols=%d clamp=%g differs from unfused", type_name(type), ncols, clamp);
+            }
+        }
+
+        // 2. Grouped & Window with skipped (-1) entries and striped grid_cap
+        std::vector<int32_t> ids = {0, 0, 0, -1, 2, 2, 2, 2, 2, 5, -1, 7, 7, 9, 9, 9, -1, 1};
+        Dev di(ids.size() * 4);
+        di.put(ids);
+        for (int shared : {0, 1}) {
+            const size_t xs = shared ? 0 : xrow;
+            Dev gbuf((size_t) n_group * n_out * 4), ubuf((size_t) n_group * n_out * 4);
+            Dev ref_q8(own::act_size(n_out, n_group)), got_g(own::act_size(n_out, n_group)), got_w(own::act_size(n_out, n_group));
+            ref_q8.fill(0x5A); got_g.fill(0x5A); got_w.fill(0x5A);
+            CHECK(own::mmvq_grouped_pair(type, dwg.p, wstride, dwu.p, wstride, img.p, xs, gbuf.as<float>(), ubuf.as<float>(), K, n_out, n_group, g_stream, di.as<int32_t>(), 1), "grouped_pair ref");
+            own::swiglu_clamp_quantize_act_masked(gbuf.as<float>(), ubuf.as<float>(), ref_q8.p, n_out, n_group, 7.0f, di.as<int32_t>(), g_stream);
+            CHECK(own::mmvq_grouped_pair_swiglu_quant(type, dwg.p, wstride, dwu.p, wstride, img.p, xs, got_g.p, K, n_out, n_group, 7.0f, di.as<int32_t>(), g_stream, 4),
+                  "%s fused grouped_pair_swiglu_quant refused", type_name(type));
+            CHECK(own::mmvq_window_pair_swiglu_quant(type, dwg.p, wstride, dwu.p, wstride, img.p, xs, got_w.p, K, n_out, n_group, 7.0f, di.as<int32_t>(), 4, g_stream),
+                  "%s fused window_pair_swiglu_quant refused", type_name(type));
+            ck(cudaStreamSynchronize(g_stream));
+            const auto rb = ref_q8.get<uint8_t>(own::act_size(n_out, n_group));
+            const auto gb = got_g.get<uint8_t>(own::act_size(n_out, n_group));
+            const auto wb = got_w.get<uint8_t>(own::act_size(n_out, n_group));
+            CHECK(std::memcmp(rb.data(), gb.data(), rb.size()) == 0, "%s fused grouped differs (shared=%d)", type_name(type), shared);
+            CHECK(std::memcmp(rb.data(), wb.data(), rb.size()) == 0, "%s fused window differs (shared=%d)", type_name(type), shared);
+        }
+    }
+    std::printf("%s fused gate+up+SwiGLU+Rule-E quant bit-identical to unfused (pair, grouped, striped, window, masked)\n",
+                g_fail == f0 ? "PASS" : "FAILED");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1139,6 +1201,7 @@ int main(int argc, char** argv) {
     test_combine();
     test_bf16();
     test_graph();
+    test_fused_gu_swiglu();
     ck(cudaStreamDestroy(g_stream));
     std::printf("decode_test: %d checks, %d failures\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;

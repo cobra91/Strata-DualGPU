@@ -126,6 +126,27 @@ bool mmvq_window_striped_pair(int type, const void* gate, std::size_t gs, const 
 bool mmvq_window_striped(int type, const void* w, std::size_t ws, const void* x, std::size_t xs, float* y, int ni,
                          int no, int entries, void* stream, const int32_t* ids, int stripes);
 
+/// Opt-in gate for the fused gate+up+SwiGLU+Rule-E activation quantiser (STRATA_HY4_FLASH_FUSED_GU_SWIGLU=1, default 0).
+bool fused_gu_swiglu_enabled() noexcept;
+
+/// Fused gate + up + (optional clamped) SwiGLU + Rule-E decode activation quantiser: 0-ULP bit-exact with
+/// mmvq_pair / mmvq_grouped_pair / mmvq_window_pair followed by swiglu[_clamp]_quantize_act[_masked], eliminating
+/// intermediate gate/up DRAM writes and reads. Writes decode images into `y_q8` (row stride `act_row_size(n_out)`).
+/// `clamp > 0`: gate = min(gate, clamp), up = clamp(up, -clamp, clamp); `clamp <= 0`: unclamped.
+/// Negative `w_index`/`indices` entries leave `y_q8` untouched. Requires `n_out % 32 == 0` and `mmvq_supported(type)`.
+bool mmvq_pair_swiglu_quant(int type, const void* w_gate, const void* w_up, const void* x, void* y_q8,
+                            int n_in, int n_out, int ncols, float clamp, void* stream);
+bool mmvq_grouped_pair_swiglu_quant(int type, const void* w_gate, std::size_t gate_stride,
+                                    const void* w_up, std::size_t up_stride,
+                                    const void* x, std::size_t x_stride, void* y_q8,
+                                    int n_in, int n_out, int n_group, float clamp,
+                                    const int32_t* w_index, void* stream, int grid_cap = 65535);
+bool mmvq_window_pair_swiglu_quant(int type, const void* w_gate, std::size_t gate_stride,
+                                   const void* w_up, std::size_t up_stride,
+                                   const void* x, std::size_t x_stride, void* y_q8,
+                                   int n_in, int n_out, int entries, float clamp,
+                                   const int32_t* indices, int tokens, void* stream);
+
 /// out[t][e] = sum over j < k of parts[t][j][e] * weights[t][j], then + shared[t][e] when `shared`; the first product
 /// rounds, the others accumulate with fma in expert order. parts [n_tok][k][n_embd].
 void moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output, std::int64_t n_embd,
