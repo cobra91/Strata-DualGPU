@@ -14,10 +14,23 @@
 
 namespace strata::hy4_flash::pgemm {
 
-/// The weight type ids are the GGUF ones: Q8_0 = 8, Q4_K = 12, Q6_K = 14.
+/// The weight type ids are the GGUF ones: Q8_0 = 8, Q4_K = 12, Q6_K = 14 always, plus
+/// Q2_K = 10, Q3_K = 11, Q5_K = 13, IQ2_XXS = 16, IQ2_XS = 17, IQ3_XXS = 18, IQ3_S = 21,
+/// IQ2_S = 22, IQ4_XS = 23, MXFP4 = 39, NVFP4 = 40 when STRATA_HY4_FLASH_PGEMM_IQ=1 (opt-in).
 constexpr int kTypeQ8_0 = 8;
+constexpr int kTypeQ2_K = 10;
+constexpr int kTypeQ3_K = 11;
 constexpr int kTypeQ4_K = 12;
+constexpr int kTypeQ5_K = 13;
 constexpr int kTypeQ6_K = 14;
+constexpr int kTypeIQ2_XXS = 16;
+constexpr int kTypeIQ2_XS = 17;
+constexpr int kTypeIQ3_XXS = 18;
+constexpr int kTypeIQ3_S = 21;
+constexpr int kTypeIQ2_S = 22;
+constexpr int kTypeIQ4_XS = 23;
+constexpr int kTypeMXFP4 = 39;
+constexpr int kTypeNVFP4 = 40;
 
 /// This build has the prompt-GEMM path.
 bool built();
@@ -99,5 +112,8 @@ public:
 /// Test hook: path 0 = automatic (tensor cores on sm_80+, else dp4a), 1 = force the dp4a path; cfg -1 = automatic tile
 /// configuration, 0..2 = force one. Every combination gives the same bits.
 void test_force(int path, int cfg);
+
+/// Test hook: -1 = read STRATA_HY4_FLASH_PGEMM_IQ, 0 = force off, 1 = force on.
+void test_force_iq(int mode);
 
 }  // namespace strata::hy4_flash::pgemm

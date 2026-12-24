@@ -313,7 +313,8 @@ inline void random_block(Rng& r, int type, uint8_t* b, int style) {
     } else if (type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 23) {
         pgref::wr16(b, dval(0));
     } else if (type == 39) {
-        static const uint8_t kEdgeE[6] = {0, 1, 2, 127, 254, 255};
+        // Subnormal E8M0 (e=0,1), smallest normal (e=2), unit (e=127), and FP16-scale max (e=142,143 -> 16384,32768)
+        static const uint8_t kEdgeE[6] = {0, 1, 2, 127, 142, 143};
         b[0] = (style == 2) ? kEdgeE[r.u() % 6] : static_cast<uint8_t>(r.range(114, 124));
     } else if (type == 40) {
         static const uint8_t kEdgeU[6] = {0x00, 0x01, 0x07, 0x77, 0x7f, 0xff};
@@ -328,6 +329,73 @@ inline std::vector<uint8_t> random_matrix(Rng& r, int type, int64_t rows, int64_
     const size_t nb = static_cast<size_t>(rows) * static_cast<size_t>(K / block_elems(type));
     for (size_t i = 0; i < nb; ++i) random_block(r, type, m.data() + i * static_cast<size_t>(block_bytes(type)), style);
     return m;
+}
+
+inline pgref::Dot oracle_dot(int type, const uint8_t* w, int64_t K, const strata::hy4_flash::own::ActBlock* a) {
+    if (type == 8 || type == 12 || type == 14) return pgref::oracle_dot(type, w, K, a);
+    pgref::Dot r;
+    const int be = block_elems(type), bb = block_bytes(type);
+    std::vector<double> y(256);
+    for (int64_t kb = 0; kb < K / be; ++kb) {
+        const uint8_t* blk = w + kb * bb;
+        if (type == 13) {
+            const double d = pgref::half_to_double(pgref::rd16(blk));
+            const double dmin = pgref::half_to_double(pgref::rd16(blk + 2));
+            for (int j = 0; j < 8; ++j) {
+                int s, m;
+                pgref::q4k_scales(blk, j, s, m);
+                const auto& ab = a[kb * 8 + j];
+                const int g = j >> 1, h = j & 1;
+                const uint8_t hm = static_cast<uint8_t>(1u << j);
+                const uint8_t* qs = blk + 48 + 32 * g;
+                double sum = 0, asum = 0;
+                int sumq = 0;
+                for (int l = 0; l < 32; ++l) {
+                    const int q = (h == 0 ? (qs[l] & 15) : (qs[l] >> 4)) + ((blk[16 + l] & hm) ? 16 : 0);
+                    const double t = d * s * q * (static_cast<double>(ab.d) * ab.q[l]);
+                    sum += t;
+                    sumq += ab.q[l];
+                    asum += std::fabs(t);
+                }
+                const double mt = dmin * m * (static_cast<double>(ab.d) * sumq);
+                r.val += sum - mt;
+                r.mag += asum + std::fabs(mt);
+            }
+        } else if (type == 10) {
+            const double d = pgref::half_to_double(pgref::rd16(blk + 80));
+            const double dmin = pgref::half_to_double(pgref::rd16(blk + 82));
+            for (int ib = 0; ib < 8; ++ib) {
+                const auto& ab = a[kb * 8 + ib];
+                const int n128 = ib >> 2, sub = ib & 3;
+                const uint8_t* q = blk + 16 + 32 * n128;
+                for (int hh = 0; hh < 2; ++hh) {
+                    const int sc = blk[2 * ib + hh] & 15, mn = blk[2 * ib + hh] >> 4;
+                    double sum = 0, asum = 0;
+                    int sumq = 0;
+                    for (int l = 0; l < 16; ++l) {
+                        const int qv = (q[16 * hh + l] >> (2 * sub)) & 3;
+                        const int qa = ab.q[16 * hh + l];
+                        const double t = d * sc * qv * (static_cast<double>(ab.d) * qa);
+                        sum += t;
+                        sumq += qa;
+                        asum += std::fabs(t);
+                    }
+                    const double mt = dmin * mn * (static_cast<double>(ab.d) * sumq);
+                    r.val += sum - mt;
+                    r.mag += asum + std::fabs(mt);
+                }
+            }
+        } else {
+            dequant_block(type, blk, y.data());
+            for (int i = 0; i < be; ++i) {
+                const auto& ab = a[(kb * be + i) / 32];
+                const double t = y[i] * (static_cast<double>(ab.d) * ab.q[(kb * be + i) % 32]);
+                r.val += t;
+                r.mag += std::fabs(t);
+            }
+        }
+    }
+    return r;
 }
 
 }  // namespace pgext
@@ -507,12 +575,12 @@ static void make_data(Data& d, const Case& c, uint64_t seed) {
     for (int z = 0; z < c.n; ++z) {
         std::vector<uint8_t> m;
         if (c.wmode == 0) {
-            m = pgref::random_matrix(r, c.type, c.w_rows, c.K, 0);
+            m = pgext::random_matrix(r, c.type, c.w_rows, c.K, 0);
         } else {
             m.resize(d.mbytes);
-            const size_t rb = pgref::row_bytes(c.type, c.K);
+            const size_t rb = pgext::row_bytes(c.type, c.K);
             for (int64_t j = 0; j < c.w_rows; ++j) {
-                std::vector<uint8_t> row = pgref::random_matrix(r, c.type, 1, c.K, static_cast<int>(j % 3));
+                std::vector<uint8_t> row = pgext::random_matrix(r, c.type, 1, c.K, static_cast<int>(j % 3));
                 std::memcpy(m.data() + static_cast<size_t>(j) * rb, row.data(), rb);
             }
         }
@@ -635,12 +703,12 @@ static Worst oracle_check(const Data& d, const std::vector<float>& out, Rng& rr,
                 pts.emplace_back(d.bounds[z + 1] - 1, 0);
             }
     }
-    const size_t rbytes = pgref::row_bytes(d.c.type, d.c.K);
+    const size_t rbytes = pgext::row_bytes(d.c.type, d.c.K);
     for (const auto& pt : pts) {
         const int64_t r = pt.first, j = pt.second;
         const int z = matrix_of(d, r);
         const uint8_t* wrow = d.W.data() + static_cast<size_t>(z) * d.stride + static_cast<size_t>(j) * rbytes;
-        const pgref::Dot o = pgref::oracle_dot(d.c.type, wrow, d.c.K, &d.A[static_cast<size_t>(r * nb)]);
+        const pgref::Dot o = pgext::oracle_dot(d.c.type, wrow, d.c.K, &d.A[static_cast<size_t>(r * nb)]);
         const float k = out[static_cast<size_t>(d.ids[r] * d.ld + j)];
         if (!std::isfinite(k)) {
             ++w.nonfinite;
@@ -737,16 +805,17 @@ static void run_case(const Case& c, uint64_t seed, bool identity_tests) {
         }
         check(alone, std::string("  ") + c.name + ": " + std::to_string(tested) + " rows alone == the same rows among the batch, bit for bit");
 
-        // the same bytes at another address / stride (shifted by 2, gap added): identical
+        // the same bytes at another address / stride (shifted by 1 for MXFP4 or 2 for even-byte blocks, gap added): identical
         {
-            const size_t stride2 = d.mbytes + 66;
-            std::vector<uint8_t> big(stride2 * static_cast<size_t>(c.n - 1) + d.mbytes + 2, 0);
-            for (int z = 0; z < c.n; ++z) std::memcpy(big.data() + 2 + static_cast<size_t>(z) * stride2, d.W.data() + static_cast<size_t>(z) * d.stride, d.mbytes);
+            const size_t shift = (c.type == 39) ? 1 : 2;
+            const size_t stride2 = d.mbytes + (c.type == 39 ? 67 : 66);
+            std::vector<uint8_t> big(stride2 * static_cast<size_t>(c.n - 1) + d.mbytes + shift, 0);
+            for (int z = 0; z < c.n; ++z) std::memcpy(big.data() + shift + static_cast<size_t>(z) * stride2, d.W.data() + static_cast<size_t>(z) * d.stride, d.mbytes);
             uint8_t* dbig = nullptr;
             CK(cudaMalloc(reinterpret_cast<void**>(&dbig), big.size()));
             CK(cudaMemcpy(dbig, big.data(), big.size(), cudaMemcpyHostToDevice));
-            const std::vector<float> o2 = launch(d, 0, -1, dbig + 2, stride2);
-            check(same_bits(d, out, o2), std::string("  ") + c.name + ": weights moved to another stride and a 2-byte offset: identical");
+            const std::vector<float> o2 = launch(d, 0, -1, dbig + shift, stride2);
+            check(same_bits(d, out, o2), std::string("  ") + c.name + ": weights moved to another stride and shifted offset: identical");
             cudaFree(dbig);
         }
     }
@@ -1220,6 +1289,50 @@ static void test_products() {
         run_case(mk("edge blocks/rows", 1, 66, 512, {24}, 1, 0, 0, true, 1, 1), seed++, true);
         run_case(mk("edge blocks/rows, 3 experts", 3, 66, 768, {12, 0, 25}, 0, 2, 2, true, 1, 1), seed++, false);
     }
+
+    // Opt-in STRATA_HY4_FLASH_PGEMM_IQ=1: default OFF + float64 oracle & bit-identity for all 11 PR #11407 formats
+    P::test_force_iq(0);
+    {
+        bool off_ok = true;
+        for (int type : pgext::kIqTypes) off_ok = off_ok && !P::supported(type) && !P::fits(type, 1536);
+        check(off_ok, "prompt GEMM IQ/K/FP4 formats stay OFF when STRATA_HY4_FLASH_PGEMM_IQ=0");
+    }
+    P::test_force_iq(1);
+    for (int type : pgext::kIqTypes) {
+        const int t = type;
+        auto mk = [&](const char* name, int n, int64_t rows, int64_t K, std::vector<int> counts, int ld_pad = 0, int w_off = 0, int gap = 0,
+                      bool perm = true, int wmode = 0, int xmode = 0) {
+            Case c;
+            c.name = name;
+            c.type = t;
+            c.n = n;
+            c.w_rows = rows;
+            c.K = K;
+            c.counts = counts;
+            c.ld_pad = ld_pad;
+            c.w_off = w_off;
+            c.gap = gap;
+            c.permute = perm;
+            c.wmode = wmode;
+            c.xmode = xmode;
+            return c;
+        };
+        const int w_off = (t == 39) ? 1 : 2;
+        const int gap = (t == 39) ? 3 : 2;
+        run_case(mk("iq dense rows100 T130", 1, 100, 512, {130}, 3, w_off, 0, false), seed++, true);
+        run_case(mk("iq experts n8 rows1536 K1536", 8, 1536, 1536, {0, 1, 17, 64, 150, 5, 0, 33}, 5, w_off, gap), seed++, true);
+        run_case(mk("iq edge blocks/rows", 3, 66, 768, {12, 0, 25}, 1, w_off, gap, true, 1, 1), seed++, true);
+        if (t == 39) {
+            // Short stages (K not a multiple of 256) + odd block counts (odd byte stride per row)
+            run_case(mk("mxfp4 short K96 rows48 T40", 1, 48, 96, {40}, 0, 1, 0, false), seed++, true);
+            run_case(mk("mxfp4 grouped K192 rows128", 8, 128, 192, std::vector<int>(8, 35), 0, 1, 3, false), seed++, true);
+        }
+        if (t == 40) {
+            // Short stages for 64-elem blocks (K = 192 = 3 blocks = 6 activation blocks)
+            run_case(mk("nvfp4 short K192 rows128", 8, 128, 192, std::vector<int>(8, 35), 0, 2, 2, false), seed++, true);
+        }
+    }
+    P::test_force_iq(-1);
 }
 
 // ------------------------------------------------------------------------------------------------ bench
@@ -1276,6 +1389,10 @@ static void bench() {
         {"experts gate/up Q4_K 512x(32 rows) 1536x1536", 12, 512, 1536, 1536, 32},
         {"experts down Q6_K 512x(32 rows) 1536x1536", 14, 512, 1536, 1536, 32},
         {"experts down Q4_K 512x(32 rows) 1536x1536", 12, 512, 1536, 1536, 32},
+        {"experts IQ2_S 512x(32 rows) 1536x1536", 22, 512, 1536, 1536, 32},
+        {"experts IQ3_S 512x(32 rows) 1536x1536", 21, 512, 1536, 1536, 32},
+        {"experts IQ4_XS 512x(32 rows) 1536x1536", 23, 512, 1536, 1536, 32},
+        {"experts Q5_K 512x(32 rows) 1536x1536", 13, 512, 1536, 1536, 32},
         {"dense Q8_0 ffn_gate  3072 -> 13824 T1024", 8, 1, 13824, 3072, 1024},
         {"dense Q8_0 ffn_down 13824 -> 3072  T1024", 8, 1, 3072, 13824, 1024},
         {"dense Q8_0 attn_q_b 1024 -> 16384 T1024", 8, 1, 16384, 1024, 1024},
@@ -1313,6 +1430,8 @@ static void bench() {
         {"sweep attn_out 16384-3072 T=512", 8, 1, 3072, 16384, 512},
 
     };
+    P::test_force_iq(1);
+    P::test_force_dense_iq(1);
     for (const B& b : bs) {
         if (g_only && !std::strstr(b.name, g_only)) continue;
         Case c;
@@ -1329,7 +1448,7 @@ static void bench() {
         Rng r(5);
         d.mbytes = P::matrix_bytes(c.type, c.w_rows, c.K);
         d.stride = d.mbytes;
-        std::vector<uint8_t> m = pgref::random_matrix(r, c.type, c.w_rows, c.K, 0);
+        std::vector<uint8_t> m = pgext::random_matrix(r, c.type, c.w_rows, c.K, 0);
         CK(cudaMalloc(reinterpret_cast<void**>(&d.dwbase), d.stride * static_cast<size_t>(c.n)));
         for (int z = 0; z < c.n; ++z) CK(cudaMemcpy(d.dwbase + static_cast<size_t>(z) * d.stride, m.data(), d.mbytes, cudaMemcpyHostToDevice));
         d.dw = d.dwbase;

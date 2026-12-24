@@ -266,7 +266,10 @@ bool moe_mmq_usable(int gate_type, int up_type, int down_type, int expert_dim, i
         return false;
     }
     if (!MMQ::fits(gate_type, expert_ff) || !MMQ::fits(up_type, expert_ff) ||
-        !MMQ::fits(down_type, expert_dim)) {
+        !MMQ::fits(down_type, expert_dim) ||
+        MMQ::matrix_bytes(gate_type, 1, expert_dim) == 0 ||
+        MMQ::matrix_bytes(up_type, 1, expert_dim) == 0 ||
+        MMQ::matrix_bytes(down_type, 1, expert_ff) == 0) {
         say_once("no prompt-GEMM tile for these shapes fits this card's shared memory");
         return false;
     }
@@ -685,10 +688,11 @@ std::size_t grouped_mmq_scratch_bytes(int ggml_type, int n_in, int n_group, int 
         static int said = 0;
         if (said++ == 0)
             std::fprintf(stderr, "hy4_flash: a per-head product stays on the matvecs - the prompt GEMM has no kernel "
-                                 "for ggml type %d in this build (only Q4_K, Q6_K and Q8_0 have prompt kernels)\n",
+                                 "for ggml type %d in this build (set STRATA_HY4_FLASH_PGEMM_IQ=1 for IQ/K/FP4 prompt kernels)\n",
                          ggml_type);
         return 0;
     }
+    if (MMQ::matrix_bytes(ggml_type, 1, n_in) == 0) return 0;
     const std::size_t rows = (std::size_t) n_group * (std::size_t) n_tok;
     std::size_t b = 0;
     b += align16((std::size_t) (n_group + 1) * 4);   // bounds
@@ -739,6 +743,7 @@ bool grouped_product_mmq(const void* w, int ggml_type, std::size_t head_stride, 
     pr.max_rows = n_tok;   // every group has the same count, so this is exact and needs no readback
     pr.dst = y;
     pr.ld_dst = n_out;
+    if (!mc->mctx->can_run(pr)) return false;
     mc->mctx->run(pr, st);
     return cudaGetLastError() == cudaSuccess;
 }
