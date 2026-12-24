@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <stdexcept>
 
@@ -107,6 +108,25 @@ __global__ void scaled_add_k(float* x, const float* d, const float* s, int idx, 
         x[i] = __fadd_rn(x[i], __fmul_rn(d[i], sc));
 }
 
+__global__ void scale_vec_k(float* x, const float* s, int idx, int n) {
+    const float sc = s[idx];
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+        x[i] = __fmul_rn(x[i], sc);
+}
+
+__global__ void add_vec_k(float* x, const float* d, int n) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+        x[i] = __fadd_rn(x[i], d[i]);
+}
+
+bool dfly_anchor_fix_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_DFLY_ANCHOR_FIX");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
 struct Expect {
     std::string name;
     int type;
@@ -167,7 +187,7 @@ struct DflyDrafter::Impl {
     int n_embd = 0, n_ff = 0, n_head = 0, q_lora = 0, kv_lora = 0, n_rot = 0, qk = 0, nope = 0, v_head = 0;
     int n_corr = 0, top_k = 0, mask_id = -1;
     int schema = 1, lc_rank = 0, lc_slots = 0;
-    bool is_v2 = false, fuse012 = false, has_lc = false, conf_with_lc = false;
+    bool is_v2 = false, fuse012 = false, has_lc = false, conf_with_lc = false, sample_from_anchor = false;
     float eps = 0.f, rope_base = 0.f;
     std::array<int, 5> file_layers{};
     // ---- what the target geometry says, kept for bind
@@ -311,7 +331,11 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
                        kv_lora = u(A + "attention.kv_lora_rank"), key_len = u(A + "attention.key_length"),
                        val_len = u(A + "attention.value_length"), k_mla = u(A + "attention.key_length_mla"),
                        v_mla = u(A + "attention.value_length_mla"), n_rot = u(A + "rope.dimension_count"),
-                       top_k = u(A + "target_index_top_k"), n_corr = u(A + "hidden_correction_length"),
+                       top_k = u(A + "target_index_top_k"),
+                       n_corr = (key(A + "hidden_correction_length") != nullptr ||
+                                 key(A + "logit_correction_intermediate_size") == nullptr)
+                                    ? u(A + "hidden_correction_length")
+                                    : 0,
                        mask = u("tokenizer.ggml.mask_token_id");
         const bool causal = u(A + "attention.causal", MetaType::BOOL) != 0;
         const bool has_conf = u(A + "has_confidence_head", MetaType::BOOL) != 0;
@@ -379,28 +403,71 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
             for (const char* k : known) ok = ok || kv.first == A + k;
             need(ok, "unknown key " + kv.first);
         }
+        const auto opt_bool = [&](const std::string& k, bool def) -> bool {
+            const strata::MetaValue* v = key(A + k);
+            if (v == nullptr) return def;
+            if (v->type != MetaType::BOOL) { bad.push_back("key " + A + k + " has the wrong type"); return def; }
+            return v->u != 0;
+        };
+        const auto opt_u32 = [&](const std::string& k, int def) -> int {
+            const strata::MetaValue* v = key(A + k);
+            if (v == nullptr) return def;
+            if (v->type != MetaType::U32) { bad.push_back("key " + A + k + " has the wrong type"); return def; }
+            return (int) v->u;
+        };
+        const auto opt_str = [&](const std::string& k, const std::string& def) -> std::string {
+            const strata::MetaValue* v = key(A + k);
+            if (v == nullptr) return def;
+            if (v->type != MetaType::STRING) { bad.push_back("key " + A + k + " has the wrong type"); return def; }
+            return v->s;
+        };
+        const bool is_v2 = (schema == 2);
+        const bool has_lc = opt_bool("enable_logit_correction", is_v2);
+        const bool has_hc = opt_bool("enable_hidden_correction", !has_lc);
+        const bool conf_with_lc = opt_bool("confidence_head_with_lc", is_v2 && has_lc);
+        const bool sample_from_anchor = opt_bool("sample_from_anchor", false);
+        const bool attn_post_proj_norm = opt_bool("attn_post_proj_norm", true);
+        const bool enable_ihc = opt_bool("enable_ihc", false);
+        const bool has_own_lm_head = opt_bool("has_own_lm_head", false);
+        const std::string mlp_type = opt_str("mlp_type", "dense");
+        (void) opt_bool("enable_lm_head_fp32", false);
+        const strata::MetaValue* fuse012_kv = key(A + "use_mtp_fuse012");
+        const bool use_fuse012 = opt_bool("use_mtp_fuse012", fusion == "fuse012");
+        if (fuse012_kv != nullptr && fuse012_kv->type == MetaType::BOOL) {
+            need((fusion == "fuse012") == use_fuse012,
+                 "use_mtp_fuse012 disagrees with mtp_fusion '" + fusion + "'");
+        }
+        const int lc_rank = opt_u32("logit_correction_rank", has_lc ? 128 : 0);
+        const int lc_slots = opt_u32("logit_correction_num_slots", has_lc ? 7 : 0);
+        const int corr_width = has_lc ? opt_u32("logit_correction_intermediate_size", (int) n_corr) : (int) n_corr;
+        need(has_lc != has_hc, "enable_logit_correction and enable_hidden_correction must have exactly one enabled");
+        need(!conf_with_lc || has_lc, "confidence_head_with_lc requires enable_logit_correction");
+        need(attn_post_proj_norm, "attn_post_proj_norm is false; only post-projection attention norm is supported");
+        need(!enable_ihc, "enable_ihc is true; drafter iHC is not supported");
+        need(!has_own_lm_head, "has_own_lm_head is true; only shared target lm_head is supported");
+        need(mlp_type == "dense", "mlp_type '" + mlp_type + "', expected 'dense'");
+        need(corr_width > 0 && corr_width % 32 == 0,
+             "correction intermediate width " + std::to_string(corr_width) + " must be a positive multiple of 32");
+        if (has_lc) {
+            need(lc_rank > 0 && lc_rank % 32 == 0,
+                 "logit_correction_rank " + std::to_string(lc_rank) + " must be a positive multiple of 32");
+            need(lc_slots > 0, "logit_correction_num_slots must be > 0");
+        }
         if (!bad.empty()) { err = P + bad.front() + (bad.size() > 1 ? " (+" + std::to_string(bad.size() - 1) + " more)" : ""); return false; }
 
         m.n_embd = (int) n_embd; m.n_ff = (int) n_ff; m.n_head = (int) n_head; m.q_lora = (int) q_lora;
         m.kv_lora = (int) kv_lora; m.n_rot = (int) n_rot; m.qk = (int) k_mla; m.nope = (int) (k_mla - n_rot);
-        m.v_head = (int) v_mla; m.n_corr = (int) n_corr; m.top_k = (int) top_k; m.mask_id = (int) mask;
+        m.v_head = (int) v_mla; m.n_corr = corr_width; m.top_k = (int) top_k; m.mask_id = (int) mask;
         m.eps = eps; m.rope_base = rope_base; m.vocab = g.vocab_size; m.t_kpool = g.idx_kpool;
         for (int i = 0; i < 5; ++i) m.file_layers[(std::size_t) i] = (int) kv_layers[(std::size_t) i];
-        const auto opt_bool = [&](const std::string& k, bool def) {
-            const strata::MetaValue* v = key(A + k);
-            return (v && v->type == MetaType::BOOL) ? (v->u != 0) : def;
-        };
-        const auto opt_u32 = [&](const std::string& k, int def) {
-            const strata::MetaValue* v = key(A + k);
-            return (v && v->type == MetaType::U32) ? (int) v->u : def;
-        };
         m.schema = (int) schema;
-        m.is_v2 = (schema == 2);
-        m.fuse012 = (fusion == "fuse012") || opt_bool("use_mtp_fuse012", false);
-        m.has_lc = opt_bool("enable_logit_correction", m.is_v2);
-        m.conf_with_lc = opt_bool("confidence_head_with_lc", m.is_v2);
-        m.lc_rank = opt_u32("logit_correction_rank", m.has_lc ? 128 : 0);
-        m.lc_slots = opt_u32("logit_correction_num_slots", m.has_lc ? 7 : 0);
+        m.is_v2 = is_v2;
+        m.fuse012 = (fusion == "fuse012") || use_fuse012;
+        m.has_lc = has_lc;
+        m.conf_with_lc = conf_with_lc;
+        m.sample_from_anchor = sample_from_anchor;
+        m.lc_rank = lc_rank;
+        m.lc_slots = lc_slots;
 
         // ---- the 92 tensors: names, types, shapes, and nothing else
         const uint64_t E = n_embd, H = n_head;
@@ -436,9 +503,9 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
             {kGlobalNames[G_F_GATE], kF32, {E}},
             {kGlobalNames[G_C_HNORM], kF32, {E}},
             {kGlobalNames[G_C_ENORM], kF32, {E}},
-            {kGlobalNames[G_C_GATE], kQ8_0, {2 * E, n_corr}},
-            {kGlobalNames[G_C_UP], kQ8_0, {2 * E, n_corr}},
-            {kGlobalNames[G_C_DOWN], kQ8_0, {n_corr, m.has_lc ? (uint64_t) m.lc_rank : E}},
+            {kGlobalNames[G_C_GATE], kQ8_0, {2 * E, (uint64_t) m.n_corr}},
+            {kGlobalNames[G_C_UP], kQ8_0, {2 * E, (uint64_t) m.n_corr}},
+            {kGlobalNames[G_C_DOWN], kQ8_0, {(uint64_t) m.n_corr, m.has_lc ? (uint64_t) m.lc_rank : E}},
             {kGlobalNames[G_CONF_W], kF32, {conf_dim}},
             {kGlobalNames[G_CONF_B], kF32, {1}},
         };
@@ -634,7 +701,9 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
         iota_k<<<blocks_for(m.max_tokens), kThreads, 0, m.stream>>>(m.d_kv_pos, m.max_tokens);
         if (cudaMemsetAsync(m.arg_sc, 0, (std::size_t) kernels::argmax_rows_scratch_bytes(1), m.stream) != cudaSuccess)
             throw std::runtime_error("the argmax scratch did not clear");
-        own::dequant_f32(tw.token_embd_type, tw.token_embd, m.mask_id, 1, n, m.emask, m.stream);
+        if (!own::dequant_f32(tw.token_embd_type, tw.token_embd, m.mask_id, 1, n, m.emask, m.stream))
+            throw std::runtime_error("unsupported target token_embd type " + std::to_string(tw.token_embd_type) +
+                                     " for dequant_f32");
     } catch (const std::exception& e) {
         cudaStreamSynchronize(m.stream);
         m.release_binding();
@@ -708,7 +777,9 @@ DflyResult DflyDrafter::propose(int32_t anchor, int a, const DflyContext& ctx, i
 
 DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx, int k, int32_t* draft,
                                   float* confidence, std::string& err) {
-    const int n = n_embd, w = k + 1;
+    const bool anchor_fix = dfly_anchor_fix_on();
+    const bool use_anchor = anchor_fix && sample_from_anchor;
+    const int n = n_embd, w = use_anchor ? k : (k + 1), slot_offset = use_anchor ? 0 : 1;
     cudaStream_t s = stream;
     std::string e;
     const auto check = [&](cudaError_t c, const char* what) {
@@ -736,8 +807,10 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
         pq.head_of = d_pq + w;
     }
 
-    // ---- x = E([anchor, MASK x k]); fusion into row 0 only
-    own::dequant_f32(tw.token_embd_type, tw.token_embd, anchor, 1, n, e0, s);
+    // ---- x = E([anchor, MASK x (w - 1)]); fusion into slot 0 (and slots 1, 2 for fuse012)
+    if (!own::dequant_f32(tw.token_embd_type, tw.token_embd, anchor, 1, n, e0, s))
+        throw std::runtime_error("dequant_f32 failed for anchor embedding (type " +
+                                 std::to_string(tw.token_embd_type) + ")");
     check(cudaMemcpyAsync(x, e0, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "embedding");
     for (int j = 1; j < w; ++j)
         check(cudaMemcpyAsync(x + (std::size_t) j * n, emask, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s),
@@ -806,9 +879,9 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
     own::rms_norm_block(x, F(G_OUT_NORM), hs, w, n, eps, s);
 
     // Keep correction-head picks on device. Break argmax ties by lowest ID.
-    for (int j = 1; j <= k; ++j) {
-        const float* hj = hs + (std::size_t) j * n;
-        const float* prev = j == 1 ? e0 : eprev;
+    for (int step = 0; step < k; ++step) {
+        const float* hj = hs + (std::size_t) (step + slot_offset) * n;
+        const float* prev = step == 0 ? e0 : eprev;
         own::rms_norm_block(hj, F(G_C_HNORM), c_in, 1, n, eps, s);       // H first
         own::rms_norm_block(prev, F(G_C_ENORM), c_in + n, 1, n, eps, s); // then E
         own::quantize_act(c_in, c_q8, 2 * n, 1, s);
@@ -816,7 +889,10 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
         own::mmvq(glob[G_C_UP].type, glob[G_C_UP].p, c_q8, cu, 2 * n, n_corr, 1, s);
         own::swiglu_quantize_act(cg, cu, cff_q8, n_corr, 1, s);
         if (has_lc) {
+            const int slot_idx = std::min(step, lc_slots - 1);
             own::mmvq(glob[G_C_DOWN].type, glob[G_C_DOWN].p, cff_q8, lc_delta, n_corr, lc_rank, 1, s);
+            if (anchor_fix)
+                scale_vec_k<<<blocks_for(lc_rank), kThreads, 0, s>>>(lc_delta, F(G_C_SLOT_SCALE), slot_idx, lc_rank);
             if (tw.output_type == 30) {
                 own::bf16_gemv_cols(hj, static_cast<const uint16_t*>(tw.output), logits, n, vocab, 1, s);
             } else {
@@ -825,16 +901,19 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
             }
             own::quantize_act(lc_delta, lc_q8, lc_rank, 1, s);
             own::mmvq(glob[G_C_OUT].type, glob[G_C_OUT].p, lc_q8, logits_lc, lc_rank, vocab, 1, s);
-            scaled_add_k<<<blocks_for(vocab), kThreads, 0, s>>>(logits, logits_lc, F(G_C_SLOT_SCALE),
-                                                                std::min(j - 1, lc_slots - 1), vocab);
-            kernels::argmax_rows(logits, 1, vocab, arg_sc, d_ids + (j - 1), s);
-            kernels::logits_nonfinite_rows(logits, 1, vocab, d_flags + (std::size_t) (j - 1) * kernels::kNonfiniteBlocks, s);
+            if (anchor_fix)
+                add_vec_k<<<blocks_for(vocab), kThreads, 0, s>>>(logits, logits_lc, vocab);
+            else
+                scaled_add_k<<<blocks_for(vocab), kThreads, 0, s>>>(logits, logits_lc, F(G_C_SLOT_SCALE),
+                                                                    slot_idx, vocab);
+            kernels::argmax_rows(logits, 1, vocab, arg_sc, d_ids + step, s);
+            kernels::logits_nonfinite_rows(logits, 1, vocab, d_flags + (std::size_t) step * kernels::kNonfiniteBlocks, s);
             if (conf_with_lc) {
                 check(cudaMemcpyAsync(conf_in, hj, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "conf h");
                 check(cudaMemcpyAsync(conf_in + n, lc_delta, (std::size_t) lc_rank * 4, cudaMemcpyDeviceToDevice, s), "conf lc");
-                confidence_k<<<1, kThreads, 0, s>>>(conf_in, F(G_CONF_W), F(G_CONF_B), conf + (j - 1), n + lc_rank);
+                confidence_k<<<1, kThreads, 0, s>>>(conf_in, F(G_CONF_W), F(G_CONF_B), conf + step, n + lc_rank);
             } else {
-                confidence_k<<<1, kThreads, 0, s>>>(hj, F(G_CONF_W), F(G_CONF_B), conf + (j - 1), n);
+                confidence_k<<<1, kThreads, 0, s>>>(hj, F(G_CONF_W), F(G_CONF_B), conf + step, n);
             }
         } else {
             own::mmvq(glob[G_C_DOWN].type, glob[G_C_DOWN].p, cff_q8, c_delta, n_corr, n, 1, s);
@@ -848,15 +927,17 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
                 own::quantize_act(h_corr, h_q8, n, 1, s);
                 own::mmvq(tw.output_type, tw.output, h_q8, logits, n, vocab, 1, s);
             }
-            kernels::argmax_rows(logits, 1, vocab, arg_sc, d_ids + (j - 1), s);
-            kernels::logits_nonfinite_rows(logits, 1, vocab, d_flags + (std::size_t) (j - 1) * kernels::kNonfiniteBlocks, s);
+            kernels::argmax_rows(logits, 1, vocab, arg_sc, d_ids + step, s);
+            kernels::logits_nonfinite_rows(logits, 1, vocab, d_flags + (std::size_t) step * kernels::kNonfiniteBlocks, s);
             // The confidence head consumes the corrected hidden state.
-            confidence_k<<<1, kThreads, 0, s>>>(h_corr, F(G_CONF_W), F(G_CONF_B), conf + (j - 1), n);
+            confidence_k<<<1, kThreads, 0, s>>>(h_corr, F(G_CONF_W), F(G_CONF_B), conf + step, n);
         }
-        if (j < k) {
+        if (step + 1 < k) {
             row_by_id_k<<<blocks_for((int) emb_row_bytes), kThreads, 0, s>>>(
-                (const uint8_t*) tw.token_embd, emb_row_bytes, d_ids + (j - 1), vocab, emb_row);
-            own::dequant_f32(tw.token_embd_type, emb_row, 0, 1, n, eprev, s);
+                (const uint8_t*) tw.token_embd, emb_row_bytes, d_ids + step, vocab, emb_row);
+            if (!own::dequant_f32(tw.token_embd_type, emb_row, 0, 1, n, eprev, s))
+                throw std::runtime_error("dequant_f32 failed for slot embedding (type " +
+                                         std::to_string(tw.token_embd_type) + ")");
         }
     }
     check(cudaMemcpyAsync(host_ids.data(), d_ids, (std::size_t) k * 4, cudaMemcpyDeviceToHost, s), "draft copy");
