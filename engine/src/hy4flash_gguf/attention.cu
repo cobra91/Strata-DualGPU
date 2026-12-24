@@ -38,7 +38,51 @@
 #endif
 
 namespace strata::hy4_flash {
+namespace detail_fused_gu_fb {
+struct Any { template <class T> Any(const T&) noexcept {} };
+[[maybe_unused]] inline bool mmvq_pair_swiglu_quant(Any, Any, Any, Any, Any, Any, Any, Any, Any, Any) noexcept { return false; }
+[[maybe_unused]] inline bool mmvq_grouped_pair_swiglu_quant(Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any) noexcept { return false; }
+[[maybe_unused]] inline bool mmvq_window_pair_swiglu_quant(Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any) noexcept { return false; }
+}  // namespace detail_fused_gu_fb
+
 namespace {
+
+bool fused_gu_swiglu_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_FUSED_GU_SWIGLU");
+        return v != nullptr && *v != '\0' && *v != '0';
+    }();
+    return on;
+}
+
+inline bool try_fused_gu_pair(int type, const void* w_gate, const void* w_up, const void* x, void* y_q8,
+                              int n_in, int n_out, int ncols, float clamp, void* stream) {
+    using namespace strata::hy4_flash::own;
+    using namespace detail_fused_gu_fb;
+    return mmvq_pair_swiglu_quant(type, w_gate, w_up, x, y_q8, n_in, n_out, ncols, clamp, stream);
+}
+
+inline bool try_fused_gu_grouped_pair(int type, const void* w_gate, std::size_t gate_stride,
+                                      const void* w_up, std::size_t up_stride,
+                                      const void* x, std::size_t x_stride, void* y_q8,
+                                      int n_in, int n_out, int n_group, float clamp,
+                                      const int32_t* w_index, void* stream) {
+    using namespace strata::hy4_flash::own;
+    using namespace detail_fused_gu_fb;
+    return mmvq_grouped_pair_swiglu_quant(type, w_gate, gate_stride, w_up, up_stride,
+                                          x, x_stride, y_q8, n_in, n_out, n_group, clamp, w_index, stream);
+}
+
+inline bool try_fused_gu_window_pair(int type, const void* w_gate, std::size_t gate_stride,
+                                     const void* w_up, std::size_t up_stride,
+                                     const void* x, std::size_t x_stride, void* y_q8,
+                                     int n_in, int n_out, int entries, float clamp,
+                                     const int32_t* indices, int tokens, void* stream) {
+    using namespace strata::hy4_flash::own;
+    using namespace detail_fused_gu_fb;
+    return mmvq_window_pair_swiglu_quant(type, w_gate, gate_stride, w_up, up_stride,
+                                         x, x_stride, y_q8, n_in, n_out, entries, clamp, indices, tokens, stream);
+}
 
 /// Portable popcount (MSVC has no __builtin_popcount).
 inline int popcount_u32(uint32_t v) { int n = 0; while (v) { v &= v - 1; ++n; } return n; }
@@ -2191,23 +2235,31 @@ void dense_ffn(const float* x, const void* w_gate, int w_gate_type, const void* 
         f32 = f32_matvec_dequant(w_gate, w_gate_type, x, gate, n_embd, n_ff, n_tok, stream) &&
               f32_matvec_dequant(w_up, w_up_type, x, up, n_embd, n_ff, n_tok, stream);
     }
+    bool fused_gu = false;
     if (!f32) {
         // One staging of x serves both projections - and when the caller already made one (the same images
         // its router and shared expert read), none at all.
         MatIn xi = x_in;
         if (xi.q8 == nullptr) xi = mat_stage(x_in.mc, x, q8, n_embd, n_tok, stream, kSiteFFNGU);
+        if (fused_gu_swiglu_on() && !mat_gemm_path(xi.mc, n_tok, kSiteFFNGU) &&
+            !mat_gemm_path(x_in.mc, n_tok, kSiteFFNDown) && w_gate_type == w_up_type &&
+            w_down_type != 30 && w_down_type != 0 && xi.q8 != q8) {
+            fused_gu = try_fused_gu_pair(w_gate_type, w_gate, w_up, xi.q8, q8, n_embd, n_ff, n_tok, 0.0f, stream);
+        }
         // w13: gate and up read the same activation and have the same shape, so one launch does both. The
         // GEMM has no such pair, so there it is two products over the one activation image - which costs
         // nothing extra, the weights being read once each either way.
-        if (mat_gemm_path(xi.mc, n_tok, kSiteFFNGU) || w_gate_type != w_up_type ||
+        if (!fused_gu && (mat_gemm_path(xi.mc, n_tok, kSiteFFNGU) || w_gate_type != w_up_type ||
             !own::mmvq_pair(w_gate_type, w_gate, w_up, xi.q8, gate, up, n_embd, n_ff, n_tok,
-                                       stream)) {
+                                       stream))) {
             mat_apply(xi, w_gate_type, w_gate, gate, n_embd, n_ff, n_tok, stream, kSiteFFNGU);
             mat_apply(xi, w_up_type, w_up, up, n_embd, n_ff, n_tok, stream, kSiteFFNGU);
         }
     }
     // Fuse SwiGLU and Q8_1 quantization for the down projection.
-    if (f32) {
+    if (fused_gu) {
+        mat_apply(mat_staged(x_in.mc,gate,q8,n_ff,n_tok,stream),w_down_type,w_down,out,n_ff,n_embd,n_tok,stream,kSiteFFNDown);
+    } else if (f32) {
         launch_pdl(swiglu_plain_k, grid_for((long long) n_ff * n_tok), kBlock, 0,
                    static_cast<cudaStream_t>(stream), gate, up, (long long) n_ff * n_tok);
         if (!f32_matvec_dequant(w_down, w_down_type, gate, out, n_ff, n_embd, n_tok, stream)) {
@@ -2591,6 +2643,44 @@ __global__ __launch_bounds__(kBlock) void add_inplace_k(float* out_,
         out[i] += add[i];
 }
 
+/// Fused out = rms_norm(out + add, w, eps) (0-ULP bit-exact with add_inplace_k + own::rms_norm_k).
+template <int kThreads>
+__global__ __launch_bounds__(kThreads) void add_rms_norm_k(float* out_, const float* add_,
+                                                           const float* __restrict__ w,
+                                                           int cols, float eps) {
+    float* STRATA_PDL_RESTRICT out = out_;
+    const float* STRATA_PDL_RESTRICT add = add_;
+    pdl_trigger();
+    pdl_wait();
+    __shared__ float warp_sum[kThreads / 32];
+    const long long r = static_cast<long long>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    float* orow = out + r * cols;
+    const float* arow = add + r * cols;
+    float acc = 0.0f;
+    for (int c = tid; c < cols; c += kThreads) {
+        const float v = __fadd_rn(orow[c], arow[c]);
+        acc = __fmaf_rn(v, v, acc);
+    }
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 16));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 8));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 4));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 2));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 1));
+    if ((tid & 31) == 0) warp_sum[tid >> 5] = acc;
+    __syncthreads();
+    float total = 0.0f;
+#pragma unroll
+    for (int i = 0; i < (kThreads >> 5); ++i) total = __fadd_rn(total, warp_sum[i]);
+    const float mean = __fdiv_rn(total, static_cast<float>(cols));
+    const float inv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(mean, eps)));
+    for (int c = tid; c < cols; c += kThreads) {
+        float v = __fmul_rn(__fadd_rn(orow[c], arow[c]), inv);
+        if (w != nullptr) v = __fmul_rn(v, w[c]);
+        orow[c] = v;
+    }
+}
+
 /// Multiply FP32 weights by the activation rows.
 __global__ __launch_bounds__(kBlock) void f32_matvec_k(const float* __restrict__ w,
                                                        const float* x_, float* y_,
@@ -2946,6 +3036,17 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
 
     // Compute the unclamped shared expert from the original hidden state.
     const auto shared_expert = [&](void* st, void* branch_q8) {
+        if (fused_gu_swiglu_on() && !mat_gemm_path(cur_im.mc, n_tok, kSiteShexpGU) &&
+            !mat_gemm_path(cur_im.mc, n_tok, kSiteShexpDn) &&
+            w.gate_shexp_type == w.up_shexp_type &&
+            w.down_shexp_type != 30 && w.down_shexp_type != 0 &&
+            cur_im.q8 != branch_q8 &&
+            try_fused_gu_pair(w.gate_shexp_type, w.gate_shexp, w.up_shexp, cur_im.q8, branch_q8,
+                              n_embd, expert_ff, n_tok, 0.0f, st)) {
+            mat_apply(mat_staged(cur_im.mc,sh_gate,branch_q8,expert_ff,n_tok,st),w.down_shexp_type,
+                      w.down_shexp,shexp,expert_ff,n_embd,n_tok,st,kSiteShexpDn);
+            return;
+        }
         // w13: gate and up read the same images of `cur` and have the same shape. The GEMM has no pair, so
         // there it is two products over one activation image.
         if (mat_gemm_path(cur_im.mc, n_tok, kSiteShexpGU) || w.gate_shexp_type != w.up_shexp_type ||
@@ -3321,16 +3422,22 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
         kernels::gather_rows(static_cast<const uint8_t*>(wq8_all), (int64_t) in_col, w_tok, G,
                              static_cast<uint8_t*>(wq8_rep), stream);
         ExpertGroup grp = *w.resident;
-        if (w.gate_exps_type != w.up_exps_type ||
-            !own::mmvq_window(w.gate_exps_type, grp.gate, grp.gate_stride, wq8_rep, in_col,
-                                         we_gate, expert_dim, expert_ff, G, stream, w_idx,
-                                         grp.up, grp.up_stride, we_up)) {
-            own::mmvq_grouped_context(w.gate_exps_type, grp.gate, grp.gate_stride, wq8_rep, in_col,
-                                                 we_gate, expert_dim, expert_ff, G, stream, w_idx, 1);
-            own::mmvq_grouped_context(w.up_exps_type, grp.up, grp.up_stride, wq8_rep, in_col, we_up,
-                                                 expert_dim, expert_ff, G, stream, w_idx, 1);
+        const bool fused_win = fused_gu_swiglu_on() && w.gate_exps_type == w.up_exps_type &&
+            try_fused_gu_window_pair(w.gate_exps_type, grp.gate, grp.gate_stride, grp.up, grp.up_stride,
+                                     wq8_rep, in_col, wq8_ff, expert_dim, expert_ff, G, swiglu_clamp,
+                                     w_idx, n_tok, stream);
+        if (!fused_win) {
+            if (w.gate_exps_type != w.up_exps_type ||
+                !own::mmvq_window(w.gate_exps_type, grp.gate, grp.gate_stride, wq8_rep, in_col,
+                                             we_gate, expert_dim, expert_ff, G, stream, w_idx,
+                                             grp.up, grp.up_stride, we_up)) {
+                own::mmvq_grouped_context(w.gate_exps_type, grp.gate, grp.gate_stride, wq8_rep, in_col,
+                                                     we_gate, expert_dim, expert_ff, G, stream, w_idx, 1);
+                own::mmvq_grouped_context(w.up_exps_type, grp.up, grp.up_stride, wq8_rep, in_col, we_up,
+                                                     expert_dim, expert_ff, G, stream, w_idx, 1);
+            }
+            own::swiglu_clamp_quantize_act(we_gate, we_up, wq8_ff, expert_ff, G, swiglu_clamp, stream);
         }
-        own::swiglu_clamp_quantize_act(we_gate, we_up, wq8_ff, expert_ff, G, swiglu_clamp, stream);
         if (!own::mmvq_window(w.down_exps_type, grp.down, grp.down_stride, wq8_ff, q8_col, wparts,
                                          expert_ff, expert_dim, G, stream, w_idx))
             own::mmvq_grouped_context(w.down_exps_type, grp.down, grp.down_stride, wq8_ff, q8_col,
@@ -3444,53 +3551,59 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
             }
             grp.index=phase==0?w.async_group->hit_index:w.async_group->miss_index;
         }
-        // w13: gate and up in one launch when they are the same type. Same activation, same shape, same
-        // expert index - only the bank and the output differ.
-        static const bool compact_pair_gu=[] {
-            const char* e=std::getenv("STRATA_HY4_FLASH_COMPACT_PAIR_GU");return e&&std::atoi(e)!=0;
-        }();
-        static const bool resident_pair_gu=[] {
-            const char* e=std::getenv("STRATA_HY4_FLASH_RESIDENT_PAIR_GU");return e&&std::atoi(e)!=0;
-        }();
-        // Separate opt-in for the resident half of the two-phase partial-cache path.
-        // Single-phase and fully resident paths retain their original PDL dispatch.
-        const bool pair_requested=(compact_pair_gu && compact_miss && phase==1) ||
-            (resident_pair_gu && asynchronous && !single_phase && phase==0);
-        const bool compact_paired=pair_requested && w.gate_exps_type==w.up_exps_type &&
-            own::mmvq_grouped_compact_pair(w.gate_exps_type,grp.gate,grp.gate_stride,
-                grp.up,grp.up_stride,q8_in,0,e_gate,e_up,expert_dim,expert_ff,k,stream,grp.index,ctx_n_tok);
-        // Report the first use of this path when tracing is enabled.
-        if (compact_paired) {
-            static int said = 0;
-            if (said++ == 0)
-                std::fprintf(stderr, "HY4_FLASH_PAIR_GU engaged: type %d, phase %d, %s\n", w.gate_exps_type, phase,
-                             asynchronous ? (single_phase ? "async single-phase" : "async two-phase")
-                                          : "synchronous");
+        const bool fused_routed = fused_gu_swiglu_on() && trace == nullptr &&
+            w.gate_exps_type == w.up_exps_type &&
+            try_fused_gu_grouped_pair(w.gate_exps_type, grp.gate, grp.gate_stride, grp.up, grp.up_stride,
+                                      q8_in, 0, q8_ff, expert_dim, expert_ff, k, swiglu_clamp, grp.index, stream);
+        if (!fused_routed) {
+            // w13: gate and up in one launch when they are the same type. Same activation, same shape, same
+            // expert index - only the bank and the output differ.
+            static const bool compact_pair_gu=[] {
+                const char* e=std::getenv("STRATA_HY4_FLASH_COMPACT_PAIR_GU");return e&&std::atoi(e)!=0;
+            }();
+            static const bool resident_pair_gu=[] {
+                const char* e=std::getenv("STRATA_HY4_FLASH_RESIDENT_PAIR_GU");return e&&std::atoi(e)!=0;
+            }();
+            // Separate opt-in for the resident half of the two-phase partial-cache path.
+            // Single-phase and fully resident paths retain their original PDL dispatch.
+            const bool pair_requested=(compact_pair_gu && compact_miss && phase==1) ||
+                (resident_pair_gu && asynchronous && !single_phase && phase==0);
+            const bool compact_paired=pair_requested && w.gate_exps_type==w.up_exps_type &&
+                own::mmvq_grouped_compact_pair(w.gate_exps_type,grp.gate,grp.gate_stride,
+                    grp.up,grp.up_stride,q8_in,0,e_gate,e_up,expert_dim,expert_ff,k,stream,grp.index,ctx_n_tok);
+            // Report the first use of this path when tracing is enabled.
+            if (compact_paired) {
+                static int said = 0;
+                if (said++ == 0)
+                    std::fprintf(stderr, "HY4_FLASH_PAIR_GU engaged: type %d, phase %d, %s\n", w.gate_exps_type, phase,
+                                 asynchronous ? (single_phase ? "async single-phase" : "async two-phase")
+                                              : "synchronous");
+            }
+            if (!compact_paired && ((compact_miss && phase == 1) || w.gate_exps_type != w.up_exps_type ||
+                !own::mmvq_grouped_pair(w.gate_exps_type, grp.gate, grp.gate_stride, grp.up,
+                                                   grp.up_stride, q8_in, 0, e_gate, e_up, expert_dim,
+                                                   expert_ff, k, stream, grp.index, ctx_n_tok))) {
+                (compact_miss && phase == 1 ? own::mmvq_grouped_compact_miss : own::mmvq_grouped_context)(w.gate_exps_type, grp.gate, grp.gate_stride, q8_in, 0,
+                                                     e_gate, expert_dim, expert_ff, k, stream, grp.index, ctx_n_tok);
+                (compact_miss && phase == 1 ? own::mmvq_grouped_compact_miss : own::mmvq_grouped_context)(w.up_exps_type, grp.up, grp.up_stride, q8_in, 0, e_up,
+                                                     expert_dim, expert_ff, k, stream, grp.index, ctx_n_tok);
+            }
+            if (trace != nullptr && t == 0 && asynchronous) {
+                expert_trace_masked_k<<<grid_for(expert_ff),kBlock,0,static_cast<cudaStream_t>(stream)>>>(
+                    e_gate,e_up,trace_gate,trace_up,grp.index,expert_ff);
+            }
+            if (trace != nullptr && t == 0 && !asynchronous) {
+                // Save the first routed expert's projections before SwiGLU overwrites the gate.
+                cudaMemcpyAsync(trace_gate, e_gate, (std::size_t) expert_ff * sizeof(float),
+                                cudaMemcpyDeviceToDevice, static_cast<cudaStream_t>(stream));
+                cudaMemcpyAsync(trace_up, e_up, (std::size_t) expert_ff * sizeof(float),
+                                cudaMemcpyDeviceToDevice, static_cast<cudaStream_t>(stream));
+            }
+            // Fuse clamped SwiGLU and Q8_1 quantization across the selected experts.
+            if (asynchronous && (!single_phase || w.async_group->cpu_parts != nullptr))
+                own::swiglu_clamp_quantize_act_masked(e_gate,e_up,q8_ff,expert_ff,k,swiglu_clamp,grp.index,stream);
+            else own::swiglu_clamp_quantize_act(e_gate, e_up, q8_ff, expert_ff, k, swiglu_clamp, stream);
         }
-        if (!compact_paired && ((compact_miss && phase == 1) || w.gate_exps_type != w.up_exps_type ||
-            !own::mmvq_grouped_pair(w.gate_exps_type, grp.gate, grp.gate_stride, grp.up,
-                                               grp.up_stride, q8_in, 0, e_gate, e_up, expert_dim,
-                                               expert_ff, k, stream, grp.index, ctx_n_tok))) {
-            (compact_miss && phase == 1 ? own::mmvq_grouped_compact_miss : own::mmvq_grouped_context)(w.gate_exps_type, grp.gate, grp.gate_stride, q8_in, 0,
-                                                 e_gate, expert_dim, expert_ff, k, stream, grp.index, ctx_n_tok);
-            (compact_miss && phase == 1 ? own::mmvq_grouped_compact_miss : own::mmvq_grouped_context)(w.up_exps_type, grp.up, grp.up_stride, q8_in, 0, e_up,
-                                                 expert_dim, expert_ff, k, stream, grp.index, ctx_n_tok);
-        }
-        if (trace != nullptr && t == 0 && asynchronous) {
-            expert_trace_masked_k<<<grid_for(expert_ff),kBlock,0,static_cast<cudaStream_t>(stream)>>>(
-                e_gate,e_up,trace_gate,trace_up,grp.index,expert_ff);
-        }
-        if (trace != nullptr && t == 0 && !asynchronous) {
-            // Save the first routed expert's projections before SwiGLU overwrites the gate.
-            cudaMemcpyAsync(trace_gate, e_gate, (std::size_t) expert_ff * sizeof(float),
-                            cudaMemcpyDeviceToDevice, static_cast<cudaStream_t>(stream));
-            cudaMemcpyAsync(trace_up, e_up, (std::size_t) expert_ff * sizeof(float),
-                            cudaMemcpyDeviceToDevice, static_cast<cudaStream_t>(stream));
-        }
-        // Fuse clamped SwiGLU and Q8_1 quantization across the selected experts.
-        if (asynchronous && (!single_phase || w.async_group->cpu_parts != nullptr))
-            own::swiglu_clamp_quantize_act_masked(e_gate,e_up,q8_ff,expert_ff,k,swiglu_clamp,grp.index,stream);
-        else own::swiglu_clamp_quantize_act(e_gate, e_up, q8_ff, expert_ff, k, swiglu_clamp, stream);
         // The parts are [expert_dim, k, n_tok]: token-major with the k experts contiguous, which is both
         // what the grouped kernel writes and what own::moe_combine_multi reads.
         (compact_miss && phase == 1 ? own::mmvq_grouped_compact_miss : own::mmvq_grouped_context)(w.down_exps_type, grp.down, grp.down_stride, q8_ff, q8_col,
@@ -3560,9 +3673,21 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     if (fork_shared && cudaStreamWaitEvent(static_cast<cudaStream_t>(stream),
             static_cast<cudaEvent_t>(w.async_group->shared_join_event), 0) != cudaSuccess)
         throw std::runtime_error("latent_moe: async shared branch join");
-    launch_pdl(add_inplace_k, grid_for((long long) n_embd * n_tok), kBlock, 0,
-               static_cast<cudaStream_t>(stream), out, shexp, (long long) n_embd * n_tok);
-    own::rms_norm_weighted_wide(out, w.post_norm, n_tok, n_embd, rms_eps, stream);
+    if (attn_fuse_decode_on()) {
+        if (n_embd <= 256)
+            launch_pdl(add_rms_norm_k<64>, dim3(static_cast<unsigned>(n_tok)), dim3(64), 0,
+                       static_cast<cudaStream_t>(stream), out, shexp, w.post_norm, n_embd, rms_eps);
+        else if (n_embd <= 2048)
+            launch_pdl(add_rms_norm_k<256>, dim3(static_cast<unsigned>(n_tok)), dim3(256), 0,
+                       static_cast<cudaStream_t>(stream), out, shexp, w.post_norm, n_embd, rms_eps);
+        else
+            launch_pdl(add_rms_norm_k<512>, dim3(static_cast<unsigned>(n_tok)), dim3(512), 0,
+                       static_cast<cudaStream_t>(stream), out, shexp, w.post_norm, n_embd, rms_eps);
+    } else {
+        launch_pdl(add_inplace_k, grid_for((long long) n_embd * n_tok), kBlock, 0,
+                   static_cast<cudaStream_t>(stream), out, shexp, (long long) n_embd * n_tok);
+        own::rms_norm_weighted_wide(out, w.post_norm, n_tok, n_embd, rms_eps, stream);
+    }
 
     if(windowed)window_done_k<<<1,32,0,static_cast<cudaStream_t>(stream)>>>(w.window->mailbox);
     if (asynchronous) {
