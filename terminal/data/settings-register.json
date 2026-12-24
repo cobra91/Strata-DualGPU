@@ -25935,6 +25935,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HY4_FLASH_DFLY_NO_WINDOW",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/dfly_loop.cpp",
+     "line": 204,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Disable verify-window offload during DFly speculative decode (default 0).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HY4_FLASH_DFLY_PQ_CHECK",
    "backends": [
     "cuda-hip"
@@ -26929,6 +26957,34 @@
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_PEER_PROMOTE_HITS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 1250,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "4",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "",
+   "note": "Consecutive peer-GPU hits before promoting an expert to CUDA0 (default 4, 0 disables).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -27954,6 +28010,34 @@
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_SKIP_LAST_FFN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 5336,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Skip FFN/MoE for non-final prompt tokens on the last trunk layer when only last-row logits are requested (default 0).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -103798,5 +103882,6 @@
     "terminal/strata_control/glimmer_fit.py": "\"vision_mode\": \"--vision-mode\""
    }
   }
- ]
+ ],
+ "count": 2585
 }

@@ -294,9 +294,13 @@ int main(int argc, char** argv) {
     if (argc > 1) g_iters = std::atoi(argv[1]);
     const std::string sec = argc > 2 ? argv[2] : "all";
     ck(cudaStreamCreate(&S));
-    cudaDeviceProp prop;
-    cudaGetDeviceProperties(&prop, 0);
-    g_peak = 2.0 * prop.memoryClockRate * 1e3 * (prop.memoryBusWidth / 8) / 1e9;
+    int dev = 0;
+    ck(cudaGetDevice(&dev));
+    cudaDeviceProp prop{};
+    ck(cudaGetDeviceProperties(&prop, dev));
+    int mem_clock = 0;
+    ck(cudaDeviceGetAttribute(&mem_clock, cudaDevAttrMemoryClockRate, dev));
+    g_peak = 2.0 * mem_clock * 1e3 * (prop.memoryBusWidth / 8) / 1e9;
     std::printf("device %s, theoretical peak %.0f GB/s\n", prop.name, g_peak);
     if (sec == "all" || sec == "single") section_single();
     if (sec == "all" || sec == "heads") section_heads();

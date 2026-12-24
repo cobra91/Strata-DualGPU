@@ -3769,8 +3769,6 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     };
     cudaStream_t stream{};
     {
-        int dev = 0;
-        cudaGetDevice(&dev);
         int prio_lo = 0, prio_hi = 0;
         if (cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi) == cudaSuccess &&
             cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, prio_hi) == cudaSuccess) {
@@ -3779,16 +3777,6 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             err = "forward_prefill: no CUDA stream";
             return false;
         }
-        static std::once_flag s_runtime_tuned;
-        std::call_once(s_runtime_tuned, [dev]() {
-            cudaDeviceProp prop{};
-            if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.major >= 12 &&
-                prop.persistingL2CacheMaxSize > 0) {
-                const std::size_t l2 = std::min<std::size_t>(std::size_t(16) << 20,
-                                                             (std::size_t) prop.persistingL2CacheMaxSize);
-                cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, l2);
-            }
-        });
     }
     struct StreamGuard {
         cudaStream_t s;
