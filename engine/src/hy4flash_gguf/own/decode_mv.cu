@@ -339,11 +339,12 @@ __device__ __forceinline__ void row_q6_k(const char* const (&wr)[S], int nsb, co
 
 __device__ __forceinline__ int pack_signed_u32(uint32_t g, uint32_t sign_nibble) {
     // Negate byte i in g when bit i of sign_nibble is set (exact two's complement per lane).
-    const uint32_t mask = ((sign_nibble & 1u) ? 0x000000FFu : 0u) |
-                          ((sign_nibble & 2u) ? 0x0000FF00u : 0u) |
-                          ((sign_nibble & 4u) ? 0x00FF0000u : 0u) |
-                          ((sign_nibble & 8u) ? 0xFF000000u : 0u);
-    return static_cast<int>(__vadd4(g ^ mask, mask & 0x01010101u));
+    // Portable SWAR bytewise add (no cross-byte carries, avoids non-portable __vadd4).
+    const uint32_t m01 = ((sign_nibble & 0x0Fu) * 0x00204081u) & 0x01010101u;
+    const uint32_t mask = m01 * 0xFFu;
+    const uint32_t x = g ^ mask;
+    const uint32_t lo = (x & 0x7F7F7F7Fu) + m01;
+    return static_cast<int>(lo ^ (x & 0x80808080u));
 }
 
 template <int NC, int S>
@@ -382,9 +383,9 @@ __device__ __forceinline__ void row_iq2_s(const char* const (&wr)[S], int nb, co
                     const float da = *reinterpret_cast<const float*>(xb + c * cs + d_off);
                     int isum0 = 0, isum1 = 0;
                     #pragma unroll
-                    for (int i = 0; i < 4; ++i) isum0 = __dp4a(wp[i], xq4[i], isum0);
+                    for (int i = 0; i < 4; ++i) isum0 = dp4a_s8(wp[i], xq4[i], isum0);
                     #pragma unroll
-                    for (int i = 4; i < 8; ++i) isum1 = __dp4a(wp[i], xq4[i], isum1);
+                    for (int i = 4; i < 8; ++i) isum1 = dp4a_s8(wp[i], xq4[i], isum1);
                     acc[s][c] = __fmaf_rn(float(isum0), db0 * da, acc[s][c]);
                     acc[s][c] = __fmaf_rn(float(isum1), db1 * da, acc[s][c]);
                 }
@@ -428,7 +429,7 @@ __device__ __forceinline__ void row_iq3_s(const char* const (&wr)[S], int nb, co
                     const float da = *reinterpret_cast<const float*>(xb + c * cs + d_off);
                     int isum = 0;
                     #pragma unroll
-                    for (int i = 0; i < 8; ++i) isum = __dp4a(wp[i], xq4[i], isum);
+                    for (int i = 0; i < 8; ++i) isum = dp4a_s8(wp[i], xq4[i], isum);
                     acc[s][c] = __fmaf_rn(float(isum), db * da, acc[s][c]);
                 }
             }
@@ -466,7 +467,7 @@ __device__ __forceinline__ void row_iq3_xxs(const char* const (&wr)[S], int nb, 
                     const float da = *reinterpret_cast<const float*>(xb + c * cs + d_off);
                     int isum = 0;
                     #pragma unroll
-                    for (int i = 0; i < 8; ++i) isum = __dp4a(wp[i], xq4[i], isum);
+                    for (int i = 0; i < 8; ++i) isum = dp4a_s8(wp[i], xq4[i], isum);
                     acc[s][c] = __fmaf_rn(float(isum), db * da, acc[s][c]);
                 }
             }
@@ -511,7 +512,7 @@ __device__ __forceinline__ void row_iq4_xs(const char* const (&wr)[S], int nb, c
                     const float da = *reinterpret_cast<const float*>(xb + c * cs + d_off);
                     int isum = 0;
                     #pragma unroll
-                    for (int i = 0; i < 8; ++i) isum = __dp4a(wp[i], xq4[i], isum);
+                    for (int i = 0; i < 8; ++i) isum = dp4a_s8(wp[i], xq4[i], isum);
                     acc[s][c] = __fmaf_rn(float(isum), dl * da, acc[s][c]);
                 }
             }
@@ -550,7 +551,7 @@ __device__ __forceinline__ void row_iq2_xxs(const char* const (&wr)[S], int nb, 
                     const float da = *reinterpret_cast<const float*>(xb + c * cs + d_off);
                     int isum = 0;
                     #pragma unroll
-                    for (int i = 0; i < 8; ++i) isum = __dp4a(wp[i], xq4[i], isum);
+                    for (int i = 0; i < 8; ++i) isum = dp4a_s8(wp[i], xq4[i], isum);
                     acc[s][c] = __fmaf_rn(float(isum), db * da, acc[s][c]);
                 }
             }
@@ -590,9 +591,9 @@ __device__ __forceinline__ void row_iq2_xs(const char* const (&wr)[S], int nb, c
                     const float da = *reinterpret_cast<const float*>(xb + c * cs + d_off);
                     int isum0 = 0, isum1 = 0;
                     #pragma unroll
-                    for (int i = 0; i < 4; ++i) isum0 = __dp4a(wp[i], xq4[i], isum0);
+                    for (int i = 0; i < 4; ++i) isum0 = dp4a_s8(wp[i], xq4[i], isum0);
                     #pragma unroll
-                    for (int i = 4; i < 8; ++i) isum1 = __dp4a(wp[i], xq4[i], isum1);
+                    for (int i = 4; i < 8; ++i) isum1 = dp4a_s8(wp[i], xq4[i], isum1);
                     acc[s][c] = __fmaf_rn(float(isum0), db0 * da, acc[s][c]);
                     acc[s][c] = __fmaf_rn(float(isum1), db1 * da, acc[s][c]);
                 }
@@ -761,7 +762,7 @@ __device__ __forceinline__ void row_mxfp4(const char* const (&wr)[S], int nb, co
                     const float da = *reinterpret_cast<const float*>(xb + c * cs + d_off);
                     int isum = 0;
                     #pragma unroll
-                    for (int i = 0; i < 8; ++i) isum = __dp4a(wp[i], xq4[i], isum);
+                    for (int i = 0; i < 8; ++i) isum = dp4a_s8(wp[i], xq4[i], isum);
                     acc[s][c] = __fmaf_rn(float(isum), d * da, acc[s][c]);
                 }
             }
