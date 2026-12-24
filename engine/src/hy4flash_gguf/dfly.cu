@@ -10,11 +10,16 @@
 #include "strata/hy4flash_gguf/own.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#include "own/act_quant.cuh"
+#include "own/swiglu_math.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -212,26 +217,7 @@ __global__ void fill_block_embed_k(float* __restrict__ x, const float* __restric
         dst[i] = src[i];
 }
 
-/// c = sigmoid(w . concat(h0, h1) + b), one block; exact same loop and reduction order as confidence_k.
-__global__ void confidence_pair_k(const float* __restrict__ h0, int n0, const float* __restrict__ h1, int n1,
-                                  const float* __restrict__ w, const float* __restrict__ b, float* __restrict__ out) {
-    __shared__ float part[kThreads];
-    const int total = n0 + n1;
-    float s = 0.f;
-    for (int i = (int) threadIdx.x; i < total; i += (int) blockDim.x) {
-        const float hv = (i < n0) ? h0[i] : h1[i - n0];
-        s += hv * w[i];
-    }
-    part[threadIdx.x] = s;
-    __syncthreads();
-    for (int k = (int) blockDim.x / 2; k > 0; k >>= 1) {
-        if ((int) threadIdx.x < k) part[threadIdx.x] += part[threadIdx.x + k];
-        __syncthreads();
-    }
-    if (threadIdx.x == 0) out[0] = 1.f / (1.f + expf(-(part[0] + b[0])));
-}
-
-constexpr int kFusedArgBlocks = 128;
+constexpr int kFusedArgBlocks = 256;
 
 struct FusedArgRow {
     unsigned counter;
@@ -240,6 +226,538 @@ struct FusedArgRow {
     int32_t i[kFusedArgBlocks];
     uint32_t nf[kFusedArgBlocks];
 };
+
+struct DraftRoundOut {
+    int32_t ids[DflyDrafter::kMaxK];
+    float conf[DflyDrafter::kMaxK];
+    uint32_t flags[DflyDrafter::kMaxK * kernels::kNonfiniteBlocks];
+};
+
+int own_rms_threads(int cols) { return cols <= 256 ? 64 : cols <= 2048 ? 256 : 512; }
+
+bool dfly_dequant_supported(int type, int cols) {
+    if (cols < 1) return false;
+    if (type == own::kTypeQ8_0) return cols % 32 == 0;
+    if (type == own::kTypeQ4_K || type == own::kTypeQ6_K) return cols % 256 == 0;
+    return type == own::kTypeBF16 || type == own::kTypeF16 || type == own::kTypeF32;
+}
+
+__device__ __forceinline__ int dfly_dp4a_s8(int a, int b, int c) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+    return __dp4a(a, b, c);
+#else
+    int r = c;
+    r += ((a << 24) >> 24) * ((b << 24) >> 24);
+    r += ((a << 16) >> 24) * ((b << 16) >> 24);
+    r += ((a << 8) >> 24) * ((b << 8) >> 24);
+    r += (a >> 24) * (b >> 24);
+    return r;
+#endif
+}
+
+__device__ __forceinline__ float dfly_h2f(unsigned bits) {
+    return __half2float(__ushort_as_half(static_cast<unsigned short>(bits)));
+}
+
+__device__ __forceinline__ void dfly_q8_load_half(const char* wp, int part, float& dw,
+                                                  unsigned& v0, unsigned& v1, unsigned& v2, unsigned& v3) {
+    dw = dfly_h2f(__ldg(reinterpret_cast<const unsigned short*>(wp)));
+    const char* a = wp + 2 + 16 * part;
+    const std::uintptr_t ua = reinterpret_cast<std::uintptr_t>(a);
+    const char* base = reinterpret_cast<const char*>(ua & ~static_cast<std::uintptr_t>(3));
+    const unsigned sh = static_cast<unsigned>(ua & 2u) * 8u;
+    const unsigned w0 = __ldg(reinterpret_cast<const unsigned*>(base));
+    const unsigned w1 = __ldg(reinterpret_cast<const unsigned*>(base + 4));
+    const unsigned w2 = __ldg(reinterpret_cast<const unsigned*>(base + 8));
+    const unsigned w3 = __ldg(reinterpret_cast<const unsigned*>(base + 12));
+    const unsigned tl = __ldg(reinterpret_cast<const unsigned short*>(a + 14));
+    v0 = __funnelshift_r(w0, w1, sh);
+    v1 = __funnelshift_r(w1, w2, sh);
+    v2 = __funnelshift_r(w2, w3, sh);
+    v3 = __funnelshift_r(w3, tl, sh);
+}
+
+/// Exact match to own/decode_misc.cu:dequant_k for the 6 supported weight types.
+__device__ __forceinline__ float dfly_dequant_elem(int type, const unsigned char* blocks, long long r, int c,
+                                                   int cols) {
+    switch (type) {
+        case own::kTypeQ8_0: {
+            const unsigned char* b = blocks + (r * (cols / 32) + c / 32) * 34;
+            const float d = dfly_h2f(b[0] | (b[1] << 8));
+            return __fmul_rn(d, (float) (int) (signed char) b[2 + (c & 31)]);
+        }
+        case own::kTypeQ4_K: {
+            const unsigned char* b = blocks + (r * (cols / 256) + c / 256) * 144;
+            const int i = c & 255, g = i >> 6, hh = (i >> 5) & 1, l = i & 31, j = 2 * g + hh;
+            const float d = dfly_h2f(b[0] | (b[1] << 8)), dmin = dfly_h2f(b[2] | (b[3] << 8));
+            const unsigned char* sc = b + 4;
+            int s, m;
+            if (j < 4) {
+                s = sc[j] & 63;
+                m = sc[j + 4] & 63;
+            } else {
+                s = (sc[j + 4] & 15) | ((sc[j - 4] >> 6) << 4);
+                m = (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4);
+            }
+            const unsigned char qb = b[16 + 32 * g + l];
+            const int q = hh ? (qb >> 4) : (qb & 15);
+            return __fsub_rn(__fmul_rn(__fmul_rn(d, (float) s), (float) q), __fmul_rn(dmin, (float) m));
+        }
+        case own::kTypeQ6_K: {
+            const unsigned char* b = blocks + (r * (cols / 256) + c / 256) * 210;
+            const int i = c & 255, n = i >> 7, p = (i >> 5) & 3, l = i & 31;
+            const unsigned char qlb = b[64 * n + (p & 1) * 32 + l];
+            const int low4 = (p >> 1) ? (qlb >> 4) : (qlb & 15);
+            const int high2 = (b[128 + 32 * n + l] >> (2 * p)) & 3;
+            const int q = low4 + 16 * high2 - 32;
+            const int sc = (int) (signed char) b[192 + 8 * n + 2 * p + (l >> 4)];
+            const float d = dfly_h2f(b[208] | (b[209] << 8));
+            return __fmul_rn(__fmul_rn(d, (float) sc), (float) q);
+        }
+        case own::kTypeBF16: {
+            const unsigned short* h = reinterpret_cast<const unsigned short*>(blocks) + r * cols + c;
+            return __uint_as_float(((unsigned) *h) << 16);
+        }
+        case own::kTypeF16: {
+            const unsigned short* h = reinterpret_cast<const unsigned short*>(blocks) + r * cols + c;
+            return dfly_h2f(*h);
+        }
+        default: {
+            return reinterpret_cast<const float*>(blocks)[r * cols + c];
+        }
+    }
+}
+
+/// Warp-cooperative Rule-E quantizer (32 lanes = 1 block of 32 floats) into decode image SoA arrays.
+/// Zero local arrays (STACK:0); bit-identical to own::store_dec_block.
+__device__ __forceinline__ void dfly_warp_quant_store_dec(float val, char* col_q, float* col_d, float* col_s,
+                                                          int blk_idx) {
+    const int lane = (int) (threadIdx.x & 31);
+    float amax = fabsf(val);
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 16));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    const bool live = amax >= own::kActFlush;
+    const float id = live ? __fdiv_rn(127.0f, amax) : 0.0f;
+    float r = own::round_half_away_dev(__fmul_rn(val, id));
+    r = fminf(127.0f, fmaxf(-127.0f, r));
+    const int qi = static_cast<int>(r);
+    const unsigned b0 = static_cast<unsigned>(qi) & 0xffu;
+    const unsigned b1 = static_cast<unsigned>(__shfl_down_sync(0xffffffffu, qi, 1)) & 0xffu;
+    const unsigned b2 = static_cast<unsigned>(__shfl_down_sync(0xffffffffu, qi, 2)) & 0xffu;
+    const unsigned b3 = static_cast<unsigned>(__shfl_down_sync(0xffffffffu, qi, 3)) & 0xffu;
+    if ((lane & 3) == 0) {
+        const unsigned word = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        reinterpret_cast<unsigned*>(col_q + 32 * (size_t) blk_idx)[lane >> 2] = word;
+    }
+    int sq = qi;
+    sq += __shfl_xor_sync(0xffffffffu, sq, 16);
+    sq += __shfl_xor_sync(0xffffffffu, sq, 8);
+    sq += __shfl_xor_sync(0xffffffffu, sq, 4);
+    sq += __shfl_xor_sync(0xffffffffu, sq, 2);
+    sq += __shfl_xor_sync(0xffffffffu, sq, 1);
+    if (lane == 0) {
+        const float d = live ? __fdiv_rn(amax, 127.0f) : 0.0f;
+        col_d[blk_idx] = d;
+        col_s[blk_idx] = __fmul_rn(d, static_cast<float>(sq));
+    }
+}
+
+/// Warp-cooperative Rule-E quantizer storing (q, d) into 16-byte aligned shared memory for Q8_0 matvec.
+__device__ __forceinline__ void dfly_warp_quant_to_smem(float val, int8_t* sq_out, float* sd_out, int blk_idx) {
+    const int lane = (int) (threadIdx.x & 31);
+    float amax = fabsf(val);
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 16));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    const bool live = amax >= own::kActFlush;
+    const float id = live ? __fdiv_rn(127.0f, amax) : 0.0f;
+    float r = own::round_half_away_dev(__fmul_rn(val, id));
+    r = fminf(127.0f, fmaxf(-127.0f, r));
+    const int qi = static_cast<int>(r);
+    const unsigned b0 = static_cast<unsigned>(qi) & 0xffu;
+    const unsigned b1 = static_cast<unsigned>(__shfl_down_sync(0xffffffffu, qi, 1)) & 0xffu;
+    const unsigned b2 = static_cast<unsigned>(__shfl_down_sync(0xffffffffu, qi, 2)) & 0xffu;
+    const unsigned b3 = static_cast<unsigned>(__shfl_down_sync(0xffffffffu, qi, 3)) & 0xffu;
+    if ((lane & 3) == 0) {
+        const unsigned word = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        reinterpret_cast<unsigned*>(sq_out + 32 * (size_t) blk_idx)[lane >> 2] = word;
+    }
+    if (lane == 0) {
+        sd_out[blk_idx] = live ? __fdiv_rn(amax, 127.0f) : 0.0f;
+    }
+}
+
+/// Fused prep for graph replay: fills d_pos, d_pq, d_ctx_hidden, dequants anchor into e0, and fills x[0..w).
+__global__ __launch_bounds__(kThreads) void draft_prep_fused_k(
+    const DraftRoundParams* __restrict__ p, const unsigned char* __restrict__ emb_src, int emb_type,
+    int vocab, int n_embd, int w, int n_head, const float* __restrict__ emask,
+    int32_t* __restrict__ d_pos, int32_t* __restrict__ d_pq, float* __restrict__ d_ctx_hidden,
+    float* __restrict__ e0, float* __restrict__ x) {
+    const int32_t a = p->a;
+    const int32_t r_raw = p->anchor;
+    const long long r = (r_raw >= 0 && r_raw < vocab) ? r_raw : 0;
+    const float* src_h = p->ctx_hidden;
+    const std::size_t idx0 = (std::size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const std::size_t stride = (std::size_t) gridDim.x * blockDim.x;
+    const std::size_t pq_n = (std::size_t) w * (std::size_t) n_head;
+    for (std::size_t i = idx0; i < (std::size_t) w; i += stride) {
+        d_pos[i] = a + (int32_t) i;
+        d_pq[i] = a + (int32_t) i + 1;
+    }
+    for (std::size_t i = idx0; i < pq_n; i += stride)
+        d_pq[(std::size_t) w + i] = (int32_t) (i / (std::size_t) w);
+    for (std::size_t i = idx0; i < (std::size_t) n_embd; i += stride) {
+        d_ctx_hidden[i] = src_h[i];
+        const float ev = dfly_dequant_elem(emb_type, emb_src, r, (int) i, n_embd);
+        e0[i] = ev;
+        x[i] = ev;
+        const float mv = emask[i];
+        for (int row = 1; row < w; ++row) x[(std::size_t) row * n_embd + i] = mv;
+    }
+}
+
+/// Fused fuse012 gate_add across up to 3 rows in one pass (reads f_delta once).
+__global__ __launch_bounds__(kThreads) void gate_add_fuse012_k(
+    float* __restrict__ x, const float* __restrict__ d,
+    const float* __restrict__ g0, const float* __restrict__ g1, const float* __restrict__ g2,
+    int n, int rows) {
+    for (int i = (int) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int) gridDim.x * blockDim.x) {
+        const float di = d[i];
+        x[i] = __fadd_rn(x[i], __fmul_rn(di, g0[i]));
+        if (rows > 1) x[(std::size_t) n + i] = __fadd_rn(x[(std::size_t) n + i], __fmul_rn(di, g1[i]));
+        if (rows > 2) x[(std::size_t) 2 * n + i] = __fadd_rn(x[(std::size_t) 2 * n + i], __fmul_rn(di, g2[i]));
+    }
+}
+
+/// Exact sum-of-squares block reduction matching own/rms_norm.cu (same thread count, butterfly, warp order).
+__device__ __forceinline__ float dfly_rms_inv(float acc, int cols, float eps) {
+    __shared__ float warp_sum[32];
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 16));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 8));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 4));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 2));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 1));
+    if ((threadIdx.x & 31) == 0) warp_sum[threadIdx.x >> 5] = acc;
+    __syncthreads();
+    float total = 0.0f;
+    for (int i = 0; i < (int) (blockDim.x >> 5); ++i) total = __fadd_rn(total, warp_sum[i]);
+    const float mean = __fdiv_rn(total, (float) cols);
+    return __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(mean, eps)));
+}
+
+__device__ __forceinline__ void dfly_block_quant_store_dec(const float* snorm, char* col_q, float* col_d, float* col_s,
+                                                           int cols, int blk_off) {
+    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+    const int nwarps = (int) (blockDim.x >> 5);
+    const int nb = cols >> 5;
+    for (int b = warp; b < nb; b += nwarps) {
+        dfly_warp_quant_store_dec(snorm[b * 32 + lane], col_q, col_d, col_s, blk_off + b);
+    }
+}
+
+/// Fused optional residual add + RMS norm + optional Rule-E quantize.
+/// Exact match to kernels::add_inplace + own::rms_norm_block + own::quantize_act (same thread count & reduction).
+__global__ __launch_bounds__(512) void add_rms_norm_and_quant_k(
+    float* __restrict__ x_mut, const float* __restrict__ x_ro, const float* __restrict__ delta,
+    const float* __restrict__ w, float* __restrict__ out, char* __restrict__ q8,
+    int cols, float eps, std::size_t act_row, std::size_t dsz) {
+    extern __shared__ float snorm[];
+    const long long r = blockIdx.x;
+    float* xmr = x_mut ? (x_mut + r * cols) : nullptr;
+    const float* xr = x_mut ? xmr : (x_ro + r * cols);
+    const float* dr = delta ? (delta + r * cols) : nullptr;
+    float acc = 0.0f;
+    for (int c = (int) threadIdx.x; c < cols; c += (int) blockDim.x) {
+        float v = xr[c];
+        if (dr != nullptr) {
+            v = __fadd_rn(v, dr[c]);
+            xmr[c] = v;
+        }
+        snorm[c] = v;
+        acc = __fmaf_rn(v, v, acc);
+    }
+    const float inv = dfly_rms_inv(acc, cols, eps);
+    float* orow = out ? (out + r * cols) : nullptr;
+    for (int c = (int) threadIdx.x; c < cols; c += (int) blockDim.x) {
+        float v = __fmul_rn(snorm[c], inv);
+        if (w != nullptr) v = __fmul_rn(v, w[c]);
+        if (orow != nullptr) orow[c] = v;
+        snorm[c] = v;
+    }
+    if (q8 == nullptr) return;
+    __syncthreads();
+    char* col_q = q8 + (std::size_t) r * act_row;
+    float* col_d = reinterpret_cast<float*>(col_q + cols);
+    float* col_s = reinterpret_cast<float*>(col_q + cols + dsz);
+    dfly_block_quant_store_dec(snorm, col_q, col_d, col_s, cols, 0);
+}
+
+/// Fused 2-block dual RMS norm + concatenated Rule-E quantize into one 2*cols decode image (replaces 3 launches).
+__global__ __launch_bounds__(512) void dual_rms_norm_quant_k(
+    const float* __restrict__ x0, const float* __restrict__ w0,
+    const float* __restrict__ x1, const float* __restrict__ w1,
+    char* __restrict__ q8, int cols, float eps, std::size_t dsz_2n) {
+    extern __shared__ float snorm[];
+    const int half = (int) blockIdx.x;
+    const float* xr = (half == 0) ? x0 : x1;
+    const float* wr = (half == 0) ? w0 : w1;
+    float acc = 0.0f;
+    for (int c = (int) threadIdx.x; c < cols; c += (int) blockDim.x) {
+        const float v = xr[c];
+        snorm[c] = v;
+        acc = __fmaf_rn(v, v, acc);
+    }
+    const float inv = dfly_rms_inv(acc, cols, eps);
+    for (int c = (int) threadIdx.x; c < cols; c += (int) blockDim.x) {
+        snorm[c] = __fmul_rn(__fmul_rn(snorm[c], inv), wr[c]);
+    }
+    __syncthreads();
+    float* col_d = reinterpret_cast<float*>(q8 + 2 * (std::size_t) cols);
+    float* col_s = reinterpret_cast<float*>(q8 + 2 * (std::size_t) cols + dsz_2n);
+    dfly_block_quant_store_dec(snorm, q8, col_d, col_s, cols, half * (cols >> 5));
+}
+
+/// Fused gather-by-id + dequant + RMS norm + Rule-E quantize for the previous slot's token embedding (1 launch).
+__global__ __launch_bounds__(512) void dequant_emb_rms_norm_quant_k(
+    int emb_type, const unsigned char* __restrict__ emb_src, const int32_t* __restrict__ d_id, int vocab,
+    const float* __restrict__ w, char* __restrict__ q8, int cols, float eps, std::size_t dsz) {
+    extern __shared__ float snorm[];
+    const int r_raw = *d_id;
+    const long long r = (r_raw >= 0 && r_raw < vocab) ? r_raw : 0;
+    float acc = 0.0f;
+    for (int c = (int) threadIdx.x; c < cols; c += (int) blockDim.x) {
+        const float v = dfly_dequant_elem(emb_type, emb_src, r, c, cols);
+        snorm[c] = v;
+        acc = __fmaf_rn(v, v, acc);
+    }
+    const float inv = dfly_rms_inv(acc, cols, eps);
+    for (int c = (int) threadIdx.x; c < cols; c += (int) blockDim.x) {
+        snorm[c] = __fmul_rn(__fmul_rn(snorm[c], inv), w[c]);
+    }
+    __syncthreads();
+    float* col_d = reinterpret_cast<float*>(q8 + cols);
+    float* col_s = reinterpret_cast<float*>(q8 + cols + dsz);
+    dfly_block_quant_store_dec(snorm, q8, col_d, col_s, cols, 0);
+}
+
+/// Hoisted first-half (W_H, blocks 0..n/32-1) of Q8_0 G_C_GATE and G_C_UP batched across all k slots in one read.
+/// Requires n % 512 == 0 so nb_half = n/32 is a multiple of 16 (exact warp-iteration boundary of own::row_q8_0).
+/// Stores per-lane partials [slot][row][2][32] for 0-ULP bit-exact continuation in lc_gate_up_e_swiglu_k.
+template <int NC>
+__global__ __launch_bounds__(128) void lc_gate_up_h_batch_k(
+    const char* __restrict__ w_gate, const char* __restrict__ w_up,
+    const char* __restrict__ x_h, size_t x_stride, int n, int n_corr, int nc,
+    float* __restrict__ acc_h) {
+    const int lane = (int) (threadIdx.x & 31);
+    const int row = (int) blockIdx.x * 4 + (int) (threadIdx.x >> 5);
+    if (row >= n_corr) return;
+    const int nb_half = n >> 5;
+    const size_t w_row_bytes = (size_t) (2 * nb_half) * 34u;
+    const char* wg = w_gate + (size_t) row * w_row_bytes;
+    const char* wu = w_up + (size_t) row * w_row_bytes;
+    const int part = lane & 1;
+    const int bl = lane >> 1;
+    float acc_g[NC], acc_u[NC];
+#pragma unroll
+    for (int j = 0; j < NC; ++j) {
+        acc_g[j] = 0.0f;
+        acc_u[j] = 0.0f;
+    }
+    for (int b0 = 0; b0 < nb_half; b0 += 16) {
+        const int b = b0 + bl;
+        float dw_g, dw_u;
+        unsigned vg0, vg1, vg2, vg3, vu0, vu1, vu2, vu3;
+        dfly_q8_load_half(wg + 34 * b, part, dw_g, vg0, vg1, vg2, vg3);
+        dfly_q8_load_half(wu + 34 * b, part, dw_u, vu0, vu1, vu2, vu3);
+#pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            if (j < nc) {
+                const char* xc = x_h + (size_t) j * x_stride;
+                const float da = __ldg(reinterpret_cast<const float*>(xc + n + 4 * b));
+                const int4 a = __ldg(reinterpret_cast<const int4*>(xc + 32 * (size_t) b + 16 * part));
+                int sg = dfly_dp4a_s8(static_cast<int>(vg0), a.x, 0);
+                sg = dfly_dp4a_s8(static_cast<int>(vg1), a.y, sg);
+                sg = dfly_dp4a_s8(static_cast<int>(vg2), a.z, sg);
+                sg = dfly_dp4a_s8(static_cast<int>(vg3), a.w, sg);
+                acc_g[j] = __fmaf_rn(static_cast<float>(sg), __fmul_rn(dw_g, da), acc_g[j]);
+                int su = dfly_dp4a_s8(static_cast<int>(vu0), a.x, 0);
+                su = dfly_dp4a_s8(static_cast<int>(vu1), a.y, su);
+                su = dfly_dp4a_s8(static_cast<int>(vu2), a.z, su);
+                su = dfly_dp4a_s8(static_cast<int>(vu3), a.w, su);
+                acc_u[j] = __fmaf_rn(static_cast<float>(su), __fmul_rn(dw_u, da), acc_u[j]);
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < NC; ++j) {
+        if (j < nc) {
+            float* dst = acc_h + ((size_t) j * n_corr + row) * 64u;
+            dst[lane] = acc_g[j];
+            dst[32 + lane] = acc_u[j];
+        }
+    }
+}
+
+void launch_lc_gate_up_h_batch(const char* w_gate, const char* w_up, const char* x_h, size_t x_stride,
+                               int n, int n_corr, int k, float* acc_h, cudaStream_t s) {
+    const unsigned grid = (unsigned) ((n_corr + 3) / 4);
+    if (k <= 1) lc_gate_up_h_batch_k<1><<<grid, 128, 0, s>>>(w_gate, w_up, x_h, x_stride, n, n_corr, k, acc_h);
+    else if (k <= 2) lc_gate_up_h_batch_k<2><<<grid, 128, 0, s>>>(w_gate, w_up, x_h, x_stride, n, n_corr, k, acc_h);
+    else if (k <= 4) lc_gate_up_h_batch_k<4><<<grid, 128, 0, s>>>(w_gate, w_up, x_h, x_stride, n, n_corr, k, acc_h);
+    else lc_gate_up_h_batch_k<8><<<grid, 128, 0, s>>>(w_gate, w_up, x_h, x_stride, n, n_corr, k, acc_h);
+}
+
+/// Second-half (W_E, blocks nb_half..2*nb_half-1) of Q8_0 G_C_GATE and G_C_UP resuming from acc_h_step,
+/// followed by exact own::own_silu(gate) * up. 0-ULP bit-exact with own::mmvq_pair + SwiGLU.
+__global__ __launch_bounds__(128) void lc_gate_up_e_swiglu_k(
+    const char* __restrict__ w_gate, const char* __restrict__ w_up,
+    const char* __restrict__ x_e, const float* __restrict__ acc_h_step,
+    float* __restrict__ h_out, int n, int n_corr) {
+    const int lane = (int) (threadIdx.x & 31);
+    const int row = (int) blockIdx.x * 4 + (int) (threadIdx.x >> 5);
+    if (row >= n_corr) return;
+    const int nb_half = n >> 5;
+    const size_t w_row_bytes = (size_t) (2 * nb_half) * 34u;
+    const char* wg = w_gate + (size_t) row * w_row_bytes + (size_t) nb_half * 34u;
+    const char* wu = w_up + (size_t) row * w_row_bytes + (size_t) nb_half * 34u;
+    const int part = lane & 1;
+    const int bl = lane >> 1;
+    const float* ah = acc_h_step + (size_t) row * 64u;
+    float acc_g = __ldg(ah + lane);
+    float acc_u = __ldg(ah + 32 + lane);
+    float dw_g, dw_u, da;
+    unsigned vg0, vg1, vg2, vg3, vu0, vu1, vu2, vu3;
+    int4 a;
+    dfly_q8_load_half(wg + 34 * bl, part, dw_g, vg0, vg1, vg2, vg3);
+    dfly_q8_load_half(wu + 34 * bl, part, dw_u, vu0, vu1, vu2, vu3);
+    da = __ldg(reinterpret_cast<const float*>(x_e + n + 4 * bl));
+    a = __ldg(reinterpret_cast<const int4*>(x_e + 32 * (size_t) bl + 16 * part));
+    for (int b0 = 0; b0 < nb_half; b0 += 16) {
+        const bool more = (b0 + 16 < nb_half);
+        float ndw_g = 0.0f, ndw_u = 0.0f, nda = 0.0f;
+        unsigned nvg0 = 0, nvg1 = 0, nvg2 = 0, nvg3 = 0, nvu0 = 0, nvu1 = 0, nvu2 = 0, nvu3 = 0;
+        int4 na = make_int4(0, 0, 0, 0);
+        if (more) {
+            const int nb_next = b0 + 16 + bl;
+            dfly_q8_load_half(wg + 34 * nb_next, part, ndw_g, nvg0, nvg1, nvg2, nvg3);
+            dfly_q8_load_half(wu + 34 * nb_next, part, ndw_u, nvu0, nvu1, nvu2, nvu3);
+            nda = __ldg(reinterpret_cast<const float*>(x_e + n + 4 * nb_next));
+            na = __ldg(reinterpret_cast<const int4*>(x_e + 32 * (size_t) nb_next + 16 * part));
+        }
+        int sg = dfly_dp4a_s8(static_cast<int>(vg0), a.x, 0);
+        sg = dfly_dp4a_s8(static_cast<int>(vg1), a.y, sg);
+        sg = dfly_dp4a_s8(static_cast<int>(vg2), a.z, sg);
+        sg = dfly_dp4a_s8(static_cast<int>(vg3), a.w, sg);
+        acc_g = __fmaf_rn(static_cast<float>(sg), __fmul_rn(dw_g, da), acc_g);
+        int su = dfly_dp4a_s8(static_cast<int>(vu0), a.x, 0);
+        su = dfly_dp4a_s8(static_cast<int>(vu1), a.y, su);
+        su = dfly_dp4a_s8(static_cast<int>(vu2), a.z, su);
+        su = dfly_dp4a_s8(static_cast<int>(vu3), a.w, su);
+        acc_u = __fmaf_rn(static_cast<float>(su), __fmul_rn(dw_u, da), acc_u);
+        if (!more) break;
+        dw_g = ndw_g; vg0 = nvg0; vg1 = nvg1; vg2 = nvg2; vg3 = nvg3;
+        dw_u = ndw_u; vu0 = nvu0; vu1 = nvu1; vu2 = nvu2; vu3 = nvu3;
+        da = nda; a = na;
+    }
+    acc_g = __fadd_rn(acc_g, __shfl_xor_sync(0xffffffffu, acc_g, 16));
+    acc_g = __fadd_rn(acc_g, __shfl_xor_sync(0xffffffffu, acc_g, 8));
+    acc_g = __fadd_rn(acc_g, __shfl_xor_sync(0xffffffffu, acc_g, 4));
+    acc_g = __fadd_rn(acc_g, __shfl_xor_sync(0xffffffffu, acc_g, 2));
+    acc_g = __fadd_rn(acc_g, __shfl_xor_sync(0xffffffffu, acc_g, 1));
+    acc_u = __fadd_rn(acc_u, __shfl_xor_sync(0xffffffffu, acc_u, 16));
+    acc_u = __fadd_rn(acc_u, __shfl_xor_sync(0xffffffffu, acc_u, 8));
+    acc_u = __fadd_rn(acc_u, __shfl_xor_sync(0xffffffffu, acc_u, 4));
+    acc_u = __fadd_rn(acc_u, __shfl_xor_sync(0xffffffffu, acc_u, 2));
+    acc_u = __fadd_rn(acc_u, __shfl_xor_sync(0xffffffffu, acc_u, 1));
+    if (lane == 0) {
+        h_out[row] = __fmul_rn(own::own_silu(acc_g), acc_u);
+    }
+}
+
+/// Fused Rule-E quantize of h_in[n_corr] into shared memory + Q8_0 G_C_DOWN matvec (n_corr -> lc_rank).
+/// Eliminates cff_q8 DRAM round-trip and swiglu_quantize_act launch; 0-ULP bit-exact with own::mmvq.
+__global__ __launch_bounds__(128) void fused_quant_lc_down_k(
+    const float* __restrict__ h_in, const char* __restrict__ w_down, float* __restrict__ out,
+    int n_corr, int lc_rank) {
+    extern __shared__ unsigned char smem_raw[];
+    int8_t* s_q = reinterpret_cast<int8_t*>(smem_raw);
+    float* s_d = reinterpret_cast<float*>(smem_raw + n_corr);
+    const int warp = (int) (threadIdx.x >> 5);
+    const int lane = (int) (threadIdx.x & 31);
+    const int nb = n_corr >> 5;
+    for (int b = warp; b < nb; b += 4) {
+        dfly_warp_quant_to_smem(h_in[b * 32 + lane], s_q, s_d, b);
+    }
+    __syncthreads();
+    const int row = (int) blockIdx.x * 4 + warp;
+    if (row >= lc_rank) return;
+    const char* wr = w_down + (size_t) row * (size_t) nb * 34u;
+    const int part = lane & 1;
+    const int bl = lane >> 1;
+    float acc = 0.0f;
+    for (int b0 = 0; b0 < nb; b0 += 16) {
+        const int b = b0 + bl;
+        if (b < nb) {
+            float dw;
+            unsigned v0, v1, v2, v3;
+            dfly_q8_load_half(wr + 34 * b, part, dw, v0, v1, v2, v3);
+            const float da = s_d[b];
+            const int4 a = reinterpret_cast<const int4*>(s_q + 32 * (size_t) b + 16 * part)[0];
+            int sum = dfly_dp4a_s8(static_cast<int>(v0), a.x, 0);
+            sum = dfly_dp4a_s8(static_cast<int>(v1), a.y, sum);
+            sum = dfly_dp4a_s8(static_cast<int>(v2), a.z, sum);
+            sum = dfly_dp4a_s8(static_cast<int>(v3), a.w, sum);
+            acc = __fmaf_rn(static_cast<float>(sum), __fmul_rn(dw, da), acc);
+        }
+    }
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 16));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 8));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 4));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 2));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 1));
+    if (lane == 0) out[row] = acc;
+}
+
+/// Batched confidence over all k slots in one launch (grid = k blocks of kThreads).
+/// Exact same loop and reduction order as confidence_k / confidence_pair_k.
+__global__ __launch_bounds__(kThreads) void confidence_batch_k(
+    const float* __restrict__ hs_base, int n,
+    const float* __restrict__ lc_all, int lc_rank,
+    const float* __restrict__ slot_scale, int lc_slots, bool scale_lc,
+    const float* __restrict__ w, const float* __restrict__ b,
+    float* __restrict__ out) {
+    __shared__ float part[kThreads];
+    const int step = (int) blockIdx.x;
+    const float* h0 = hs_base + (std::size_t) step * n;
+    const float* h1 = (lc_all != nullptr) ? (lc_all + (std::size_t) step * lc_rank) : nullptr;
+    const float sc = (scale_lc && slot_scale != nullptr)
+                         ? slot_scale[step < lc_slots ? step : (lc_slots - 1)]
+                         : 1.0f;
+    const int total = n + (h1 != nullptr ? lc_rank : 0);
+    float s = 0.f;
+    for (int i = (int) threadIdx.x; i < total; i += (int) blockDim.x) {
+        float hv;
+        if (i < n) {
+            hv = h0[i];
+        } else {
+            hv = h1[i - n];
+            if (scale_lc) hv = __fmul_rn(hv, sc);
+        }
+        s += hv * w[i];
+    }
+    part[threadIdx.x] = s;
+    __syncthreads();
+    for (int stride = (int) blockDim.x / 2; stride > 0; stride >>= 1) {
+        if ((int) threadIdx.x < stride) part[threadIdx.x] += part[threadIdx.x + stride];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) out[step] = 1.f / (1.f + expf(-(part[0] + b[0])));
+}
 
 __device__ __forceinline__ void dfly_arg_take(float ov, int oi, float& bv, int& bi) {
     if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
@@ -311,6 +829,95 @@ __global__ __launch_bounds__(kThreads) void fused_add_argmax_nonfinite_k(
     any_bad = __syncthreads_or(any_bad);
     if (threadIdx.x == 0) {
         *out_id = bi < n ? bi : 0;
+        sc->counter = 0u;
+    }
+    if ((int) threadIdx.x < kernels::kNonfiniteBlocks) {
+        out_flags[threadIdx.x] = (threadIdx.x == 0 && any_bad) ? 1u : 0u;
+    }
+}
+
+/// Fused single-pass for lc_rank == 128, Q8_0 G_C_OUT: optional pre-scale + Rule-E quantize of lc_delta +
+/// 4-rows/warp (100% warp efficiency) Q8_0 matvec + base[v] add (with optional post-scale) + argmax + nonfinite.
+/// 0-ULP bit-exact with scale_vec_k + quantize_act + mmvq(G_C_OUT) + add/scaled_add + argmax + nonfinite.
+__global__ __launch_bounds__(kThreads) void fused_lc_out_argmax_nonfinite_k(
+    const float* __restrict__ base, const char* __restrict__ w_out, const float* __restrict__ lc_delta,
+    const float* __restrict__ slot_scale, int slot_idx, bool pre_scale, int vocab, int per_block,
+    FusedArgRow* __restrict__ sc, int32_t* __restrict__ out_id, uint32_t* __restrict__ out_flags) {
+    __shared__ alignas(16) int8_t s_q[128];
+    __shared__ float s_da[4];
+    const float sc_val = slot_scale[slot_idx];
+    if (threadIdx.x < 128) {
+        const int blk = (int) (threadIdx.x >> 5);
+        float val = lc_delta[threadIdx.x];
+        if (pre_scale) val = __fmul_rn(val, sc_val);
+        dfly_warp_quant_to_smem(val, s_q, s_da, blk);
+    }
+    __syncthreads();
+
+    const int q = (int) (threadIdx.x & 7);
+    const int b_q = q >> 1;
+    const int part_q = q & 1;
+    const int qw = (int) (threadIdx.x >> 3);
+    const unsigned submask = 0xffu << (threadIdx.x & 24);
+    const int4 a_q = reinterpret_cast<const int4*>(s_q)[q];
+    const float da_q = s_da[b_q];
+
+    const int blk_id = (int) blockIdx.x, nb = (int) gridDim.x;
+    const int lo = blk_id * per_block, hi = min(vocab, lo + per_block);
+    float bv = __int_as_float(0xff800000);
+    int bi = vocab;
+    int bad = 0;
+
+    for (int v0 = lo; v0 < hi; v0 += 32) {
+        const int v = v0 + qw;
+        if (v < hi) {
+            const char* wp = w_out + (size_t) v * 136u + (size_t) b_q * 34u;
+            float dw;
+            unsigned v0w, v1w, v2w, v3w;
+            dfly_q8_load_half(wp, part_q, dw, v0w, v1w, v2w, v3w);
+            int sum = dfly_dp4a_s8(static_cast<int>(v0w), a_q.x, 0);
+            sum = dfly_dp4a_s8(static_cast<int>(v1w), a_q.y, sum);
+            sum = dfly_dp4a_s8(static_cast<int>(v2w), a_q.z, sum);
+            sum = dfly_dp4a_s8(static_cast<int>(v3w), a_q.w, sum);
+            // Match own::row_q8_0 + butterfly1(xor 16, 8, 4, 2, 1) with lanes 8..31 == +0.0f bit-for-bit.
+            float lc_acc = __fmaf_rn(static_cast<float>(sum), __fmul_rn(dw, da_q), 0.0f);
+            lc_acc = __fadd_rn(lc_acc, 0.0f);
+            lc_acc = __fadd_rn(lc_acc, __shfl_xor_sync(submask, lc_acc, 4));
+            lc_acc = __fadd_rn(lc_acc, __shfl_xor_sync(submask, lc_acc, 2));
+            lc_acc = __fadd_rn(lc_acc, __shfl_xor_sync(submask, lc_acc, 1));
+            if (q == 0) {
+                const float val = pre_scale ? __fadd_rn(base[v], lc_acc)
+                                            : __fadd_rn(base[v], __fmul_rn(lc_acc, sc_val));
+                bad |= (__float_as_uint(val) & 0x7f800000u) == 0x7f800000u;
+                if (val > bv) { bv = val; bi = v; }
+            }
+        }
+    }
+    dfly_arg_block(bv, bi, vocab);
+    bad = __syncthreads_or(bad);
+    __shared__ bool last;
+    if (threadIdx.x == 0) {
+        sc->v[blk_id] = bv;
+        sc->i[blk_id] = bi;
+        sc->nf[blk_id] = bad ? 1u : 0u;
+        __threadfence();
+        last = atomicAdd(&sc->counter, 1u) == (unsigned) (nb - 1);
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    bv = __int_as_float(0xff800000);
+    bi = vocab;
+    int any_bad = 0;
+    if ((int) threadIdx.x < nb) {
+        bv = ((volatile const float*) sc->v)[threadIdx.x];
+        bi = ((volatile const int32_t*) sc->i)[threadIdx.x];
+        any_bad = ((volatile const uint32_t*) sc->nf)[threadIdx.x] != 0u ? 1 : 0;
+    }
+    dfly_arg_block(bv, bi, vocab);
+    any_bad = __syncthreads_or(any_bad);
+    if (threadIdx.x == 0) {
+        *out_id = bi < vocab ? bi : 0;
         sc->counter = 0u;
     }
     if ((int) threadIdx.x < kernels::kNonfiniteBlocks) {
@@ -399,14 +1006,15 @@ struct DflyDrafter::Impl {
     std::array<void*, 5> kv_ptr{}, pe_ptr{};
     int max_tokens = 0, max_sel = 0, max_drafts = 0;
     cudaStream_t stream = nullptr;
+    cudaStream_t aux_stream = nullptr;
+    cudaEvent_t ev_gate_fork[5]{};
+    cudaEvent_t ev_gate_join[5]{};
     void* scratch = nullptr;
     std::size_t scratch_bytes = 0;
     bool is_bound = false;
     Pending pending;
     std::array<int32_t, kRows> host_pos{};
     std::vector<int32_t> host_pq;                 // MlaPerQuery's two arrays for this round, staged
-    std::array<int32_t, DflyDrafter::kMaxK> host_ids{};
-    std::array<uint32_t, DflyDrafter::kMaxK * kernels::kNonfiniteBlocks> host_flags{};
     bool pq_ok = false;                           // the attention takes every query in one call a stage
     std::size_t emb_row_bytes = 0;                // one row of the target's token_embd
 
@@ -414,19 +1022,21 @@ struct DflyDrafter::Impl {
     int32_t *d_pos = nullptr, *d_kv_pos = nullptr, *d_sel = nullptr;
     int32_t *d_pq = nullptr, *d_ids = nullptr;    // [W key counts | W * n_head head map]; the k picks
     uint32_t* d_flags = nullptr;                  // logits_nonfinite_rows, a row a slot
+    DraftRoundOut* d_out = nullptr;               // contiguous round outputs (ids, conf, flags)
     void* arg_sc = nullptr;                       // argmax_rows' partials, zero between launches
     FusedArgRow* fused_arg_sc = nullptr;          // fused_add_argmax_nonfinite_k scratch, zero between launches
     uint8_t* emb_row = nullptr;
     float *emask = nullptr, *e0 = nullptr, *eprev = nullptr;
     float *x = nullptr, *u = nullptr, *attn_out = nullptr, *t = nullptr, *ffn_out = nullptr, *hs = nullptr;
     void *u_q8 = nullptr, *t_q8 = nullptr, *f_q8 = nullptr, *ff_q8 = nullptr, *c_q8 = nullptr, *cff_q8 = nullptr,
-         *h_q8 = nullptr;
+         *h_q8 = nullptr, *c_h_q8 = nullptr, *c_e_q8 = nullptr;
     float *f_in = nullptr, *f_delta = nullptr;
     void *proj_sc = nullptr, *abs_sc = nullptr, *att_sc = nullptr, *out_sc = nullptr;
     float *absorbed = nullptr, *kqv = nullptr, *gate = nullptr, *up = nullptr;
     float *c_in = nullptr, *cg = nullptr, *cu = nullptr, *c_delta = nullptr, *h_corr = nullptr, *logits = nullptr,
           *conf = nullptr;
-    float *lc_delta = nullptr, *logits_lc = nullptr, *logits_base = nullptr, *conf_in = nullptr;
+    float *lc_delta = nullptr, *lc_delta_all = nullptr, *lc_acc_h = nullptr, *logits_lc = nullptr,
+          *logits_base = nullptr, *conf_in = nullptr;
     void* lc_q8 = nullptr;
     struct DraftGraph {
         cudaGraphExec_t exec = nullptr;
@@ -436,6 +1046,7 @@ struct DflyDrafter::Impl {
     };
     DraftGraph graphs[DflyDrafter::kMaxK + 1][2]{};
     DraftRoundParams* h_params = nullptr;         // pinned host staging for graph replay
+    DraftRoundOut* h_out = nullptr;               // pinned host staging for single D2H round copy
     DraftRoundParams* d_params = nullptr;         // device copy in scratch
     float* d_ctx_hidden = nullptr;                // fixed device copy of ctx.hidden for graph replay
 
@@ -443,6 +1054,7 @@ struct DflyDrafter::Impl {
 
     void release_binding() {
         if (stream) { cudaStreamSynchronize(stream); }
+        if (aux_stream) { cudaStreamSynchronize(aux_stream); }
         for (int ki = 0; ki <= DflyDrafter::kMaxK; ++ki)
             for (int ei = 0; ei < 2; ++ei) {
                 if (graphs[ki][ei].exec) {
@@ -451,7 +1063,13 @@ struct DflyDrafter::Impl {
                 }
                 graphs[ki][ei] = DraftGraph{};
             }
+        for (int i = 0; i < 5; ++i) {
+            if (ev_gate_join[i]) { cudaEventDestroy(ev_gate_join[i]); ev_gate_join[i] = nullptr; }
+            if (ev_gate_fork[i]) { cudaEventDestroy(ev_gate_fork[i]); ev_gate_fork[i] = nullptr; }
+        }
+        if (aux_stream) { cudaStreamDestroy(aux_stream); aux_stream = nullptr; }
         if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
+        if (h_out) { cudaFreeHost(h_out); h_out = nullptr; }
         if (h_params) { cudaFreeHost(h_params); h_params = nullptr; }
         if (scratch) { cudaFree(scratch); scratch = nullptr; }
         scratch_bytes = 0;
@@ -855,8 +1473,8 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
     const auto f4 = [](long long c) { return (std::size_t) c * 4; };
     plan = {
         {(void**) &m.d_pos, f4(W)},
-        {(void**) &m.d_pq, f4(W + (long long) W * m.n_head)}, {(void**) &m.d_ids, f4(DflyDrafter::kMaxK)},
-        {(void**) &m.d_flags, f4((long long) DflyDrafter::kMaxK * kernels::kNonfiniteBlocks)},
+        {(void**) &m.d_pq, f4(W + (long long) W * m.n_head)},
+        {(void**) &m.d_out, sizeof(DraftRoundOut)},
         {&m.arg_sc, (std::size_t) kernels::argmax_rows_scratch_bytes(1)},
         {(void**) &m.fused_arg_sc, sizeof(FusedArgRow)},
         {(void**) &m.emb_row, m.emb_row_bytes},
@@ -880,16 +1498,20 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
         {(void**) &m.gate, f4((long long) W * m.n_ff)}, {(void**) &m.up, f4((long long) W * m.n_ff)},
         {&m.ff_q8, own::act_size(m.n_ff, W)},
         {(void**) &m.c_in, f4(2 * n)}, {&m.c_q8, own::act_size(2 * n, 1)},
+        {&m.c_h_q8, own::act_size(n, m.has_lc ? DflyDrafter::kMaxK : 1)},
+        {&m.c_e_q8, own::act_size(n, 1)},
         {(void**) &m.cg, f4(m.n_corr)}, {(void**) &m.cu, f4(m.n_corr)},
         {&m.cff_q8, own::act_size(m.n_corr, 1)},
         {(void**) &m.c_delta, f4(n)}, {(void**) &m.h_corr, f4(n)},
         {&m.h_q8, own::act_size(n, m.has_lc ? DflyDrafter::kMaxK : 1)},
         {(void**) &m.lc_delta, f4(std::max(1, m.lc_rank))},
+        {(void**) &m.lc_delta_all, f4((long long) DflyDrafter::kMaxK * std::max(1, m.lc_rank))},
+        {(void**) &m.lc_acc_h, f4(m.has_lc ? (long long) DflyDrafter::kMaxK * m.n_corr * 64 : 1)},
         {(void**) &m.logits_lc, f4(m.has_lc ? m.vocab : 1)},
         {(void**) &m.logits_base, f4(m.has_lc ? (long long) W * m.vocab : 1)},
         {(void**) &m.conf_in, f4(m.conf_with_lc ? (n + m.lc_rank) : 1)},
         {&m.lc_q8, own::act_size(std::max(32, m.lc_rank), 1)},
-        {(void**) &m.logits, f4(m.vocab)}, {(void**) &m.conf, f4(DflyDrafter::kMaxK)},
+        {(void**) &m.logits, f4(m.vocab)},
         {(void**) &m.d_params, sizeof(DraftRoundParams)},
         {(void**) &m.d_ctx_hidden, f4(n)},
     };
@@ -907,6 +1529,9 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
         *e.first = (char*) m.scratch + at;
         at += (e.second + 255) & ~(std::size_t) 255;
     }
+    m.d_ids = m.d_out->ids;
+    m.conf = m.d_out->conf;
+    m.d_flags = m.d_out->flags;
     if (cudaStreamCreateWithFlags(&m.stream, cudaStreamNonBlocking) != cudaSuccess) {
         cudaGetLastError();
         m.stream = nullptr;
@@ -914,11 +1539,27 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
         err = "dfly bind: cannot create a stream";
         return false;
     }
-    if (cudaHostAlloc(&m.h_params, sizeof(DraftRoundParams), cudaHostAllocDefault) != cudaSuccess) {
+    if (cudaStreamCreateWithFlags(&m.aux_stream, cudaStreamNonBlocking) != cudaSuccess) {
         cudaGetLastError();
-        m.h_params = nullptr;
+        m.aux_stream = nullptr;
         m.release_binding();
-        err = "dfly bind: cannot allocate pinned round params";
+        err = "dfly bind: cannot create an aux stream";
+        return false;
+    }
+    for (int i = 0; i < 5; ++i) {
+        if (cudaEventCreateWithFlags(&m.ev_gate_fork[i], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&m.ev_gate_join[i], cudaEventDisableTiming) != cudaSuccess) {
+            cudaGetLastError();
+            m.release_binding();
+            err = "dfly bind: cannot create gate sync events";
+            return false;
+        }
+    }
+    if (cudaHostAlloc(&m.h_params, sizeof(DraftRoundParams), cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(&m.h_out, sizeof(DraftRoundOut), cudaHostAllocDefault) != cudaSuccess) {
+        cudaGetLastError();
+        m.release_binding();
+        err = "dfly bind: cannot allocate pinned round buffers";
         return false;
     }
     try {
@@ -995,7 +1636,9 @@ DflyResult DflyDrafter::propose(int32_t anchor, int a, const DflyContext& ctx, i
         return r;
     } catch (const std::exception& e) {
         err = std::string("dfly propose: ") + e.what();
-        if (cudaStreamSynchronize(m.stream) != cudaSuccess) {
+        const cudaError_t rc1 = cudaStreamSynchronize(m.stream);
+        const cudaError_t rc2 = m.aux_stream ? cudaStreamSynchronize(m.aux_stream) : cudaSuccess;
+        if (rc1 != cudaSuccess || rc2 != cudaSuccess) {
             cudaGetLastError();
             return DflyResult::restart_worker;
         }
@@ -1026,21 +1669,37 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
     (void) cudaGetLastError();
 
     const auto enqueue_body = [&](bool device_params) {
+        const bool can_fused_norm = fuse_lc && n <= 8192 && (n % 32 == 0);
+        const bool emb_deq_ok = dfly_dequant_supported(tw.token_embd_type, n);
+        const int rms_threads = own_rms_threads(n);
+        const std::size_t rms_smem = (std::size_t) n * sizeof(float);
+        const std::size_t act_row_n = own::act_row_size(n);
+        const std::size_t act_dsz_n = own::row_dsz(n);
         MlaPerQuery pq{};
         const float* ctx_h_ptr = ctx.hidden;
         if (device_params) {
-            const long long prep_n = std::max(
-                (long long) n, std::max((long long) emb_row_bytes, (long long) w * (long long) n_head));
-            draft_prep_k<<<blocks_for(prep_n), kThreads, 0, s>>>(
-                d_params, (const uint8_t*) tw.token_embd, emb_row_bytes, vocab, n, w, n_head,
-                d_pos, d_pq, d_ctx_hidden, emb_row);
-            pq.n_kv = d_pq;
-            pq.head_of = d_pq + w;
-            ctx_h_ptr = d_ctx_hidden;
-            if (!own::dequant_f32(tw.token_embd_type, emb_row, 0, 1, n, e0, s))
-                throw std::runtime_error("dequant_f32 failed for anchor embedding (type " +
-                                         std::to_string(tw.token_embd_type) + ")");
-            fill_block_embed_k<<<dim3(blocks_for(n), (unsigned) w), kThreads, 0, s>>>(x, e0, emask, n);
+            if (fuse_lc && emb_deq_ok) {
+                const long long prep_n = std::max((long long) n, (long long) w * (long long) n_head);
+                draft_prep_fused_k<<<blocks_for(prep_n), kThreads, 0, s>>>(
+                    d_params, (const unsigned char*) tw.token_embd, tw.token_embd_type, vocab, n, w, n_head,
+                    emask, d_pos, d_pq, d_ctx_hidden, e0, x);
+                pq.n_kv = d_pq;
+                pq.head_of = d_pq + w;
+                ctx_h_ptr = d_ctx_hidden;
+            } else {
+                const long long prep_n = std::max(
+                    (long long) n, std::max((long long) emb_row_bytes, (long long) w * (long long) n_head));
+                draft_prep_k<<<blocks_for(prep_n), kThreads, 0, s>>>(
+                    d_params, (const uint8_t*) tw.token_embd, emb_row_bytes, vocab, n, w, n_head,
+                    d_pos, d_pq, d_ctx_hidden, emb_row);
+                pq.n_kv = d_pq;
+                pq.head_of = d_pq + w;
+                ctx_h_ptr = d_ctx_hidden;
+                if (!own::dequant_f32(tw.token_embd_type, emb_row, 0, 1, n, e0, s))
+                    throw std::runtime_error("dequant_f32 failed for anchor embedding (type " +
+                                             std::to_string(tw.token_embd_type) + ")");
+                fill_block_embed_k<<<dim3(blocks_for(n), (unsigned) w), kThreads, 0, s>>>(x, e0, emask, n);
+            }
         } else {
             for (int j = 0; j < w; ++j) host_pos[(std::size_t) j] = a + j;
             check(cudaMemcpyAsync(d_pos, host_pos.data(), (std::size_t) w * 4, cudaMemcpyHostToDevice, s), "positions");
@@ -1068,21 +1727,61 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
                           "mask embedding");
             }
         }
-        own::rms_norm_block(e0, F(G_F_ENORM), f_in, 1, n, eps, s);          // E first
-        own::rms_norm_block(ctx_h_ptr, F(G_F_HNORM), f_in + n, 1, n, eps, s); // then H
-        own::quantize_act(f_in, f_q8, 2 * n, 1, s);
+        if (can_fused_norm) {
+            dual_rms_norm_quant_k<<<2, rms_threads, rms_smem, s>>>(
+                e0, F(G_F_ENORM), ctx_h_ptr, F(G_F_HNORM), static_cast<char*>(f_q8), n, eps, own::row_dsz(2 * n));
+        } else {
+            own::rms_norm_block(e0, F(G_F_ENORM), f_in, 1, n, eps, s);          // E first
+            own::rms_norm_block(ctx_h_ptr, F(G_F_HNORM), f_in + n, 1, n, eps, s); // then H
+            own::quantize_act(f_in, f_q8, 2 * n, 1, s);
+        }
         own::mmvq(glob[G_F_EH].type, glob[G_F_EH].p, f_q8, f_delta, 2 * n, n, 1, s);
-        gate_add_k<<<blocks_for(n), kThreads, 0, s>>>(x, f_delta, F(G_F_GATE), n);
-        if (fuse012 && w > 1) gate_add_k<<<blocks_for(n), kThreads, 0, s>>>(x + n, f_delta, F(G_F_GATE1), n);
-        if (fuse012 && w > 2) gate_add_k<<<blocks_for(n), kThreads, 0, s>>>(x + (std::size_t) 2 * n, f_delta, F(G_F_GATE2), n);
+        if (fuse_lc && fuse012 && w > 1) {
+            gate_add_fuse012_k<<<blocks_for(n), kThreads, 0, s>>>(
+                x, f_delta, F(G_F_GATE), F(G_F_GATE1), F(G_F_GATE2), n, w > 2 ? 3 : 2);
+        } else {
+            gate_add_k<<<blocks_for(n), kThreads, 0, s>>>(x, f_delta, F(G_F_GATE), n);
+            if (fuse012 && w > 1) gate_add_k<<<blocks_for(n), kThreads, 0, s>>>(x + n, f_delta, F(G_F_GATE1), n);
+            if (fuse012 && w > 2)
+                gate_add_k<<<blocks_for(n), kThreads, 0, s>>>(x + (std::size_t) 2 * n, f_delta, F(G_F_GATE2), n);
+        }
 
         // ---- five layers
+        if (can_fused_norm) {
+            add_rms_norm_and_quant_k<<<(unsigned) w, rms_threads, rms_smem, s>>>(
+                nullptr, x, nullptr, (const float*) layer[0][L_ATTN_NORM].p, u, static_cast<char*>(u_q8),
+                n, eps, act_row_n, act_dsz_n);
+        }
         const float kq_scale = 1.0f / std::sqrt((float) qk);
+        const bool gate_fork_on = fuse_lc && aux_stream != nullptr;
         for (int i = 0; i < 5; ++i) {
             const Wt* L = layer[i];
             const int blk = layers[(std::size_t) i];
-            norm_q8(x, (const float*) L[L_ATTN_NORM].p, u, u_q8, w, n);
+            if (!can_fused_norm) norm_q8(x, (const float*) L[L_ATTN_NORM].p, u, u_q8, w, n);
             const MatIn u_in = mat_q8_only(u_q8, n);
+            struct GateJoinGuard {
+                cudaStream_t main_s;
+                cudaStream_t aux_s;
+                cudaEvent_t join_ev;
+                bool forked = false;
+                bool join_recorded = false;
+                ~GateJoinGuard() {
+                    if (forked) {
+                        if (!join_recorded) cudaEventRecord(join_ev, aux_s);
+                        cudaStreamWaitEvent(main_s, join_ev, 0);
+                    }
+                }
+            } gate_guard{s, aux_stream, ev_gate_join[i], false, false};
+            cudaEvent_t gate_join = nullptr;
+            if (gate_fork_on) {
+                check(cudaEventRecord(ev_gate_fork[i], s), "gate fork record");
+                check(cudaStreamWaitEvent(aux_stream, ev_gate_fork[i], 0), "gate fork wait");
+                gate_guard.forked = true;
+                mla_gate(L[L_GATE].p, L[L_GATE].type, u_in, n, v_head * n_head, w, out_sc, aux_stream);
+                check(cudaEventRecord(ev_gate_join[i], aux_stream), "gate join record");
+                gate_guard.join_recorded = true;
+                gate_join = ev_gate_join[i];
+            }
             MlaProjected pj{};
             mla_project(u, L[L_Q_A].p, L[L_Q_A].type, (const float*) L[L_Q_A_NORM].p, L[L_Q_B].p, L[L_Q_B].type,
                         L[L_KV_A].p, L[L_KV_A].type, (const float*) L[L_KV_NORM].p, n, q_lora, kv_lora, qk, n_rot,
@@ -1128,10 +1827,17 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
             }
             // gate(u) on the head-wide value, wo, then the DRAFTER's post_attention_norm
             mla_output(kqv, u, L[L_GATE].p, L[L_GATE].type, L[L_WO].p, L[L_WO].type, (const float*) L[L_POST_NORM].p, n,
-                       v_head * n_head, w, eps, attn_out, out_sc, s, u_in);
-            kernels::add_inplace(x, attn_out, (int64_t) w * n, s);
+                       v_head * n_head, w, eps, attn_out, out_sc, s, u_in, gate_join);
+            gate_guard.forked = false;
             // the MLP: no post-FFN norm, so not dense_ffn
-            norm_q8(x, (const float*) L[L_FFN_NORM].p, t, t_q8, w, n);
+            if (can_fused_norm) {
+                add_rms_norm_and_quant_k<<<(unsigned) w, rms_threads, rms_smem, s>>>(
+                    x, nullptr, attn_out, (const float*) L[L_FFN_NORM].p, t, static_cast<char*>(t_q8),
+                    n, eps, act_row_n, act_dsz_n);
+            } else {
+                kernels::add_inplace(x, attn_out, (int64_t) w * n, s);
+                norm_q8(x, (const float*) L[L_FFN_NORM].p, t, t_q8, w, n);
+            }
             if (L[L_FFN_GATE].type != L[L_FFN_UP].type ||
                 !own::mmvq_pair(L[L_FFN_GATE].type, L[L_FFN_GATE].p, L[L_FFN_UP].p, t_q8, gate, up, n, n_ff,
                                 w, s)) {
@@ -1140,9 +1846,20 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
             }
             own::swiglu_quantize_act(gate, up, ff_q8, n_ff, w, s);
             own::mmvq(L[L_FFN_DOWN].type, L[L_FFN_DOWN].p, ff_q8, ffn_out, n_ff, n, w, s);
-            kernels::add_inplace(x, ffn_out, (int64_t) w * n, s);
+            if (can_fused_norm) {
+                if (i < 4) {
+                    add_rms_norm_and_quant_k<<<(unsigned) w, rms_threads, rms_smem, s>>>(
+                        x, nullptr, ffn_out, (const float*) layer[i + 1][L_ATTN_NORM].p, u, static_cast<char*>(u_q8),
+                        n, eps, act_row_n, act_dsz_n);
+                } else {
+                    add_rms_norm_and_quant_k<<<(unsigned) w, rms_threads, rms_smem, s>>>(
+                        x, nullptr, ffn_out, F(G_OUT_NORM), hs, nullptr, n, eps, 0, 0);
+                }
+            } else {
+                kernels::add_inplace(x, ffn_out, (int64_t) w * n, s);
+            }
         }
-        own::rms_norm_block(x, F(G_OUT_NORM), hs, w, n, eps, s);
+        if (!can_fused_norm) own::rms_norm_block(x, F(G_OUT_NORM), hs, w, n, eps, s);
 
         // When has_lc is true, hs[slot_offset..slot_offset+k) has no dependency on d_ids, so hoist the
         // shared target LM head (tw.output) outside the autoregressive correction loop as one batched pass.
@@ -1162,32 +1879,76 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
             }
         }
 
+        // Hoist the W_H half of G_C_GATE/G_C_UP outside the loop when has_lc && fuse_lc (reads W_H once for k slots).
+        const bool fast_lc_split = fuse_lc && has_lc && can_fused_norm && (n % 512 == 0) &&
+                                   glob[G_C_GATE].type == kQ8_0 && glob[G_C_UP].type == kQ8_0 &&
+                                   (n_corr % 32 == 0) && emb_deq_ok;
+        const bool fast_lc_down = fast_lc_split && n_corr <= 8192 && glob[G_C_DOWN].type == kQ8_0;
+        const bool fast_lc_out = fuse_lc && has_lc && lc_rank == 128 && glob[G_C_OUT].type == kQ8_0;
+        if (fast_lc_split) {
+            add_rms_norm_and_quant_k<<<(unsigned) k, rms_threads, rms_smem, s>>>(
+                nullptr, hs + (std::size_t) slot_offset * n, nullptr, F(G_C_HNORM), nullptr,
+                static_cast<char*>(c_h_q8), n, eps, act_row_n, act_dsz_n);
+            add_rms_norm_and_quant_k<<<1, rms_threads, rms_smem, s>>>(
+                nullptr, e0, nullptr, F(G_C_ENORM), nullptr, static_cast<char*>(c_e_q8),
+                n, eps, act_row_n, act_dsz_n);
+            launch_lc_gate_up_h_batch(static_cast<const char*>(glob[G_C_GATE].p),
+                                      static_cast<const char*>(glob[G_C_UP].p),
+                                      static_cast<const char*>(c_h_q8), act_row_n, n, n_corr, k, lc_acc_h, s);
+        }
+
         // Keep correction-head picks on device. Break argmax ties by lowest ID.
-        const int fused_nb = std::min(kFusedArgBlocks, std::max(1, (vocab + 4095) / 4096));
+        const int fused_nb = std::min(kFusedArgBlocks, std::max(1, (vocab + 511) / 512));
         const int fused_per_block = (vocab + fused_nb - 1) / fused_nb;
+        const int lc_out_nb = std::min(kFusedArgBlocks, std::max(1, (vocab + 255) / 256));
+        const int lc_out_per_block = (vocab + lc_out_nb - 1) / lc_out_nb;
         for (int step = 0; step < k; ++step) {
             const float* hj = hs + (std::size_t) (step + slot_offset) * n;
             const float* prev = step == 0 ? e0 : eprev;
-            own::rms_norm_block(hj, F(G_C_HNORM), c_in, 1, n, eps, s);       // H first
-            own::rms_norm_block(prev, F(G_C_ENORM), c_in + n, 1, n, eps, s); // then E
-            own::quantize_act(c_in, c_q8, 2 * n, 1, s);
-            if (fuse_lc && glob[G_C_GATE].type == glob[G_C_UP].type &&
-                own::mmvq_pair(glob[G_C_GATE].type, glob[G_C_GATE].p, glob[G_C_UP].p, c_q8, cg, cu, 2 * n, n_corr, 1,
-                               s)) {
-            } else {
-                own::mmvq(glob[G_C_GATE].type, glob[G_C_GATE].p, c_q8, cg, 2 * n, n_corr, 1, s);
-                own::mmvq(glob[G_C_UP].type, glob[G_C_UP].p, c_q8, cu, 2 * n, n_corr, 1, s);
-            }
-            own::swiglu_quantize_act(cg, cu, cff_q8, n_corr, 1, s);
             if (has_lc) {
                 const int slot_idx = std::min(step, lc_slots - 1);
                 float* slot_logits = batch_head
                                          ? (logits_base + (std::size_t) (step + slot_offset - base_row) * vocab)
                                          : logits;
-                own::mmvq(glob[G_C_DOWN].type, glob[G_C_DOWN].p, cff_q8, lc_delta, n_corr, lc_rank, 1, s);
-                if (anchor_fix)
-                    scale_vec_k<<<blocks_for(lc_rank), kThreads, 0, s>>>(lc_delta, F(G_C_SLOT_SCALE), slot_idx,
-                                                                         lc_rank);
+                float* slot_lc = fuse_lc ? (lc_delta_all + (std::size_t) step * lc_rank) : lc_delta;
+                if (fast_lc_split) {
+                    if (step > 0) {
+                        dequant_emb_rms_norm_quant_k<<<1, rms_threads, rms_smem, s>>>(
+                            tw.token_embd_type, (const unsigned char*) tw.token_embd, d_ids + (step - 1), vocab,
+                            F(G_C_ENORM), static_cast<char*>(c_e_q8), n, eps, act_dsz_n);
+                    }
+                    lc_gate_up_e_swiglu_k<<<(unsigned) ((n_corr + 3) / 4), 128, 0, s>>>(
+                        static_cast<const char*>(glob[G_C_GATE].p), static_cast<const char*>(glob[G_C_UP].p),
+                        static_cast<const char*>(c_e_q8), lc_acc_h + (std::size_t) step * n_corr * 64u,
+                        cg, n, n_corr);
+                    if (fast_lc_down) {
+                        const std::size_t down_smem = (std::size_t) n_corr + (std::size_t) (n_corr / 32) * 4u;
+                        fused_quant_lc_down_k<<<(unsigned) ((lc_rank + 3) / 4), 128, down_smem, s>>>(
+                            cg, static_cast<const char*>(glob[G_C_DOWN].p), slot_lc, n_corr, lc_rank);
+                    } else {
+                        own::quantize_act(cg, cff_q8, n_corr, 1, s);
+                        own::mmvq(glob[G_C_DOWN].type, glob[G_C_DOWN].p, cff_q8, slot_lc, n_corr, lc_rank, 1, s);
+                    }
+                } else {
+                    if (can_fused_norm) {
+                        dual_rms_norm_quant_k<<<2, rms_threads, rms_smem, s>>>(
+                            hj, F(G_C_HNORM), prev, F(G_C_ENORM), static_cast<char*>(c_q8), n, eps,
+                            own::row_dsz(2 * n));
+                    } else {
+                        own::rms_norm_block(hj, F(G_C_HNORM), c_in, 1, n, eps, s);       // H first
+                        own::rms_norm_block(prev, F(G_C_ENORM), c_in + n, 1, n, eps, s); // then E
+                        own::quantize_act(c_in, c_q8, 2 * n, 1, s);
+                    }
+                    if (fuse_lc && glob[G_C_GATE].type == glob[G_C_UP].type &&
+                        own::mmvq_pair(glob[G_C_GATE].type, glob[G_C_GATE].p, glob[G_C_UP].p, c_q8, cg, cu, 2 * n,
+                                       n_corr, 1, s)) {
+                    } else {
+                        own::mmvq(glob[G_C_GATE].type, glob[G_C_GATE].p, c_q8, cg, 2 * n, n_corr, 1, s);
+                        own::mmvq(glob[G_C_UP].type, glob[G_C_UP].p, c_q8, cu, 2 * n, n_corr, 1, s);
+                    }
+                    own::swiglu_quantize_act(cg, cu, cff_q8, n_corr, 1, s);
+                    own::mmvq(glob[G_C_DOWN].type, glob[G_C_DOWN].p, cff_q8, slot_lc, n_corr, lc_rank, 1, s);
+                }
                 if (!batch_head) {
                     if (tw.output_type == 30) {
                         own::bf16_gemv_cols(hj, static_cast<const uint16_t*>(tw.output), slot_logits, n, vocab, 1, s);
@@ -1196,39 +1957,57 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
                         own::mmvq(tw.output_type, tw.output, h_q8, slot_logits, n, vocab, 1, s);
                     }
                 }
-                own::quantize_act(lc_delta, lc_q8, lc_rank, 1, s);
-                own::mmvq(glob[G_C_OUT].type, glob[G_C_OUT].p, lc_q8, logits_lc, lc_rank, vocab, 1, s);
-                if (fuse_lc) {
-                    fused_add_argmax_nonfinite_k<<<(unsigned) fused_nb, kThreads, 0, s>>>(
-                        slot_logits, logits_lc, anchor_fix ? nullptr : F(G_C_SLOT_SCALE), slot_idx, vocab,
-                        fused_per_block, fused_arg_sc, d_ids + step,
+                if (fast_lc_out) {
+                    fused_lc_out_argmax_nonfinite_k<<<(unsigned) lc_out_nb, kThreads, 0, s>>>(
+                        slot_logits, static_cast<const char*>(glob[G_C_OUT].p), slot_lc, F(G_C_SLOT_SCALE),
+                        slot_idx, anchor_fix, vocab, lc_out_per_block, fused_arg_sc, d_ids + step,
                         d_flags + (std::size_t) step * kernels::kNonfiniteBlocks);
                 } else {
                     if (anchor_fix)
-                        add_vec_k<<<blocks_for(vocab), kThreads, 0, s>>>(slot_logits, logits_lc, vocab);
-                    else
-                        scaled_add_k<<<blocks_for(vocab), kThreads, 0, s>>>(slot_logits, logits_lc, F(G_C_SLOT_SCALE),
-                                                                            slot_idx, vocab);
-                    kernels::argmax_rows(slot_logits, 1, vocab, arg_sc, d_ids + step, s);
-                    kernels::logits_nonfinite_rows(slot_logits, 1, vocab,
-                                                   d_flags + (std::size_t) step * kernels::kNonfiniteBlocks, s);
-                }
-                if (conf_with_lc) {
+                        scale_vec_k<<<blocks_for(lc_rank), kThreads, 0, s>>>(slot_lc, F(G_C_SLOT_SCALE), slot_idx,
+                                                                             lc_rank);
+                    own::quantize_act(slot_lc, lc_q8, lc_rank, 1, s);
+                    own::mmvq(glob[G_C_OUT].type, glob[G_C_OUT].p, lc_q8, logits_lc, lc_rank, vocab, 1, s);
                     if (fuse_lc) {
-                        confidence_pair_k<<<1, kThreads, 0, s>>>(hj, n, lc_delta, lc_rank, F(G_CONF_W), F(G_CONF_B),
-                                                                 conf + step);
+                        fused_add_argmax_nonfinite_k<<<(unsigned) fused_nb, kThreads, 0, s>>>(
+                            slot_logits, logits_lc, anchor_fix ? nullptr : F(G_C_SLOT_SCALE), slot_idx, vocab,
+                            fused_per_block, fused_arg_sc, d_ids + step,
+                            d_flags + (std::size_t) step * kernels::kNonfiniteBlocks);
                     } else {
+                        if (anchor_fix)
+                            add_vec_k<<<blocks_for(vocab), kThreads, 0, s>>>(slot_logits, logits_lc, vocab);
+                        else
+                            scaled_add_k<<<blocks_for(vocab), kThreads, 0, s>>>(slot_logits, logits_lc,
+                                                                                F(G_C_SLOT_SCALE), slot_idx, vocab);
+                        kernels::argmax_rows(slot_logits, 1, vocab, arg_sc, d_ids + step, s);
+                        kernels::logits_nonfinite_rows(slot_logits, 1, vocab,
+                                                       d_flags + (std::size_t) step * kernels::kNonfiniteBlocks, s);
+                    }
+                }
+                if (!fuse_lc) {
+                    if (conf_with_lc) {
                         check(cudaMemcpyAsync(conf_in, hj, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "conf h");
-                        check(cudaMemcpyAsync(conf_in + n, lc_delta, (std::size_t) lc_rank * 4,
+                        check(cudaMemcpyAsync(conf_in + n, slot_lc, (std::size_t) lc_rank * 4,
                                               cudaMemcpyDeviceToDevice, s),
                               "conf lc");
                         confidence_k<<<1, kThreads, 0, s>>>(conf_in, F(G_CONF_W), F(G_CONF_B), conf + step,
                                                             n + lc_rank);
+                    } else {
+                        confidence_k<<<1, kThreads, 0, s>>>(hj, F(G_CONF_W), F(G_CONF_B), conf + step, n);
                     }
-                } else {
-                    confidence_k<<<1, kThreads, 0, s>>>(hj, F(G_CONF_W), F(G_CONF_B), conf + step, n);
                 }
             } else {
+                own::rms_norm_block(hj, F(G_C_HNORM), c_in, 1, n, eps, s);       // H first
+                own::rms_norm_block(prev, F(G_C_ENORM), c_in + n, 1, n, eps, s); // then E
+                own::quantize_act(c_in, c_q8, 2 * n, 1, s);
+                if (fuse_lc && glob[G_C_GATE].type == glob[G_C_UP].type &&
+                    own::mmvq_pair(glob[G_C_GATE].type, glob[G_C_GATE].p, glob[G_C_UP].p, c_q8, cg, cu, 2 * n, n_corr,
+                                   1, s)) {
+                } else {
+                    own::mmvq(glob[G_C_GATE].type, glob[G_C_GATE].p, c_q8, cg, 2 * n, n_corr, 1, s);
+                    own::mmvq(glob[G_C_UP].type, glob[G_C_UP].p, c_q8, cu, 2 * n, n_corr, 1, s);
+                }
+                own::swiglu_quantize_act(cg, cu, cff_q8, n_corr, 1, s);
                 own::mmvq(glob[G_C_DOWN].type, glob[G_C_DOWN].p, cff_q8, c_delta, n_corr, n, 1, s);
                 check(cudaMemcpyAsync(h_corr, hj, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "h copy");
                 kernels::add_inplace(h_corr, c_delta, n, s);
@@ -1245,13 +2024,18 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
                 // The confidence head consumes the corrected hidden state.
                 confidence_k<<<1, kThreads, 0, s>>>(h_corr, F(G_CONF_W), F(G_CONF_B), conf + step, n);
             }
-            if (step + 1 < k) {
+            if (step + 1 < k && !fast_lc_split) {
                 row_by_id_k<<<blocks_for((int) emb_row_bytes), kThreads, 0, s>>>(
                     (const uint8_t*) tw.token_embd, emb_row_bytes, d_ids + step, vocab, emb_row);
                 if (!own::dequant_f32(tw.token_embd_type, emb_row, 0, 1, n, eprev, s))
                     throw std::runtime_error("dequant_f32 failed for slot embedding (type " +
                                              std::to_string(tw.token_embd_type) + ")");
             }
+        }
+        if (fuse_lc && has_lc) {
+            confidence_batch_k<<<(unsigned) k, kThreads, 0, s>>>(
+                hs + (std::size_t) slot_offset * n, n, conf_with_lc ? lc_delta_all : nullptr, lc_rank,
+                F(G_C_SLOT_SCALE), lc_slots, anchor_fix && fast_lc_out, F(G_CONF_W), F(G_CONF_B), conf);
         }
     };
 
@@ -1335,23 +2119,21 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
     } else {
         enqueue_body(/*device_params=*/false);
     }
-    check(cudaMemcpyAsync(host_ids.data(), d_ids, (std::size_t) k * 4, cudaMemcpyDeviceToHost, s), "draft copy");
-    check(cudaMemcpyAsync(host_flags.data(), d_flags, (std::size_t) k * kernels::kNonfiniteBlocks * 4,
-                          cudaMemcpyDeviceToHost, s), "flag copy");
-    check(cudaMemcpyAsync(confidence, conf, (std::size_t) k * 4, cudaMemcpyDeviceToHost, s), "confidence copy");
+    check(cudaMemcpyAsync(h_out, d_out, sizeof(DraftRoundOut), cudaMemcpyDeviceToHost, s), "round out copy");
     if (cudaStreamSynchronize(s) != cudaSuccess || cudaGetLastError() != cudaSuccess) {
         err = "dfly propose: the device failed at the end of the round";
         return DflyResult::restart_worker;
     }
     for (int j = 1; j <= k; ++j) {
-        bool bad = host_ids[(std::size_t) (j - 1)] < 0 || host_ids[(std::size_t) (j - 1)] >= vocab;
+        bool bad = h_out->ids[j - 1] < 0 || h_out->ids[j - 1] >= vocab;
         for (int b = 0; b < kernels::kNonfiniteBlocks; ++b)
-            bad = bad || host_flags[(std::size_t) (j - 1) * kernels::kNonfiniteBlocks + b] != 0;
+            bad = bad || h_out->flags[(j - 1) * kernels::kNonfiniteBlocks + b] != 0;
         if (bad) {
             err = "dfly propose: slot " + std::to_string(j) + " has non-finite logits";
             return DflyResult::safe_fallback;   // drained above; nothing in flight, nothing pending
         }
-        draft[j - 1] = host_ids[(std::size_t) (j - 1)];
+        draft[j - 1] = h_out->ids[j - 1];
+        confidence[j - 1] = h_out->conf[j - 1];
     }
     return DflyResult::ok;
 }
