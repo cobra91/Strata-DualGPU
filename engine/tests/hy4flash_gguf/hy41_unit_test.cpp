@@ -1,6 +1,7 @@
 // Standalone smoke test for Hy4.1-flash support in Strata (own_rows 14 quant formats + Engram FP8/IQ4_NL).
 #include "strata/hy4flash_gguf/cpu/own_rows.hpp"
 #include "strata/hy4flash_gguf/fp8.hpp"
+#include "cpu_split_fit.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -73,8 +74,87 @@ int main() {
         check(std::isnan(out[3]), "FP8 0x7F -> NaN");
     }
 
+    // Verify CpuSplitFit link_beats_cpu self-calibration guard (STRATA_HY4_FLASH_CPU_PCIE_GUARD).
+    {
+        auto seed_model = [](double a, double c, double g0, double g) {
+            strata::hy4_flash::PcieModel m;
+            m.on = true;
+            for (int i = 0; i < 32; ++i) {
+                const int n_c = 1 + (i % 4);
+                const int n_p = 1 + ((i / 2) % 4);
+                m.sample(n_c, n_p, a + c * n_c, g0 + g * n_p);
+            }
+            return m;
+        };
+        // 1. Default OFF: slow scalar CPU (c=0.1828) vs fast PCIe 5.0 x8 (g=0.1179) does not trip guard.
+        {
+            auto m = seed_model(0.02, 0.1828, 0.01, 0.1179);
+            strata::hy4_flash::CpuSplitFit fit;
+            fit.configure_auto("bounded");
+            fit.pcie_guard = false;
+            fit.solve(m);
+            check(!fit.link_beats_cpu && fit.pcie_guard_trips == 0, "pcie_guard OFF leaves link_beats_cpu false");
+        }
+        // 2. Guard ON: slow scalar CPU (c=0.1828) vs fast PCIe 5.0 x8 (g=0.1179, ratio 1.55) -> shifts narrow misses to DMA,
+        //    while wide batch (nmiss=16) still uses hybrid CPU+PCIe and probe suppresses 2/4-expert probes.
+        {
+            auto m = seed_model(0.02, 0.1828, 0.01, 0.1179);
+            strata::hy4_flash::CpuSplitFit fit;
+            fit.configure_auto("bounded");
+            fit.pcie_guard = true;
+            fit.solve(m);
+            check(fit.link_beats_cpu && fit.pcie_guard_trips == 1, "pcie_guard ON triggers on slow scalar IQ2_M vs PCIe 5.0");
+            check(m.pick(4, 2) == 4, "pcie_guard ON routes narrow nmiss=4 to 100% PCIe DMA");
+            check(m.pick(8, 4) == 8, "pcie_guard ON routes narrow nmiss=8 to 100% PCIe DMA");
+            check(m.pick(16, 8) < 16, "pcie_guard ON keeps CPU active on wide batch nmiss=16");
+            strata::hy4_flash::CpuSplitProbe probe;
+            probe.enabled = true;
+            probe.pcie_guard = true;
+            bool probed = false;
+            for (int i = 0; i < 64; ++i) probed |= (probe.choose(0, 4, m) != 0);
+            check(!probed, "pcie_guard ON suppresses CpuSplitProbe while link_beats_cpu");
+        }
+        // 3. Guard ON: fast AVX-512 VNNI CPU (c=0.04) vs fast PCIe 5.0 x8 (g=0.1179, ratio 0.34) -> stays full hybrid!
+        {
+            auto m = seed_model(0.01, 0.040, 0.01, 0.1179);
+            strata::hy4_flash::CpuSplitFit fit;
+            fit.configure_auto("bounded");
+            fit.pcie_guard = true;
+            fit.solve(m);
+            check(!fit.link_beats_cpu && fit.pcie_guard_trips == 0, "pcie_guard ON keeps fast VNNI CPU hybrid");
+            check(m.pick(4, 2) < 4, "fast VNNI CPU receives work alongside PCIe DMA");
+        }
+        // 4. Guard ON: mid-PCIe 12.7 GB/s (g=0.25) + competitive CPU 10.3 GB/s (c=0.308, ratio 1.23 < 1.50) -> stays hybrid (#11104).
+        {
+            auto m = seed_model(0.02, 0.308, 0.02, 0.250);
+            strata::hy4_flash::CpuSplitFit fit;
+            fit.configure_auto("bounded");
+            fit.pcie_guard = true;
+            fit.solve(m);
+            check(!fit.link_beats_cpu, "mid-PCIe competitive CPU (ratio 1.23 < 1.50) stays hybrid");
+        }
+        // 5. Guard ON: mid-PCIe (g=0.25) + genuinely slow CPU (c=0.60, ratio 2.40 >= 1.50) -> shifts narrow misses to DMA (#10761).
+        {
+            auto m = seed_model(0.02, 0.600, 0.02, 0.250);
+            strata::hy4_flash::CpuSplitFit fit;
+            fit.configure_auto("bounded");
+            fit.pcie_guard = true;
+            fit.solve(m);
+            check(fit.link_beats_cpu && m.pick(4, 2) == 4, "mid-PCIe slow CPU (ratio 2.40 >= 1.50) shifts to DMA");
+        }
+        // 6. Guard ON: slow PCIe (< 10 GB/s, g=0.60) never disables CPU.
+        {
+            auto m = seed_model(0.02, 1.000, 0.02, 0.600);
+            strata::hy4_flash::CpuSplitFit fit;
+            fit.configure_auto("bounded");
+            fit.pcie_guard = true;
+            fit.solve(m);
+            check(!fit.link_beats_cpu, "slow PCIe (g=0.60 > 0.50) never disables CPU");
+        }
+    }
+
     if (fails == 0) {
-        std::printf("hy41_unit_test: PASS (14 quant formats + IQ4_NL + F8_E4M3)\n");
+        std::printf("hy41_unit_test: PASS (14 quant formats + IQ4_NL + F8_E4M3 + pcie_guard)\n");
         return 0;
     }
     std::printf("hy41_unit_test: FAIL (%d error(s))\n", fails);
