@@ -557,6 +557,45 @@ static void test_limits() {
     check(cpu::native_fmt(13, 14, 1536, 1536, f, err) && f.gu_row == 6u * 176, "Q5_K/Q6_K plane accepted");
     check(cpu::native_fmt(22, 21, 1536, 1536, f, err) && f.gu_row == 6u * 82 && f.d_row == 6u * 110,
           "IQ2_S/IQ3_S plane accepted");
+    check(cpu::native_fmt(22, 18, 21, 1536, 1536, f, err) && f.gu_type == 22 && f.effective_up_type() == 18 &&
+              f.gu_row == 6u * 82 && f.effective_up_row() == 6u * 98 && f.d_row == 6u * 110 &&
+              f.up_off == 1536u * 6u * 82 && f.down_off == f.up_off + 1536u * 6u * 98 &&
+              f.bytes == f.down_off + 1536u * 6u * 110,
+          "mixed IQ2_S/IQ3_XXS/IQ3_S plane accepted");
+    // Exercise native_gu_rows with distinct gate and up quant types (IQ2_S gate + IQ3_XXS up).
+    {
+        cpu::NativeFmt mf{};
+        std::string merr;
+        const bool ok = cpu::native_fmt(22, 18, 21, 256, 256, mf, merr);
+        check(ok, "mixed 256x256 native_fmt: %s", merr.c_str());
+        if (ok) {
+            Rng mr{1234};
+            std::vector<std::uint8_t> blob(mf.bytes, 0);
+            for (int r = 0; r < 256; ++r) {
+                const auto gr = make_row_ext(22, 256, mr, r, 0);
+                const auto ur = make_row_ext(18, 256, mr, r + 5, 0);
+                std::memcpy(blob.data() + static_cast<std::size_t>(r) * mf.gu_row, gr.data(), mf.gu_row);
+                std::memcpy(blob.data() + mf.up_off + static_cast<std::size_t>(r) * mf.up_row, ur.data(), mf.up_row);
+            }
+            const auto x = make_act(256, mr, 0);
+            std::vector<ActBlock> act(8);
+            cpu::native_quant_act(mf, x.data(), act.data());
+            const void* ap[1] = {act.data()};
+            std::vector<float> ff_out(256, 0.0f), g_ref(256, 0.0f), u_ref(256, 0.0f);
+            float* fp[1] = {ff_out.data()};
+            float* gp[1] = {g_ref.data()};
+            float* up[1] = {u_ref.data()};
+            cpu::native_gu_rows(mf, blob.data(), ap, 1, fp, 0, 256);
+            rows::best().for_type(22)(blob.data(), mf.gu_row, 256, ap, 1, 0, 256, gp);
+            rows::best().for_type(18)(blob.data() + mf.up_off, mf.up_row, 256, ap, 1, 0, 256, up);
+            bool eq = true;
+            for (int r = 0; r < 256; ++r) {
+                volatile float want = (g_ref[r] / (1.0f + std::exp(-g_ref[r]))) * u_ref[r];
+                eq &= std::fabs(ff_out[r] - want) <= 1e-4f * (std::fabs(want) + 1e-6f);
+            }
+            check(eq, "native_gu_rows mixed gate=IQ2_S up=IQ3_XXS matches separate gate/up dots");
+        }
+    }
     check(cpu::native_fmt(23, 13, 1536, 1536, f, err) && f.gu_row == 6u * 136 && f.d_row == 6u * 176,
           "IQ4_XS/Q5_K plane accepted");
     check(cpu::native_fmt(39, 40, 1536, 1536, f, err) && f.gu_row == 48u * 17 && f.d_row == 24u * 36,
