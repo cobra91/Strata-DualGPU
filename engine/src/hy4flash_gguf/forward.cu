@@ -863,6 +863,7 @@ struct ExpertSlices {
         ExpertAsyncMailbox* host=nullptr; ExpertAsyncGroup group{};
         std::atomic<uint32_t> served{0};
         cpu::NativeFmt cpu_fmt{};
+        int gate_type = -1, up_type = -1, down_type = -1;
         float* cpu_input_host=nullptr;
         float* cpu_output_host=nullptr;
         float* cpu_output_device=nullptr;
@@ -1392,8 +1393,9 @@ struct ExpertSlices {
                     own::DeviceGuard guard(peer.id);
                     const int dim = a->cpu_dim;
                     const int n_ff = (int)a->cpu_fmt.n_ff;
-                    const int gu_type = a->cpu_fmt.gu_type;
-                    const int d_type = a->cpu_fmt.d_type;
+                    const int gate_type = a->gate_type >= 0 ? a->gate_type : a->cpu_fmt.gu_type;
+                    const int up_type = a->up_type >= 0 ? a->up_type : gate_type;
+                    const int d_type = a->down_type >= 0 ? a->down_type : a->cpu_fmt.d_type;
                     const float clamp = a->cpu_fmt.swiglu_clamp;
                     if(cudaMemcpyAsync(peer.d_out, a->cpu_input_host, (std::size_t)dim*sizeof(float),
                                        cudaMemcpyHostToDevice, peer.st)!=cudaSuccess)
@@ -1403,8 +1405,8 @@ struct ExpertSlices {
                         const uint8_t* w_gate = peer_blobs[i];
                         const uint8_t* w_up = w_gate + a->stride[0];
                         const uint8_t* w_down = w_up + a->stride[1];
-                        own::mmvq(gu_type, w_gate, peer.d_x_q8, peer.d_gate, dim, n_ff, 1, peer.st);
-                        own::mmvq(gu_type, w_up, peer.d_x_q8, peer.d_up, dim, n_ff, 1, peer.st);
+                        own::mmvq(gate_type, w_gate, peer.d_x_q8, peer.d_gate, dim, n_ff, 1, peer.st);
+                        own::mmvq(up_type, w_up, peer.d_x_q8, peer.d_up, dim, n_ff, 1, peer.st);
                         if(clamp > 0.0f)
                             own::swiglu_clamp_quantize_act(peer.d_gate, peer.d_up, peer.d_ff_q8, n_ff, 1, clamp, peer.st);
                         else
@@ -1705,10 +1707,13 @@ struct ExpertSlices {
                     const TensorInfo* up=file.info("blk."+std::to_string(block_id)+".ffn_up_exps.weight");
                     const TensorInfo* down=file.info("blk."+std::to_string(block_id)+".ffn_down_exps.weight");
                     std::string why;
-                    if(!gate || !up || !down || gate->type!=up->type ||
-                        !CpuExperts::make_format(gate->type,down->type,gate->shape[0],gate->shape[1],clamp,a->cpu_fmt,why,cpu_gpu_quant)) {
+                    if(!gate || !up || !down ||
+                        !CpuExperts::make_format(gate->type,up->type,down->type,gate->shape[0],gate->shape[1],clamp,a->cpu_fmt,why,cpu_gpu_quant)) {
                         std::fprintf(stderr,"HY4_FLASH_CPU_ERROR unsupported format: %s\n",why.c_str());return false;
                     }
+                    a->gate_type = (int)gate->type;
+                    a->up_type = (int)up->type;
+                    a->down_type = (int)down->type;
                     a->cpu_dim=(int)gate->shape[0];
                     const std::size_t input_bytes=(std::size_t)a->cpu_dim*sizeof(float);
                     const std::size_t result_bytes=input_bytes*kWays;
