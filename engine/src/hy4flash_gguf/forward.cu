@@ -3589,6 +3589,8 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
             const auto status = cudaHostAlloc((void**)&s.pinned_ram, total, strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault));
             if (status == cudaSuccess) {
                 const bool overlap = [] {
+                    if (const char* v3 = std::getenv("STRATA_HY4_FLASH_3STREAM_DMA"))
+                        return std::atoi(v3) != 0;
                     if (const char* value = std::getenv("STRATA_HY4_FLASH_RESIDENT_PLANE_STREAMS"))
                         return std::atoi(value) != 0;
                     const int device = strata::hy4_flash::own::engine_device();
