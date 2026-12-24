@@ -78,99 +78,6 @@ __device__ __forceinline__ float dev_ue4m3_half(unsigned raw) {
     return __uint_as_float(((e + 119u) << 23) | (m << 20));
 }
 
-// Per-block shared-memory LUT cache for codebook formats. Loaded once per block BEFORE any warp returns early.
-// Uses natural table element widths (uint64_t/uint32_t/uint8_t) so table alignment is always valid.
-template <int T>
-struct GridSmem {
-    unsigned dummy;
-    template <int THREADS = kBlockThreads>
-    __device__ __forceinline__ void load() {}
-};
-template <>
-struct GridSmem<kTypeIQ2_S> {
-    uint64_t g[1024];  // 8 KB
-    template <int THREADS = kBlockThreads>
-    __device__ __forceinline__ void load() {
-#pragma unroll
-        for (int i = threadIdx.x; i < 1024; i += THREADS) g[i] = __ldg(iq2s_grid + i);
-        __syncthreads();
-    }
-};
-template <>
-struct GridSmem<kTypeIQ3_S> {
-    uint32_t g[512];  // 2 KB
-    template <int THREADS = kBlockThreads>
-    __device__ __forceinline__ void load() {
-#pragma unroll
-        for (int i = threadIdx.x; i < 512; i += THREADS) g[i] = __ldg(iq3s_grid + i);
-        __syncthreads();
-    }
-};
-template <>
-struct GridSmem<kTypeIQ2_XXS> {
-    uint64_t g[256];
-    uint8_t signs[128];
-    template <int THREADS = kBlockThreads>
-    __device__ __forceinline__ void load() {
-#pragma unroll
-        for (int i = threadIdx.x; i < 256; i += THREADS) g[i] = __ldg(iq2xxs_grid + i);
-        if (threadIdx.x < 128) signs[threadIdx.x] = __ldg(ksigns_iq2xs + threadIdx.x);
-        __syncthreads();
-    }
-};
-template <>
-struct GridSmem<kTypeIQ2_XS> {
-    uint64_t g[512];
-    uint8_t signs[128];
-    template <int THREADS = kBlockThreads>
-    __device__ __forceinline__ void load() {
-#pragma unroll
-        for (int i = threadIdx.x; i < 512; i += THREADS) g[i] = __ldg(iq2xs_grid + i);
-        if (threadIdx.x < 128) signs[threadIdx.x] = __ldg(ksigns_iq2xs + threadIdx.x);
-        __syncthreads();
-    }
-};
-template <>
-struct GridSmem<kTypeIQ3_XXS> {
-    uint32_t g[256];
-    uint8_t signs[128];
-    template <int THREADS = kBlockThreads>
-    __device__ __forceinline__ void load() {
-#pragma unroll
-        for (int i = threadIdx.x; i < 256; i += THREADS) g[i] = __ldg(iq3xxs_grid + i);
-        if (threadIdx.x < 128) signs[threadIdx.x] = __ldg(ksigns_iq2xs + threadIdx.x);
-        __syncthreads();
-    }
-};
-template <>
-struct GridSmem<kTypeIQ4_XS> {
-    int8_t lut[16];
-    template <int THREADS = kBlockThreads>
-    __device__ __forceinline__ void load() {
-        if (threadIdx.x < 16) lut[threadIdx.x] = __ldg(kvalues_iq4nl + threadIdx.x);
-        __syncthreads();
-    }
-};
-template <>
-struct GridSmem<kTypeMXFP4> {
-    int8_t lut[16];
-    template <int THREADS = kBlockThreads>
-    __device__ __forceinline__ void load() {
-        if (threadIdx.x < 16) lut[threadIdx.x] = __ldg(kvalues_fp4 + threadIdx.x);
-        __syncthreads();
-    }
-};
-template <>
-struct GridSmem<kTypeNVFP4> {
-    int8_t lut[16];
-    template <int THREADS = kBlockThreads>
-    __device__ __forceinline__ void load() {
-        if (threadIdx.x < 16) lut[threadIdx.x] = __ldg(kvalues_fp4 + threadIdx.x);
-        __syncthreads();
-    }
-};
-
-
 template <int T>
 struct WType;
 template <>
@@ -478,61 +385,40 @@ __device__ __forceinline__ void row_q6_k(const char* const (&wr)[S], int nsb, co
 
 __device__ __forceinline__ int pack_signed_u32(uint32_t g, uint32_t sign_nibble) {
     // Negate byte i in g when bit i of sign_nibble is set (exact two's complement per lane).
-    // Portable SWAR bytewise add (no cross-byte carries, avoids non-portable __vadd4).
+    // All IQ grid bytes are strictly non-zero (in [1, 62]), so (g ^ mask) + m01 never carries across bytes.
     const uint32_t m01 = ((sign_nibble & 0x0Fu) * 0x00204081u) & 0x01010101u;
-    const uint32_t mask = m01 * 0xFFu;
-    const uint32_t x = g ^ mask;
-    const uint32_t lo = (x & 0x7F7F7F7Fu) + m01;
-    return static_cast<int>(lo ^ (x & 0x80808080u));
+    return static_cast<int>((g ^ (m01 * 0xFFu)) + m01);
 }
 
-/// Coalesced load of the 66-byte prefix `{ fp16 d; uint8 qs[64]; }` shared by IQ2_XXS, IQ2_XS, IQ3_XXS, and IQ3_S.
-/// All 8 lanes in `qmask` (`ib32 = 0..7`) share the same superblock `blk` (2-byte aligned); strictly inside `[blk, blk+65]`.
-__device__ __forceinline__ void ld_iq_hdr66(const char* blk, int ib32, unsigned qmask,
-                                            unsigned& d_bits, uint32_t& q0, uint32_t& q1) {
-    const std::uintptr_t ua = reinterpret_cast<std::uintptr_t>(blk);
-    if ((ua & 2u) != 0u) {
-        d_bits = ld_u16(blk);
-        q0 = ld_u32(blk + 2 + 8 * ib32);
-        q1 = ld_u32(blk + 6 + 8 * ib32);
-    } else {
-        const uint32_t u0 = ld_u32(blk + 8 * ib32);
-        const uint32_t u1 = ld_u32(blk + 8 * ib32 + 4);
-        const uint32_t sh_u0 = __shfl_down_sync(qmask, u0, 1, 8);
-        const uint32_t d_word = __shfl_sync(qmask, u0, 0, 8);
-        const uint32_t u2 = (ib32 < 7) ? sh_u0 : ld_u16(blk + 64);
-        d_bits = d_word & 0xFFFFu;
-        q0 = __funnelshift_r(u0, u1, 16);
-        q1 = __funnelshift_r(u1, u2, 16);
-    }
+/// Branchless coalesced load of the 66-byte prefix `{ fp16 d; uint8 qs[64]; }` shared by IQ2_XXS, IQ2_XS, IQ3_XXS,
+/// and IQ3_S. `blk` is 2-byte aligned; every load stays strictly inside `[blk, blk + 65]` with zero warp divergence.
+__device__ __forceinline__ void ld_iq_hdr66(const char* blk, int ib32, unsigned& d_bits, uint32_t& q0, uint32_t& q1) {
+    d_bits = ld_u16(blk);
+    const char* a = blk + 2 + 8 * ib32;
+    const std::uintptr_t ua = reinterpret_cast<std::uintptr_t>(a);
+    const char* base = reinterpret_cast<const char*>(ua & ~static_cast<std::uintptr_t>(3));
+    const unsigned sh = static_cast<unsigned>(ua & 2u) * 8u;
+    const unsigned w0 = ld_u32(base), w1 = ld_u32(base + 4), tl = ld_u16(a + 6);
+    q0 = __funnelshift_r(w0, w1, sh);
+    q1 = __funnelshift_r(w1, tl, sh);
 }
 
-/// Coalesced load of 32 bytes (4 bytes per lane `ib32 = 0..7`) at a 2-byte aligned interior offset `p` (`p - 2` readable).
-__device__ __forceinline__ uint32_t ld_iq_32b_mid(const char* p, int ib32, unsigned qmask) {
-    const std::uintptr_t ua = reinterpret_cast<std::uintptr_t>(p);
-    if ((ua & 2u) == 0u) return ld_u32(p + 4 * ib32);
-    const uint32_t a0 = ld_u32(p - 2 + 4 * ib32);
-    const uint32_t sh_a0 = __shfl_down_sync(qmask, a0, 1, 8);
-    const uint32_t a1 = (ib32 < 7) ? sh_a0 : ld_u16(p + 30);
-    return __funnelshift_r(a0, a1, 16);
-}
-
-/// Unpack 4 bytes (`qw`) of nibble pairs through a 16-entry signed int8 LUT into two packed int32s (low/high nibbles).
+/// Unpack 4 bytes (`qw`) of nibble pairs through a 16-entry signed int8 LUT via __ldg into two packed int32s.
 __device__ __forceinline__ void pack_lut4(uint32_t qw, const int8_t* lut, int& lo_out, int& hi_out) {
     const uint32_t b0 = qw & 0xFFu;
     const uint32_t b1 = (qw >> 8) & 0xFFu;
     const uint32_t b2 = (qw >> 16) & 0xFFu;
     const uint32_t b3 = qw >> 24;
     lo_out = static_cast<int>(
-        static_cast<uint32_t>(static_cast<uint8_t>(lut[b0 & 0x0Fu])) |
-        (static_cast<uint32_t>(static_cast<uint8_t>(lut[b1 & 0x0Fu])) << 8) |
-        (static_cast<uint32_t>(static_cast<uint8_t>(lut[b2 & 0x0Fu])) << 16) |
-        (static_cast<uint32_t>(static_cast<uint8_t>(lut[b3 & 0x0Fu])) << 24));
+        static_cast<uint32_t>(static_cast<uint8_t>(__ldg(lut + (b0 & 0x0Fu)))) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(__ldg(lut + (b1 & 0x0Fu)))) << 8) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(__ldg(lut + (b2 & 0x0Fu)))) << 16) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(__ldg(lut + (b3 & 0x0Fu)))) << 24));
     hi_out = static_cast<int>(
-        static_cast<uint32_t>(static_cast<uint8_t>(lut[b0 >> 4])) |
-        (static_cast<uint32_t>(static_cast<uint8_t>(lut[b1 >> 4])) << 8) |
-        (static_cast<uint32_t>(static_cast<uint8_t>(lut[b2 >> 4])) << 16) |
-        (static_cast<uint32_t>(static_cast<uint8_t>(lut[b3 >> 4])) << 24));
+        static_cast<uint32_t>(static_cast<uint8_t>(__ldg(lut + (b0 >> 4)))) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(__ldg(lut + (b1 >> 4)))) << 8) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(__ldg(lut + (b2 >> 4)))) << 16) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(__ldg(lut + (b3 >> 4)))) << 24));
 }
 
 /// Load a 17-byte MXFP4 block at arbitrary 1-byte alignment using aligned __ldg loads strictly within `[blk, blk + 16]`.
@@ -573,211 +459,85 @@ __device__ __forceinline__ void ld_mxfp4_blk(const char* blk, unsigned& e, uint3
     }
 }
 
-template <int S>
-struct Iq2sTile {
-    float db0[S], db1[S];
-    uint32_t q4[S], s4[S], qh[S];
-};
-
-template <int S>
-__device__ __forceinline__ void iq2s_load(Iq2sTile<S>& t, const char* const (&wr)[S], int sb, int ib32, unsigned qmask) {
-#pragma unroll
-    for (int s = 0; s < S; ++s) {
-        const char* blk = wr[s] + static_cast<size_t>(sb) * 82;
-        const std::uintptr_t ua = reinterpret_cast<std::uintptr_t>(blk);
-        unsigned d_bits, qh_b, sc_b;
-        uint32_t q4, s4;
-        if ((ua & 2u) != 0u) {
-            d_bits = ld_u16(blk);
-            q4 = ld_u32(blk + 2 + 4 * ib32);
-            s4 = ld_u32(blk + 34 + 4 * ib32);
-            qh_b = ld_u8(blk + 66 + ib32);
-            sc_b = ld_u8(blk + 74 + ib32);
-        } else {
-            const uint32_t wA = ld_u32(blk + 4 * ib32);
-            const uint32_t wB = ld_u32(blk + 32 + 4 * ib32);
-            const uint32_t wC = (ib32 < 4) ? ld_u32(blk + 64 + 4 * ib32) : 0u;
-            const uint32_t tail = ld_u16(blk + 80);
-            const uint32_t sh_wA = __shfl_down_sync(qmask, wA, 1, 8);
-            const uint32_t wB0   = __shfl_sync(qmask, wB, 0, 8);
-            const uint32_t sh_wB = __shfl_down_sync(qmask, wB, 1, 8);
-            const uint32_t wC0   = __shfl_sync(qmask, wC, 0, 8);
-            const uint32_t wC1   = __shfl_sync(qmask, wC, 1, 8);
-            const uint32_t wC2   = __shfl_sync(qmask, wC, 2, 8);
-            const uint32_t wC3   = __shfl_sync(qmask, wC, 3, 8);
-            const uint32_t wA0   = __shfl_sync(qmask, wA, 0, 8);
-            d_bits = wA0 & 0xFFFFu;
-            q4 = __funnelshift_r(wA, (ib32 < 7) ? sh_wA : wB0, 16);
-            s4 = __funnelshift_r(wB, (ib32 < 7) ? sh_wB : wC0, 16);
-            const uint32_t qh_w = (ib32 < 4) ? __funnelshift_r(wC0, wC1, 16) : __funnelshift_r(wC1, wC2, 16);
-            const uint32_t sc_w = (ib32 < 4) ? __funnelshift_r(wC2, wC3, 16) : __funnelshift_r(wC3, tail, 16);
-            qh_b = (qh_w >> (8 * (ib32 & 3))) & 0xFFu;
-            sc_b = (sc_w >> (8 * (ib32 & 3))) & 0xFFu;
-        }
-        const float d = h2f(d_bits);
-        t.db0[s] = __fmul_rn(__fmul_rn(d, __fadd_rn(0.5f, static_cast<float>(sc_b & 0x0Fu))), 0.25f);
-        t.db1[s] = __fmul_rn(__fmul_rn(d, __fadd_rn(0.5f, static_cast<float>(sc_b >> 4))), 0.25f);
-        t.q4[s] = q4;
-        t.s4[s] = s4;
-        t.qh[s] = qh_b;
-    }
-}
-
-template <int NC, int S>
-__device__ __forceinline__ void iq2s_accum_multi(const Iq2sTile<S>& cur, const char* xb, size_t cs, size_t blk_i,
-                                                 int n_in, int nc, const uint64_t* s_grid, float (&acc)[S][NC]) {
-    const char* x_blk = xb + blk_i * 32;
-    const size_t d_off = static_cast<size_t>(n_in) + blk_i * 4;
-    int wp[S][8];
-#pragma unroll
-    for (int s = 0; s < S; ++s) {
-        const uint32_t q4 = cur.q4[s], s4 = cur.s4[s], qh_b = cur.qh[s];
-#pragma unroll
-        for (int l = 0; l < 4; ++l) {
-            const uint32_t idx = ((q4 >> (8 * l)) & 0xFFu) | ((qh_b << (8 - 2 * l)) & 0x300u);
-            const uint64_t g64 = s_grid[idx];
-            const uint32_t sn = (s4 >> (8 * l)) & 0xFFu;
-            wp[s][2 * l]     = pack_signed_u32(static_cast<uint32_t>(g64), sn & 0x0Fu);
-            wp[s][2 * l + 1] = pack_signed_u32(static_cast<uint32_t>(g64 >> 32), sn >> 4);
-        }
-    }
-#pragma unroll
-    for (int c = 0; c < NC; ++c) {
-        if (c < nc) {
-            const int4 xa0 = ld_i32x4(x_blk + c * cs);
-            const int4 xa1 = ld_i32x4(x_blk + c * cs + 16);
-            const float da = ld_f32(xb + c * cs + d_off);
-#pragma unroll
-            for (int s = 0; s < S; ++s) {
-                int isum0 = dp4a_s8(wp[s][0], xa0.x, 0);
-                isum0 = dp4a_s8(wp[s][1], xa0.y, isum0);
-                isum0 = dp4a_s8(wp[s][2], xa0.z, isum0);
-                isum0 = dp4a_s8(wp[s][3], xa0.w, isum0);
-                int isum1 = dp4a_s8(wp[s][4], xa1.x, 0);
-                isum1 = dp4a_s8(wp[s][5], xa1.y, isum1);
-                isum1 = dp4a_s8(wp[s][6], xa1.z, isum1);
-                isum1 = dp4a_s8(wp[s][7], xa1.w, isum1);
-                acc[s][c] = __fmaf_rn(static_cast<float>(isum0), __fmul_rn(cur.db0[s], da), acc[s][c]);
-                acc[s][c] = __fmaf_rn(static_cast<float>(isum1), __fmul_rn(cur.db1[s], da), acc[s][c]);
-            }
-        }
-    }
-}
-
 template <int NC, int S>
 __device__ __forceinline__ void row_iq2_s(const char* const (&wr)[S], int nb, const char* xb, size_t cs, int n_in, int nc,
-                                          int lane, const uint64_t* s_grid, float (&acc)[S][NC]) {
+                                          int lane, float (&acc)[S][NC]) {
     const int ib32 = lane & 7;
     const int sb_off = lane >> 3;
-    const unsigned qmask = 0xFFu << (sb_off * 8);
-    if constexpr (NC <= 2) {
-        Iq2sTile<S> cur, nxt;
-        if (sb_off < nb) iq2s_load<S>(cur, wr, sb_off, ib32, qmask);
 #pragma unroll 1
-        for (int sb0 = 0; sb0 < nb; sb0 += 4) {
-            const int sb = sb0 + sb_off;
-            if (sb + 4 < nb) iq2s_load<S>(nxt, wr, sb + 4, ib32, qmask);
-            if (sb < nb) {
-                const size_t blk_i = static_cast<size_t>(8 * sb + ib32);
-                if constexpr (NC == 1) {
-                    const char* x_blk = xb + blk_i * 32;
-                    const size_t d_off = static_cast<size_t>(n_in) + blk_i * 4;
-                    const int4 xa0 = ld_i32x4(x_blk);
-                    const int4 xa1 = ld_i32x4(x_blk + 16);
-                    const float da = ld_f32(xb + d_off);
+    for (int sb = sb_off; sb < nb; sb += 4) {
+        const size_t blk_i = static_cast<size_t>(8 * sb + ib32);
+        const char* x_blk = xb + blk_i * 32;
+        const size_t d_off = static_cast<size_t>(n_in) + blk_i * 4;
+        float db0[S], db1[S];
+        uint32_t q4[S], s4[S], qh[S];
 #pragma unroll
-                    for (int s = 0; s < S; ++s) {
-                        const uint32_t q4 = cur.q4[s], s4 = cur.s4[s], qh_b = cur.qh[s];
-                        const uint64_t g0 = s_grid[(q4 & 0xFFu) | ((qh_b << 8) & 0x300u)];
-                        const uint64_t g1 = s_grid[((q4 >> 8) & 0xFFu) | ((qh_b << 6) & 0x300u)];
-                        const uint64_t g2 = s_grid[((q4 >> 16) & 0xFFu) | ((qh_b << 4) & 0x300u)];
-                        const uint64_t g3 = s_grid[(q4 >> 24) | ((qh_b << 2) & 0x300u)];
-                        int isum0 = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g0), s4 & 0x0Fu), xa0.x, 0);
-                        isum0 = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g0 >> 32), (s4 >> 4) & 0x0Fu), xa0.y, isum0);
-                        isum0 = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g1), (s4 >> 8) & 0x0Fu), xa0.z, isum0);
-                        isum0 = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g1 >> 32), (s4 >> 12) & 0x0Fu), xa0.w, isum0);
-                        int isum1 = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g2), (s4 >> 16) & 0x0Fu), xa1.x, 0);
-                        isum1 = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g2 >> 32), (s4 >> 20) & 0x0Fu), xa1.y, isum1);
-                        isum1 = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g3), (s4 >> 24) & 0x0Fu), xa1.z, isum1);
-                        isum1 = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g3 >> 32), s4 >> 28), xa1.w, isum1);
-                        acc[s][0] = __fmaf_rn(static_cast<float>(isum0), __fmul_rn(cur.db0[s], da), acc[s][0]);
-                        acc[s][0] = __fmaf_rn(static_cast<float>(isum1), __fmul_rn(cur.db1[s], da), acc[s][0]);
-                    }
-                } else {
-                    iq2s_accum_multi<NC, S>(cur, xb, cs, blk_i, n_in, nc, s_grid, acc);
-                }
-            }
-            cur = nxt;
+        for (int s = 0; s < S; ++s) {
+            const char* blk = wr[s] + static_cast<size_t>(sb) * 82;
+            const float d = h2f(ld_u16(blk));
+            q4[s] = ld_u32_h(blk + 2 + 4 * ib32);
+            s4[s] = ld_u32_h(blk + 34 + 4 * ib32);
+            qh[s] = ld_u8(blk + 66 + ib32);
+            const unsigned sc_b = ld_u8(blk + 74 + ib32);
+            db0[s] = __fmul_rn(__fmul_rn(d, __fadd_rn(0.5f, static_cast<float>(sc_b & 0x0Fu))), 0.25f);
+            db1[s] = __fmul_rn(__fmul_rn(d, __fadd_rn(0.5f, static_cast<float>(sc_b >> 4))), 0.25f);
         }
-    } else {
-#pragma unroll 1
-        for (int sb0 = 0; sb0 < nb; sb0 += 4) {
-            const int sb = sb0 + sb_off;
-            if (sb < nb) {
-                Iq2sTile<S> cur;
-                iq2s_load<S>(cur, wr, sb, ib32, qmask);
-                iq2s_accum_multi<NC, S>(cur, xb, cs, static_cast<size_t>(8 * sb + ib32), n_in, nc, s_grid, acc);
-            }
-        }
-    }
-}
-
-template <int S>
-struct Iq3sTile {
-    float db[S];
-    uint32_t q0[S], q1[S], s4[S], qh[S];
-};
-
-template <int S>
-__device__ __forceinline__ void iq3s_load(Iq3sTile<S>& t, const char* const (&wr)[S], int sb, int ib32, unsigned qmask) {
-#pragma unroll
-    for (int s = 0; s < S; ++s) {
-        const char* blk = wr[s] + static_cast<size_t>(sb) * 110;
-        unsigned d_bits;
-        ld_iq_hdr66(blk, ib32, qmask, d_bits, t.q0[s], t.q1[s]);
-        t.qh[s] = ld_u8(blk + 66 + ib32);
-        t.s4[s] = ld_iq_32b_mid(blk + 74, ib32, qmask);
-        const uint32_t sc4 = ld_u32_h(blk + 106);
-        const unsigned sc_nib = (sc4 >> (4 * ib32)) & 0x0Fu;
-        t.db[s] = __fmul_rn(h2f(d_bits), __fadd_rn(1.0f, __fmul_rn(2.0f, static_cast<float>(sc_nib))));
-    }
-}
-
-template <int NC, int S>
-__device__ __forceinline__ void iq3s_accum_multi(const Iq3sTile<S>& cur, const char* xb, size_t cs, size_t blk_i,
-                                                 int n_in, int nc, const uint32_t* s_grid, float (&acc)[S][NC]) {
-    const char* x_blk = xb + blk_i * 32;
-    const size_t d_off = static_cast<size_t>(n_in) + blk_i * 4;
-    int wp[S][8];
-#pragma unroll
-    for (int s = 0; s < S; ++s) {
-        const uint32_t q0 = cur.q0[s], q1 = cur.q1[s], s4 = cur.s4[s], qh_b = cur.qh[s];
-        wp[s][0] = pack_signed_u32(s_grid[(q0 & 0xFFu) | ((qh_b << 8) & 0x100u)], s4 & 0x0Fu);
-        wp[s][1] = pack_signed_u32(s_grid[((q0 >> 8) & 0xFFu) | ((qh_b << 7) & 0x100u)], (s4 >> 4) & 0x0Fu);
-        wp[s][2] = pack_signed_u32(s_grid[((q0 >> 16) & 0xFFu) | ((qh_b << 6) & 0x100u)], (s4 >> 8) & 0x0Fu);
-        wp[s][3] = pack_signed_u32(s_grid[(q0 >> 24) | ((qh_b << 5) & 0x100u)], (s4 >> 12) & 0x0Fu);
-        wp[s][4] = pack_signed_u32(s_grid[(q1 & 0xFFu) | ((qh_b << 4) & 0x100u)], (s4 >> 16) & 0x0Fu);
-        wp[s][5] = pack_signed_u32(s_grid[((q1 >> 8) & 0xFFu) | ((qh_b << 3) & 0x100u)], (s4 >> 20) & 0x0Fu);
-        wp[s][6] = pack_signed_u32(s_grid[((q1 >> 16) & 0xFFu) | ((qh_b << 2) & 0x100u)], (s4 >> 24) & 0x0Fu);
-        wp[s][7] = pack_signed_u32(s_grid[(q1 >> 24) | ((qh_b << 1) & 0x100u)], s4 >> 28);
-    }
-#pragma unroll
-    for (int c = 0; c < NC; ++c) {
-        if (c < nc) {
-            const int4 xa0 = ld_i32x4(x_blk + c * cs);
-            const int4 xa1 = ld_i32x4(x_blk + c * cs + 16);
-            const float da = ld_f32(xb + c * cs + d_off);
+        if constexpr (NC == 1) {
+            const int4 xa0 = ld_i32x4(x_blk);
+            const int4 xa1 = ld_i32x4(x_blk + 16);
+            const float da = ld_f32(xb + d_off);
 #pragma unroll
             for (int s = 0; s < S; ++s) {
-                int isum = dp4a_s8(wp[s][0], xa0.x, 0);
-                isum = dp4a_s8(wp[s][1], xa0.y, isum);
-                isum = dp4a_s8(wp[s][2], xa0.z, isum);
-                isum = dp4a_s8(wp[s][3], xa0.w, isum);
-                isum = dp4a_s8(wp[s][4], xa1.x, isum);
-                isum = dp4a_s8(wp[s][5], xa1.y, isum);
-                isum = dp4a_s8(wp[s][6], xa1.z, isum);
-                isum = dp4a_s8(wp[s][7], xa1.w, isum);
-                acc[s][c] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(cur.db[s], da), acc[s][c]);
+                const uint32_t qv = q4[s], sv = s4[s], qhb = qh[s];
+                const uint64_t g0 = __ldg(iq2s_grid + ((qv & 0xFFu) | ((qhb << 8) & 0x300u)));
+                const uint64_t g1 = __ldg(iq2s_grid + (((qv >> 8) & 0xFFu) | ((qhb << 6) & 0x300u)));
+                const uint64_t g2 = __ldg(iq2s_grid + (((qv >> 16) & 0xFFu) | ((qhb << 4) & 0x300u)));
+                const uint64_t g3 = __ldg(iq2s_grid + ((qv >> 24) | ((qhb << 2) & 0x300u)));
+                int isum0 = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g0), sv & 0x0Fu), xa0.x, 0);
+                isum0 = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g0 >> 32), (sv >> 4) & 0x0Fu), xa0.y, isum0);
+                isum0 = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g1), (sv >> 8) & 0x0Fu), xa0.z, isum0);
+                isum0 = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g1 >> 32), (sv >> 12) & 0x0Fu), xa0.w, isum0);
+                int isum1 = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g2), (sv >> 16) & 0x0Fu), xa1.x, 0);
+                isum1 = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g2 >> 32), (sv >> 20) & 0x0Fu), xa1.y, isum1);
+                isum1 = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g3), (sv >> 24) & 0x0Fu), xa1.z, isum1);
+                isum1 = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g3 >> 32), sv >> 28), xa1.w, isum1);
+                acc[s][0] = __fmaf_rn(static_cast<float>(isum0), __fmul_rn(db0[s], da), acc[s][0]);
+                acc[s][0] = __fmaf_rn(static_cast<float>(isum1), __fmul_rn(db1[s], da), acc[s][0]);
+            }
+        } else {
+            int wp[S][8];
+#pragma unroll
+            for (int s = 0; s < S; ++s) {
+                const uint32_t qv = q4[s], sv = s4[s], qhb = qh[s];
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    const uint32_t idx = ((qv >> (8 * l)) & 0xFFu) | ((qhb << (8 - 2 * l)) & 0x300u);
+                    const uint64_t g64 = __ldg(iq2s_grid + idx);
+                    const uint32_t sn = (sv >> (8 * l)) & 0xFFu;
+                    wp[s][2 * l]     = pack_signed_u32(static_cast<uint32_t>(g64), sn & 0x0Fu);
+                    wp[s][2 * l + 1] = pack_signed_u32(static_cast<uint32_t>(g64 >> 32), sn >> 4);
+                }
+            }
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                if (c < nc) {
+                    const int4 xa0 = ld_i32x4(x_blk + c * cs);
+                    const int4 xa1 = ld_i32x4(x_blk + c * cs + 16);
+                    const float da = ld_f32(xb + c * cs + d_off);
+#pragma unroll
+                    for (int s = 0; s < S; ++s) {
+                        int isum0 = dp4a_s8(wp[s][0], xa0.x, 0);
+                        isum0 = dp4a_s8(wp[s][1], xa0.y, isum0);
+                        isum0 = dp4a_s8(wp[s][2], xa0.z, isum0);
+                        isum0 = dp4a_s8(wp[s][3], xa0.w, isum0);
+                        int isum1 = dp4a_s8(wp[s][4], xa1.x, 0);
+                        isum1 = dp4a_s8(wp[s][5], xa1.y, isum1);
+                        isum1 = dp4a_s8(wp[s][6], xa1.z, isum1);
+                        isum1 = dp4a_s8(wp[s][7], xa1.w, isum1);
+                        acc[s][c] = __fmaf_rn(static_cast<float>(isum0), __fmul_rn(db0[s], da), acc[s][c]);
+                        acc[s][c] = __fmaf_rn(static_cast<float>(isum1), __fmul_rn(db1[s], da), acc[s][c]);
+                    }
+                }
             }
         }
     }
@@ -785,116 +545,77 @@ __device__ __forceinline__ void iq3s_accum_multi(const Iq3sTile<S>& cur, const c
 
 template <int NC, int S>
 __device__ __forceinline__ void row_iq3_s(const char* const (&wr)[S], int nb, const char* xb, size_t cs, int n_in, int nc,
-                                          int lane, const uint32_t* s_grid, float (&acc)[S][NC]) {
+                                          int lane, float (&acc)[S][NC]) {
     const int ib32 = lane & 7;
     const int sb_off = lane >> 3;
-    const unsigned qmask = 0xFFu << (sb_off * 8);
-    if constexpr (NC <= 2) {
-        Iq3sTile<S> cur, nxt;
-        if (sb_off < nb) iq3s_load<S>(cur, wr, sb_off, ib32, qmask);
 #pragma unroll 1
-        for (int sb0 = 0; sb0 < nb; sb0 += 4) {
-            const int sb = sb0 + sb_off;
-            if (sb + 4 < nb) iq3s_load<S>(nxt, wr, sb + 4, ib32, qmask);
-            if (sb < nb) {
-                const size_t blk_i = static_cast<size_t>(8 * sb + ib32);
-                if constexpr (NC == 1) {
-                    const char* x_blk = xb + blk_i * 32;
-                    const size_t d_off = static_cast<size_t>(n_in) + blk_i * 4;
-                    const int4 xa0 = ld_i32x4(x_blk);
-                    const int4 xa1 = ld_i32x4(x_blk + 16);
-                    const float da = ld_f32(xb + d_off);
+    for (int sb = sb_off; sb < nb; sb += 4) {
+        const size_t blk_i = static_cast<size_t>(8 * sb + ib32);
+        const char* x_blk = xb + blk_i * 32;
+        const size_t d_off = static_cast<size_t>(n_in) + blk_i * 4;
+        float db[S];
+        uint32_t q0[S], q1[S], s4[S], qh[S];
 #pragma unroll
-                    for (int s = 0; s < S; ++s) {
-                        const uint32_t q0 = cur.q0[s], q1 = cur.q1[s], s4 = cur.s4[s], qh_b = cur.qh[s];
-                        int isum = dp4a_s8(pack_signed_u32(s_grid[(q0 & 0xFFu) | ((qh_b << 8) & 0x100u)], s4 & 0x0Fu), xa0.x, 0);
-                        isum = dp4a_s8(pack_signed_u32(s_grid[((q0 >> 8) & 0xFFu) | ((qh_b << 7) & 0x100u)], (s4 >> 4) & 0x0Fu), xa0.y, isum);
-                        isum = dp4a_s8(pack_signed_u32(s_grid[((q0 >> 16) & 0xFFu) | ((qh_b << 6) & 0x100u)], (s4 >> 8) & 0x0Fu), xa0.z, isum);
-                        isum = dp4a_s8(pack_signed_u32(s_grid[(q0 >> 24) | ((qh_b << 5) & 0x100u)], (s4 >> 12) & 0x0Fu), xa0.w, isum);
-                        isum = dp4a_s8(pack_signed_u32(s_grid[(q1 & 0xFFu) | ((qh_b << 4) & 0x100u)], (s4 >> 16) & 0x0Fu), xa1.x, isum);
-                        isum = dp4a_s8(pack_signed_u32(s_grid[((q1 >> 8) & 0xFFu) | ((qh_b << 3) & 0x100u)], (s4 >> 20) & 0x0Fu), xa1.y, isum);
-                        isum = dp4a_s8(pack_signed_u32(s_grid[((q1 >> 16) & 0xFFu) | ((qh_b << 2) & 0x100u)], (s4 >> 24) & 0x0Fu), xa1.z, isum);
-                        isum = dp4a_s8(pack_signed_u32(s_grid[(q1 >> 24) | ((qh_b << 1) & 0x100u)], s4 >> 28), xa1.w, isum);
-                        acc[s][0] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(cur.db[s], da), acc[s][0]);
-                    }
-                } else {
-                    iq3s_accum_multi<NC, S>(cur, xb, cs, blk_i, n_in, nc, s_grid, acc);
-                }
-            }
-            cur = nxt;
+        for (int s = 0; s < S; ++s) {
+            const char* blk = wr[s] + static_cast<size_t>(sb) * 110;
+            unsigned d_bits;
+            ld_iq_hdr66(blk, ib32, d_bits, q0[s], q1[s]);
+            qh[s] = ld_u8(blk + 66 + ib32);
+            s4[s] = ld_u32_h(blk + 74 + 4 * ib32);
+            const uint32_t sc4 = ld_u32_h(blk + 106);
+            const unsigned sc_nib = (sc4 >> (4 * ib32)) & 0x0Fu;
+            db[s] = __fmul_rn(h2f(d_bits), __fadd_rn(1.0f, __fmul_rn(2.0f, static_cast<float>(sc_nib))));
         }
-    } else {
-#pragma unroll 1
-        for (int sb0 = 0; sb0 < nb; sb0 += 4) {
-            const int sb = sb0 + sb_off;
-            if (sb < nb) {
-                Iq3sTile<S> cur;
-                iq3s_load<S>(cur, wr, sb, ib32, qmask);
-                iq3s_accum_multi<NC, S>(cur, xb, cs, static_cast<size_t>(8 * sb + ib32), n_in, nc, s_grid, acc);
-            }
-        }
-    }
-}
-
-template <int S>
-struct Iq3xxsTile {
-    float db[S];
-    uint32_t q0[S], q1[S], aux32[S];
-};
-
-template <int S>
-__device__ __forceinline__ void iq3xxs_load(Iq3xxsTile<S>& t, const char* const (&wr)[S], int sb, int ib32, unsigned qmask) {
-#pragma unroll
-    for (int s = 0; s < S; ++s) {
-        const char* blk = wr[s] + static_cast<size_t>(sb) * 98;
-        unsigned d_bits;
-        ld_iq_hdr66(blk, ib32, qmask, d_bits, t.q0[s], t.q1[s]);
-        const uint32_t aux32 = ld_iq_32b_mid(blk + 66, ib32, qmask);
-        t.aux32[s] = aux32;
-        t.db[s] = __fmul_rn(__fmul_rn(h2f(d_bits), __fadd_rn(0.5f, static_cast<float>(aux32 >> 28))), 0.5f);
-    }
-}
-
-template <int NC, int S>
-__device__ __forceinline__ void iq3xxs_accum_multi(const Iq3xxsTile<S>& cur, const char* xb, size_t cs, size_t blk_i,
-                                                   int n_in, int nc, const uint32_t* s_grid, const uint8_t* s_signs,
-                                                   float (&acc)[S][NC]) {
-    const char* x_blk = xb + blk_i * 32;
-    const size_t d_off = static_cast<size_t>(n_in) + blk_i * 4;
-    int wp[S][8];
-#pragma unroll
-    for (int s = 0; s < S; ++s) {
-        const uint32_t q0 = cur.q0[s], q1 = cur.q1[s], aux32 = cur.aux32[s];
-        const uint32_t sn0 = s_signs[aux32 & 127u];
-        const uint32_t sn1 = s_signs[(aux32 >> 7) & 127u];
-        const uint32_t sn2 = s_signs[(aux32 >> 14) & 127u];
-        const uint32_t sn3 = s_signs[(aux32 >> 21) & 127u];
-        wp[s][0] = pack_signed_u32(s_grid[q0 & 0xFFu], sn0 & 0x0Fu);
-        wp[s][1] = pack_signed_u32(s_grid[(q0 >> 8) & 0xFFu], sn0 >> 4);
-        wp[s][2] = pack_signed_u32(s_grid[(q0 >> 16) & 0xFFu], sn1 & 0x0Fu);
-        wp[s][3] = pack_signed_u32(s_grid[q0 >> 24], sn1 >> 4);
-        wp[s][4] = pack_signed_u32(s_grid[q1 & 0xFFu], sn2 & 0x0Fu);
-        wp[s][5] = pack_signed_u32(s_grid[(q1 >> 8) & 0xFFu], sn2 >> 4);
-        wp[s][6] = pack_signed_u32(s_grid[(q1 >> 16) & 0xFFu], sn3 & 0x0Fu);
-        wp[s][7] = pack_signed_u32(s_grid[q1 >> 24], sn3 >> 4);
-    }
-#pragma unroll
-    for (int c = 0; c < NC; ++c) {
-        if (c < nc) {
-            const int4 xa0 = ld_i32x4(x_blk + c * cs);
-            const int4 xa1 = ld_i32x4(x_blk + c * cs + 16);
-            const float da = ld_f32(xb + c * cs + d_off);
+        if constexpr (NC == 1) {
+            const int4 xa0 = ld_i32x4(x_blk);
+            const int4 xa1 = ld_i32x4(x_blk + 16);
+            const float da = ld_f32(xb + d_off);
 #pragma unroll
             for (int s = 0; s < S; ++s) {
-                int isum = dp4a_s8(wp[s][0], xa0.x, 0);
-                isum = dp4a_s8(wp[s][1], xa0.y, isum);
-                isum = dp4a_s8(wp[s][2], xa0.z, isum);
-                isum = dp4a_s8(wp[s][3], xa0.w, isum);
-                isum = dp4a_s8(wp[s][4], xa1.x, isum);
-                isum = dp4a_s8(wp[s][5], xa1.y, isum);
-                isum = dp4a_s8(wp[s][6], xa1.z, isum);
-                isum = dp4a_s8(wp[s][7], xa1.w, isum);
-                acc[s][c] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(cur.db[s], da), acc[s][c]);
+                const uint32_t qv0 = q0[s], qv1 = q1[s], sv = s4[s], qhb = qh[s];
+                int isum = dp4a_s8(pack_signed_u32(__ldg(iq3s_grid + ((qv0 & 0xFFu) | ((qhb << 8) & 0x100u))), sv & 0x0Fu), xa0.x, 0);
+                isum = dp4a_s8(pack_signed_u32(__ldg(iq3s_grid + (((qv0 >> 8) & 0xFFu) | ((qhb << 7) & 0x100u))), (sv >> 4) & 0x0Fu), xa0.y, isum);
+                isum = dp4a_s8(pack_signed_u32(__ldg(iq3s_grid + (((qv0 >> 16) & 0xFFu) | ((qhb << 6) & 0x100u))), (sv >> 8) & 0x0Fu), xa0.z, isum);
+                isum = dp4a_s8(pack_signed_u32(__ldg(iq3s_grid + ((qv0 >> 24) | ((qhb << 5) & 0x100u))), (sv >> 12) & 0x0Fu), xa0.w, isum);
+                isum = dp4a_s8(pack_signed_u32(__ldg(iq3s_grid + ((qv1 & 0xFFu) | ((qhb << 4) & 0x100u))), (sv >> 16) & 0x0Fu), xa1.x, isum);
+                isum = dp4a_s8(pack_signed_u32(__ldg(iq3s_grid + (((qv1 >> 8) & 0xFFu) | ((qhb << 3) & 0x100u))), (sv >> 20) & 0x0Fu), xa1.y, isum);
+                isum = dp4a_s8(pack_signed_u32(__ldg(iq3s_grid + (((qv1 >> 16) & 0xFFu) | ((qhb << 2) & 0x100u))), (sv >> 24) & 0x0Fu), xa1.z, isum);
+                isum = dp4a_s8(pack_signed_u32(__ldg(iq3s_grid + ((qv1 >> 24) | ((qhb << 1) & 0x100u))), sv >> 28), xa1.w, isum);
+                acc[s][0] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(db[s], da), acc[s][0]);
+            }
+        } else {
+            int wp[S][8];
+#pragma unroll
+            for (int s = 0; s < S; ++s) {
+                const uint32_t qv0 = q0[s], qv1 = q1[s], sv = s4[s], qhb = qh[s];
+                wp[s][0] = pack_signed_u32(__ldg(iq3s_grid + ((qv0 & 0xFFu) | ((qhb << 8) & 0x100u))), sv & 0x0Fu);
+                wp[s][1] = pack_signed_u32(__ldg(iq3s_grid + (((qv0 >> 8) & 0xFFu) | ((qhb << 7) & 0x100u))), (sv >> 4) & 0x0Fu);
+                wp[s][2] = pack_signed_u32(__ldg(iq3s_grid + (((qv0 >> 16) & 0xFFu) | ((qhb << 6) & 0x100u))), (sv >> 8) & 0x0Fu);
+                wp[s][3] = pack_signed_u32(__ldg(iq3s_grid + ((qv0 >> 24) | ((qhb << 5) & 0x100u))), (sv >> 12) & 0x0Fu);
+                wp[s][4] = pack_signed_u32(__ldg(iq3s_grid + ((qv1 & 0xFFu) | ((qhb << 4) & 0x100u))), (sv >> 16) & 0x0Fu);
+                wp[s][5] = pack_signed_u32(__ldg(iq3s_grid + (((qv1 >> 8) & 0xFFu) | ((qhb << 3) & 0x100u))), (sv >> 20) & 0x0Fu);
+                wp[s][6] = pack_signed_u32(__ldg(iq3s_grid + (((qv1 >> 16) & 0xFFu) | ((qhb << 2) & 0x100u))), (sv >> 24) & 0x0Fu);
+                wp[s][7] = pack_signed_u32(__ldg(iq3s_grid + ((qv1 >> 24) | ((qhb << 1) & 0x100u))), sv >> 28);
+            }
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                if (c < nc) {
+                    const int4 xa0 = ld_i32x4(x_blk + c * cs);
+                    const int4 xa1 = ld_i32x4(x_blk + c * cs + 16);
+                    const float da = ld_f32(xb + c * cs + d_off);
+#pragma unroll
+                    for (int s = 0; s < S; ++s) {
+                        int isum = dp4a_s8(wp[s][0], xa0.x, 0);
+                        isum = dp4a_s8(wp[s][1], xa0.y, isum);
+                        isum = dp4a_s8(wp[s][2], xa0.z, isum);
+                        isum = dp4a_s8(wp[s][3], xa0.w, isum);
+                        isum = dp4a_s8(wp[s][4], xa1.x, isum);
+                        isum = dp4a_s8(wp[s][5], xa1.y, isum);
+                        isum = dp4a_s8(wp[s][6], xa1.z, isum);
+                        isum = dp4a_s8(wp[s][7], xa1.w, isum);
+                        acc[s][c] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(db[s], da), acc[s][c]);
+                    }
+                }
             }
         }
     }
@@ -902,110 +623,83 @@ __device__ __forceinline__ void iq3xxs_accum_multi(const Iq3xxsTile<S>& cur, con
 
 template <int NC, int S>
 __device__ __forceinline__ void row_iq3_xxs(const char* const (&wr)[S], int nb, const char* xb, size_t cs, int n_in, int nc,
-                                            int lane, const uint32_t* s_grid, const uint8_t* s_signs, float (&acc)[S][NC]) {
+                                            int lane, float (&acc)[S][NC]) {
     const int ib32 = lane & 7;
     const int sb_off = lane >> 3;
-    const unsigned qmask = 0xFFu << (sb_off * 8);
-    if constexpr (NC <= 2) {
-        Iq3xxsTile<S> cur, nxt;
-        if (sb_off < nb) iq3xxs_load<S>(cur, wr, sb_off, ib32, qmask);
 #pragma unroll 1
-        for (int sb0 = 0; sb0 < nb; sb0 += 4) {
-            const int sb = sb0 + sb_off;
-            if (sb + 4 < nb) iq3xxs_load<S>(nxt, wr, sb + 4, ib32, qmask);
-            if (sb < nb) {
-                const size_t blk_i = static_cast<size_t>(8 * sb + ib32);
-                if constexpr (NC == 1) {
-                    const char* x_blk = xb + blk_i * 32;
-                    const size_t d_off = static_cast<size_t>(n_in) + blk_i * 4;
-                    const int4 xa0 = ld_i32x4(x_blk);
-                    const int4 xa1 = ld_i32x4(x_blk + 16);
-                    const float da = ld_f32(xb + d_off);
+    for (int sb = sb_off; sb < nb; sb += 4) {
+        const size_t blk_i = static_cast<size_t>(8 * sb + ib32);
+        const char* x_blk = xb + blk_i * 32;
+        const size_t d_off = static_cast<size_t>(n_in) + blk_i * 4;
+        float db[S];
+        uint32_t q0[S], q1[S], aux[S];
 #pragma unroll
-                    for (int s = 0; s < S; ++s) {
-                        const uint32_t q0 = cur.q0[s], q1 = cur.q1[s], aux32 = cur.aux32[s];
-                        const uint32_t sn0 = s_signs[aux32 & 127u];
-                        const uint32_t sn1 = s_signs[(aux32 >> 7) & 127u];
-                        const uint32_t sn2 = s_signs[(aux32 >> 14) & 127u];
-                        const uint32_t sn3 = s_signs[(aux32 >> 21) & 127u];
-                        int isum = dp4a_s8(pack_signed_u32(s_grid[q0 & 0xFFu], sn0 & 0x0Fu), xa0.x, 0);
-                        isum = dp4a_s8(pack_signed_u32(s_grid[(q0 >> 8) & 0xFFu], sn0 >> 4), xa0.y, isum);
-                        isum = dp4a_s8(pack_signed_u32(s_grid[(q0 >> 16) & 0xFFu], sn1 & 0x0Fu), xa0.z, isum);
-                        isum = dp4a_s8(pack_signed_u32(s_grid[q0 >> 24], sn1 >> 4), xa0.w, isum);
-                        isum = dp4a_s8(pack_signed_u32(s_grid[q1 & 0xFFu], sn2 & 0x0Fu), xa1.x, isum);
-                        isum = dp4a_s8(pack_signed_u32(s_grid[(q1 >> 8) & 0xFFu], sn2 >> 4), xa1.y, isum);
-                        isum = dp4a_s8(pack_signed_u32(s_grid[(q1 >> 16) & 0xFFu], sn3 & 0x0Fu), xa1.z, isum);
-                        isum = dp4a_s8(pack_signed_u32(s_grid[q1 >> 24], sn3 >> 4), xa1.w, isum);
-                        acc[s][0] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(cur.db[s], da), acc[s][0]);
-                    }
-                } else {
-                    iq3xxs_accum_multi<NC, S>(cur, xb, cs, blk_i, n_in, nc, s_grid, s_signs, acc);
-                }
-            }
-            cur = nxt;
+        for (int s = 0; s < S; ++s) {
+            const char* blk = wr[s] + static_cast<size_t>(sb) * 98;
+            unsigned d_bits;
+            ld_iq_hdr66(blk, ib32, d_bits, q0[s], q1[s]);
+            const uint32_t aux32 = ld_u32_h(blk + 66 + 4 * ib32);
+            aux[s] = aux32;
+            db[s] = __fmul_rn(__fmul_rn(h2f(d_bits), __fadd_rn(0.5f, static_cast<float>(aux32 >> 28))), 0.5f);
         }
-    } else {
-#pragma unroll 1
-        for (int sb0 = 0; sb0 < nb; sb0 += 4) {
-            const int sb = sb0 + sb_off;
-            if (sb < nb) {
-                Iq3xxsTile<S> cur;
-                iq3xxs_load<S>(cur, wr, sb, ib32, qmask);
-                iq3xxs_accum_multi<NC, S>(cur, xb, cs, static_cast<size_t>(8 * sb + ib32), n_in, nc, s_grid, s_signs, acc);
-            }
-        }
-    }
-}
-
-template <int S>
-struct Iq4xsTile {
-    float dl[S];
-    uint32_t q[S][4];
-};
-
-template <int S>
-__device__ __forceinline__ void iq4xs_load(Iq4xsTile<S>& t, const char* const (&wr)[S], int sb, int ib) {
-#pragma unroll
-    for (int s = 0; s < S; ++s) {
-        const char* blk = wr[s] + static_cast<size_t>(sb) * 136;
-        const uint32_t hdr0 = ld_u32(blk);
-        const uint32_t scl = ld_u32(blk + 4);
-        const unsigned ls = ((scl >> (4 * ib)) & 0x0Fu) | ((((hdr0 >> 16) >> (2 * ib)) & 3u) << 4);
-        t.dl[s] = __fmul_rn(h2f(hdr0 & 0xFFFFu), static_cast<float>(static_cast<int>(ls) - 32));
-        const char* qp = blk + 8 + 16 * ib;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) t.q[s][j] = ld_u32(qp + 4 * j);
-    }
-}
-
-template <int NC, int S>
-__device__ __forceinline__ void iq4xs_accum_multi(const Iq4xsTile<S>& cur, const char* xb, size_t cs, size_t blk_i,
-                                                  int n_in, int nc, const int8_t* s_lut, float (&acc)[S][NC]) {
-    const char* x_blk = xb + blk_i * 32;
-    const size_t d_off = static_cast<size_t>(n_in) + blk_i * 4;
-    int wp[S][8];
-#pragma unroll
-    for (int s = 0; s < S; ++s) {
-#pragma unroll
-        for (int j = 0; j < 4; ++j) pack_lut4(cur.q[s][j], s_lut, wp[s][j], wp[s][j + 4]);
-    }
-#pragma unroll
-    for (int c = 0; c < NC; ++c) {
-        if (c < nc) {
-            const int4 xa0 = ld_i32x4(x_blk + c * cs);
-            const int4 xa1 = ld_i32x4(x_blk + c * cs + 16);
-            const float da = ld_f32(xb + c * cs + d_off);
+        if constexpr (NC == 1) {
+            const int4 xa0 = ld_i32x4(x_blk);
+            const int4 xa1 = ld_i32x4(x_blk + 16);
+            const float da = ld_f32(xb + d_off);
 #pragma unroll
             for (int s = 0; s < S; ++s) {
-                int isum = dp4a_s8(wp[s][0], xa0.x, 0);
-                isum = dp4a_s8(wp[s][1], xa0.y, isum);
-                isum = dp4a_s8(wp[s][2], xa0.z, isum);
-                isum = dp4a_s8(wp[s][3], xa0.w, isum);
-                isum = dp4a_s8(wp[s][4], xa1.x, isum);
-                isum = dp4a_s8(wp[s][5], xa1.y, isum);
-                isum = dp4a_s8(wp[s][6], xa1.z, isum);
-                isum = dp4a_s8(wp[s][7], xa1.w, isum);
-                acc[s][c] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(cur.dl[s], da), acc[s][c]);
+                const uint32_t qv0 = q0[s], qv1 = q1[s], aux32 = aux[s];
+                const uint32_t sn0 = __ldg(ksigns_iq2xs + (aux32 & 127u));
+                const uint32_t sn1 = __ldg(ksigns_iq2xs + ((aux32 >> 7) & 127u));
+                const uint32_t sn2 = __ldg(ksigns_iq2xs + ((aux32 >> 14) & 127u));
+                const uint32_t sn3 = __ldg(ksigns_iq2xs + ((aux32 >> 21) & 127u));
+                int isum = dp4a_s8(pack_signed_u32(__ldg(iq3xxs_grid + (qv0 & 0xFFu)), sn0 & 0x0Fu), xa0.x, 0);
+                isum = dp4a_s8(pack_signed_u32(__ldg(iq3xxs_grid + ((qv0 >> 8) & 0xFFu)), sn0 >> 4), xa0.y, isum);
+                isum = dp4a_s8(pack_signed_u32(__ldg(iq3xxs_grid + ((qv0 >> 16) & 0xFFu)), sn1 & 0x0Fu), xa0.z, isum);
+                isum = dp4a_s8(pack_signed_u32(__ldg(iq3xxs_grid + (qv0 >> 24)), sn1 >> 4), xa0.w, isum);
+                isum = dp4a_s8(pack_signed_u32(__ldg(iq3xxs_grid + (qv1 & 0xFFu)), sn2 & 0x0Fu), xa1.x, isum);
+                isum = dp4a_s8(pack_signed_u32(__ldg(iq3xxs_grid + ((qv1 >> 8) & 0xFFu)), sn2 >> 4), xa1.y, isum);
+                isum = dp4a_s8(pack_signed_u32(__ldg(iq3xxs_grid + ((qv1 >> 16) & 0xFFu)), sn3 & 0x0Fu), xa1.z, isum);
+                isum = dp4a_s8(pack_signed_u32(__ldg(iq3xxs_grid + (qv1 >> 24)), sn3 >> 4), xa1.w, isum);
+                acc[s][0] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(db[s], da), acc[s][0]);
+            }
+        } else {
+            int wp[S][8];
+#pragma unroll
+            for (int s = 0; s < S; ++s) {
+                const uint32_t qv0 = q0[s], qv1 = q1[s], aux32 = aux[s];
+                const uint32_t sn0 = __ldg(ksigns_iq2xs + (aux32 & 127u));
+                const uint32_t sn1 = __ldg(ksigns_iq2xs + ((aux32 >> 7) & 127u));
+                const uint32_t sn2 = __ldg(ksigns_iq2xs + ((aux32 >> 14) & 127u));
+                const uint32_t sn3 = __ldg(ksigns_iq2xs + ((aux32 >> 21) & 127u));
+                wp[s][0] = pack_signed_u32(__ldg(iq3xxs_grid + (qv0 & 0xFFu)), sn0 & 0x0Fu);
+                wp[s][1] = pack_signed_u32(__ldg(iq3xxs_grid + ((qv0 >> 8) & 0xFFu)), sn0 >> 4);
+                wp[s][2] = pack_signed_u32(__ldg(iq3xxs_grid + ((qv0 >> 16) & 0xFFu)), sn1 & 0x0Fu);
+                wp[s][3] = pack_signed_u32(__ldg(iq3xxs_grid + (qv0 >> 24)), sn1 >> 4);
+                wp[s][4] = pack_signed_u32(__ldg(iq3xxs_grid + (qv1 & 0xFFu)), sn2 & 0x0Fu);
+                wp[s][5] = pack_signed_u32(__ldg(iq3xxs_grid + ((qv1 >> 8) & 0xFFu)), sn2 >> 4);
+                wp[s][6] = pack_signed_u32(__ldg(iq3xxs_grid + ((qv1 >> 16) & 0xFFu)), sn3 & 0x0Fu);
+                wp[s][7] = pack_signed_u32(__ldg(iq3xxs_grid + (qv1 >> 24)), sn3 >> 4);
+            }
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                if (c < nc) {
+                    const int4 xa0 = ld_i32x4(x_blk + c * cs);
+                    const int4 xa1 = ld_i32x4(x_blk + c * cs + 16);
+                    const float da = ld_f32(xb + c * cs + d_off);
+#pragma unroll
+                    for (int s = 0; s < S; ++s) {
+                        int isum = dp4a_s8(wp[s][0], xa0.x, 0);
+                        isum = dp4a_s8(wp[s][1], xa0.y, isum);
+                        isum = dp4a_s8(wp[s][2], xa0.z, isum);
+                        isum = dp4a_s8(wp[s][3], xa0.w, isum);
+                        isum = dp4a_s8(wp[s][4], xa1.x, isum);
+                        isum = dp4a_s8(wp[s][5], xa1.y, isum);
+                        isum = dp4a_s8(wp[s][6], xa1.z, isum);
+                        isum = dp4a_s8(wp[s][7], xa1.w, isum);
+                        acc[s][c] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(db[s], da), acc[s][c]);
+                    }
+                }
             }
         }
     }
@@ -1013,112 +707,74 @@ __device__ __forceinline__ void iq4xs_accum_multi(const Iq4xsTile<S>& cur, const
 
 template <int NC, int S>
 __device__ __forceinline__ void row_iq4_xs(const char* const (&wr)[S], int nb, const char* xb, size_t cs, int n_in, int nc,
-                                           int lane, const int8_t* s_lut, float (&acc)[S][NC]) {
+                                           int lane, float (&acc)[S][NC]) {
     const int ib = lane & 7;
     const int sb_off = lane >> 3;
-    if constexpr (NC <= 2) {
-        Iq4xsTile<S> cur, nxt;
-        if (sb_off < nb) iq4xs_load<S>(cur, wr, sb_off, ib);
 #pragma unroll 1
-        for (int sb0 = 0; sb0 < nb; sb0 += 4) {
-            const int sb = sb0 + sb_off;
-            if (sb + 4 < nb) iq4xs_load<S>(nxt, wr, sb + 4, ib);
-            if (sb < nb) {
-                const size_t blk_i = static_cast<size_t>(8 * sb + ib);
-                if constexpr (NC == 1) {
-                    const char* x_blk = xb + blk_i * 32;
-                    const size_t d_off = static_cast<size_t>(n_in) + blk_i * 4;
-                    const int4 xa0 = ld_i32x4(x_blk);
-                    const int4 xa1 = ld_i32x4(x_blk + 16);
-                    const float da = ld_f32(xb + d_off);
+    for (int sb = sb_off; sb < nb; sb += 4) {
+        const size_t blk_i = static_cast<size_t>(8 * sb + ib);
+        const char* x_blk = xb + blk_i * 32;
+        const size_t d_off = static_cast<size_t>(n_in) + blk_i * 4;
+        float dl[S];
+        uint32_t q[S][4];
 #pragma unroll
-                    for (int s = 0; s < S; ++s) {
-                        int w0, w1, w2, w3, w4, w5, w6, w7;
-                        pack_lut4(cur.q[s][0], s_lut, w0, w4);
-                        pack_lut4(cur.q[s][1], s_lut, w1, w5);
-                        pack_lut4(cur.q[s][2], s_lut, w2, w6);
-                        pack_lut4(cur.q[s][3], s_lut, w3, w7);
-                        int isum = dp4a_s8(w0, xa0.x, 0);
-                        isum = dp4a_s8(w1, xa0.y, isum);
-                        isum = dp4a_s8(w2, xa0.z, isum);
-                        isum = dp4a_s8(w3, xa0.w, isum);
-                        isum = dp4a_s8(w4, xa1.x, isum);
-                        isum = dp4a_s8(w5, xa1.y, isum);
-                        isum = dp4a_s8(w6, xa1.z, isum);
-                        isum = dp4a_s8(w7, xa1.w, isum);
-                        acc[s][0] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(cur.dl[s], da), acc[s][0]);
-                    }
-                } else {
-                    iq4xs_accum_multi<NC, S>(cur, xb, cs, blk_i, n_in, nc, s_lut, acc);
-                }
-            }
-            cur = nxt;
+        for (int s = 0; s < S; ++s) {
+            const char* blk = wr[s] + static_cast<size_t>(sb) * 136;
+            const uint32_t hdr0 = ld_u32(blk);
+            const uint32_t scl = ld_u32(blk + 4);
+            const unsigned ls = ((scl >> (4 * ib)) & 0x0Fu) | ((((hdr0 >> 16) >> (2 * ib)) & 3u) << 4);
+            dl[s] = __fmul_rn(h2f(hdr0 & 0xFFFFu), static_cast<float>(static_cast<int>(ls) - 32));
+            const char* qp = blk + 8 + 16 * ib;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) q[s][j] = ld_u32(qp + 4 * j);
         }
-    } else {
-#pragma unroll 1
-        for (int sb0 = 0; sb0 < nb; sb0 += 4) {
-            const int sb = sb0 + sb_off;
-            if (sb < nb) {
-                Iq4xsTile<S> cur;
-                iq4xs_load<S>(cur, wr, sb, ib);
-                iq4xs_accum_multi<NC, S>(cur, xb, cs, static_cast<size_t>(8 * sb + ib), n_in, nc, s_lut, acc);
-            }
-        }
-    }
-}
-
-template <int S>
-struct Iq2xxsTile {
-    float db[S];
-    uint32_t aux0[S], aux1[S];
-};
-
-template <int S>
-__device__ __forceinline__ void iq2xxs_load(Iq2xxsTile<S>& t, const char* const (&wr)[S], int sb, int ib32, unsigned qmask) {
-#pragma unroll
-    for (int s = 0; s < S; ++s) {
-        const char* blk = wr[s] + static_cast<size_t>(sb) * 66;
-        unsigned d_bits;
-        ld_iq_hdr66(blk, ib32, qmask, d_bits, t.aux0[s], t.aux1[s]);
-        t.db[s] = __fmul_rn(__fmul_rn(h2f(d_bits), __fadd_rn(0.5f, static_cast<float>(t.aux1[s] >> 28))), 0.25f);
-    }
-}
-
-template <int NC, int S>
-__device__ __forceinline__ void iq2xxs_accum_multi(const Iq2xxsTile<S>& cur, const char* xb, size_t cs, size_t blk_i,
-                                                   int n_in, int nc, const uint64_t* s_grid, const uint8_t* s_signs,
-                                                   float (&acc)[S][NC]) {
-    const char* x_blk = xb + blk_i * 32;
-    const size_t d_off = static_cast<size_t>(n_in) + blk_i * 4;
-    int wp[S][8];
-#pragma unroll
-    for (int s = 0; s < S; ++s) {
-        const uint32_t aux0 = cur.aux0[s], aux1 = cur.aux1[s];
-#pragma unroll
-        for (int l = 0; l < 4; ++l) {
-            const uint64_t g64 = s_grid[(aux0 >> (8 * l)) & 0xFFu];
-            const uint32_t sn = s_signs[(aux1 >> (7 * l)) & 127u];
-            wp[s][2 * l]     = pack_signed_u32(static_cast<uint32_t>(g64), sn & 0x0Fu);
-            wp[s][2 * l + 1] = pack_signed_u32(static_cast<uint32_t>(g64 >> 32), sn >> 4);
-        }
-    }
-#pragma unroll
-    for (int c = 0; c < NC; ++c) {
-        if (c < nc) {
-            const int4 xa0 = ld_i32x4(x_blk + c * cs);
-            const int4 xa1 = ld_i32x4(x_blk + c * cs + 16);
-            const float da = ld_f32(xb + c * cs + d_off);
+        if constexpr (NC == 1) {
+            const int4 xa0 = ld_i32x4(x_blk);
+            const int4 xa1 = ld_i32x4(x_blk + 16);
+            const float da = ld_f32(xb + d_off);
 #pragma unroll
             for (int s = 0; s < S; ++s) {
-                int isum = dp4a_s8(wp[s][0], xa0.x, 0);
-                isum = dp4a_s8(wp[s][1], xa0.y, isum);
-                isum = dp4a_s8(wp[s][2], xa0.z, isum);
-                isum = dp4a_s8(wp[s][3], xa0.w, isum);
-                isum = dp4a_s8(wp[s][4], xa1.x, isum);
-                isum = dp4a_s8(wp[s][5], xa1.y, isum);
-                isum = dp4a_s8(wp[s][6], xa1.z, isum);
-                isum = dp4a_s8(wp[s][7], xa1.w, isum);
-                acc[s][c] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(cur.db[s], da), acc[s][c]);
+                int w0, w1, w2, w3, w4, w5, w6, w7;
+                pack_lut4(q[s][0], kvalues_iq4nl, w0, w4);
+                pack_lut4(q[s][1], kvalues_iq4nl, w1, w5);
+                pack_lut4(q[s][2], kvalues_iq4nl, w2, w6);
+                pack_lut4(q[s][3], kvalues_iq4nl, w3, w7);
+                int isum = dp4a_s8(w0, xa0.x, 0);
+                isum = dp4a_s8(w1, xa0.y, isum);
+                isum = dp4a_s8(w2, xa0.z, isum);
+                isum = dp4a_s8(w3, xa0.w, isum);
+                isum = dp4a_s8(w4, xa1.x, isum);
+                isum = dp4a_s8(w5, xa1.y, isum);
+                isum = dp4a_s8(w6, xa1.z, isum);
+                isum = dp4a_s8(w7, xa1.w, isum);
+                acc[s][0] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(dl[s], da), acc[s][0]);
+            }
+        } else {
+            int wp[S][8];
+#pragma unroll
+            for (int s = 0; s < S; ++s) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) pack_lut4(q[s][j], kvalues_iq4nl, wp[s][j], wp[s][j + 4]);
+            }
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                if (c < nc) {
+                    const int4 xa0 = ld_i32x4(x_blk + c * cs);
+                    const int4 xa1 = ld_i32x4(x_blk + c * cs + 16);
+                    const float da = ld_f32(xb + c * cs + d_off);
+#pragma unroll
+                    for (int s = 0; s < S; ++s) {
+                        int isum = dp4a_s8(wp[s][0], xa0.x, 0);
+                        isum = dp4a_s8(wp[s][1], xa0.y, isum);
+                        isum = dp4a_s8(wp[s][2], xa0.z, isum);
+                        isum = dp4a_s8(wp[s][3], xa0.w, isum);
+                        isum = dp4a_s8(wp[s][4], xa1.x, isum);
+                        isum = dp4a_s8(wp[s][5], xa1.y, isum);
+                        isum = dp4a_s8(wp[s][6], xa1.z, isum);
+                        isum = dp4a_s8(wp[s][7], xa1.w, isum);
+                        acc[s][c] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(dl[s], da), acc[s][c]);
+                    }
+                }
             }
         }
     }
@@ -1126,122 +782,80 @@ __device__ __forceinline__ void iq2xxs_accum_multi(const Iq2xxsTile<S>& cur, con
 
 template <int NC, int S>
 __device__ __forceinline__ void row_iq2_xxs(const char* const (&wr)[S], int nb, const char* xb, size_t cs, int n_in, int nc,
-                                            int lane, const uint64_t* s_grid, const uint8_t* s_signs, float (&acc)[S][NC]) {
+                                            int lane, float (&acc)[S][NC]) {
     const int ib32 = lane & 7;
     const int sb_off = lane >> 3;
-    const unsigned qmask = 0xFFu << (sb_off * 8);
-    if constexpr (NC <= 2) {
-        Iq2xxsTile<S> cur, nxt;
-        if (sb_off < nb) iq2xxs_load<S>(cur, wr, sb_off, ib32, qmask);
 #pragma unroll 1
-        for (int sb0 = 0; sb0 < nb; sb0 += 4) {
-            const int sb = sb0 + sb_off;
-            if (sb + 4 < nb) iq2xxs_load<S>(nxt, wr, sb + 4, ib32, qmask);
-            if (sb < nb) {
-                const size_t blk_i = static_cast<size_t>(8 * sb + ib32);
-                if constexpr (NC == 1) {
-                    const char* x_blk = xb + blk_i * 32;
-                    const size_t d_off = static_cast<size_t>(n_in) + blk_i * 4;
-                    const int4 xa0 = ld_i32x4(x_blk);
-                    const int4 xa1 = ld_i32x4(x_blk + 16);
-                    const float da = ld_f32(xb + d_off);
+    for (int sb = sb_off; sb < nb; sb += 4) {
+        const size_t blk_i = static_cast<size_t>(8 * sb + ib32);
+        const char* x_blk = xb + blk_i * 32;
+        const size_t d_off = static_cast<size_t>(n_in) + blk_i * 4;
+        float db[S];
+        uint32_t aux0[S], aux1[S];
 #pragma unroll
-                    for (int s = 0; s < S; ++s) {
-                        const uint32_t aux0 = cur.aux0[s], aux1 = cur.aux1[s];
-                        const uint64_t g0 = s_grid[aux0 & 0xFFu];
-                        const uint64_t g1 = s_grid[(aux0 >> 8) & 0xFFu];
-                        const uint64_t g2 = s_grid[(aux0 >> 16) & 0xFFu];
-                        const uint64_t g3 = s_grid[aux0 >> 24];
-                        const uint32_t sn0 = s_signs[aux1 & 127u];
-                        const uint32_t sn1 = s_signs[(aux1 >> 7) & 127u];
-                        const uint32_t sn2 = s_signs[(aux1 >> 14) & 127u];
-                        const uint32_t sn3 = s_signs[(aux1 >> 21) & 127u];
-                        int isum = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g0), sn0 & 0x0Fu), xa0.x, 0);
-                        isum = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g0 >> 32), sn0 >> 4), xa0.y, isum);
-                        isum = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g1), sn1 & 0x0Fu), xa0.z, isum);
-                        isum = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g1 >> 32), sn1 >> 4), xa0.w, isum);
-                        isum = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g2), sn2 & 0x0Fu), xa1.x, isum);
-                        isum = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g2 >> 32), sn2 >> 4), xa1.y, isum);
-                        isum = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g3), sn3 & 0x0Fu), xa1.z, isum);
-                        isum = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g3 >> 32), sn3 >> 4), xa1.w, isum);
-                        acc[s][0] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(cur.db[s], da), acc[s][0]);
-                    }
-                } else {
-                    iq2xxs_accum_multi<NC, S>(cur, xb, cs, blk_i, n_in, nc, s_grid, s_signs, acc);
-                }
-            }
-            cur = nxt;
+        for (int s = 0; s < S; ++s) {
+            const char* blk = wr[s] + static_cast<size_t>(sb) * 66;
+            unsigned d_bits;
+            ld_iq_hdr66(blk, ib32, d_bits, aux0[s], aux1[s]);
+            db[s] = __fmul_rn(__fmul_rn(h2f(d_bits), __fadd_rn(0.5f, static_cast<float>(aux1[s] >> 28))), 0.25f);
         }
-    } else {
-#pragma unroll 1
-        for (int sb0 = 0; sb0 < nb; sb0 += 4) {
-            const int sb = sb0 + sb_off;
-            if (sb < nb) {
-                Iq2xxsTile<S> cur;
-                iq2xxs_load<S>(cur, wr, sb, ib32, qmask);
-                iq2xxs_accum_multi<NC, S>(cur, xb, cs, static_cast<size_t>(8 * sb + ib32), n_in, nc, s_grid, s_signs, acc);
-            }
-        }
-    }
-}
-
-template <int S>
-struct Iq2xsTile {
-    float db0[S], db1[S];
-    uint32_t q0[S], q1[S];
-};
-
-template <int S>
-__device__ __forceinline__ void iq2xs_load(Iq2xsTile<S>& t, const char* const (&wr)[S], int sb, int ib32, unsigned qmask) {
-#pragma unroll
-    for (int s = 0; s < S; ++s) {
-        const char* blk = wr[s] + static_cast<size_t>(sb) * 74;
-        unsigned d_bits;
-        ld_iq_hdr66(blk, ib32, qmask, d_bits, t.q0[s], t.q1[s]);
-        const unsigned sc_b = ld_u8(blk + 66 + ib32);
-        const float d = h2f(d_bits);
-        t.db0[s] = __fmul_rn(__fmul_rn(d, __fadd_rn(0.5f, static_cast<float>(sc_b & 0x0Fu))), 0.25f);
-        t.db1[s] = __fmul_rn(__fmul_rn(d, __fadd_rn(0.5f, static_cast<float>(sc_b >> 4))), 0.25f);
-    }
-}
-
-template <int NC, int S>
-__device__ __forceinline__ void iq2xs_accum_multi(const Iq2xsTile<S>& cur, const char* xb, size_t cs, size_t blk_i,
-                                                  int n_in, int nc, const uint64_t* s_grid, const uint8_t* s_signs,
-                                                  float (&acc)[S][NC]) {
-    const char* x_blk = xb + blk_i * 32;
-    const size_t d_off = static_cast<size_t>(n_in) + blk_i * 4;
-    int wp[S][8];
-#pragma unroll
-    for (int s = 0; s < S; ++s) {
-        const uint32_t q0 = cur.q0[s], q1 = cur.q1[s];
-        const uint32_t ks[4] = {q0 & 0xFFFFu, q0 >> 16, q1 & 0xFFFFu, q1 >> 16};
-#pragma unroll
-        for (int l = 0; l < 4; ++l) {
-            const uint64_t g64 = s_grid[ks[l] & 511u];
-            const uint32_t sn = s_signs[ks[l] >> 9];
-            wp[s][2 * l]     = pack_signed_u32(static_cast<uint32_t>(g64), sn & 0x0Fu);
-            wp[s][2 * l + 1] = pack_signed_u32(static_cast<uint32_t>(g64 >> 32), sn >> 4);
-        }
-    }
-#pragma unroll
-    for (int c = 0; c < NC; ++c) {
-        if (c < nc) {
-            const int4 xa0 = ld_i32x4(x_blk + c * cs);
-            const int4 xa1 = ld_i32x4(x_blk + c * cs + 16);
-            const float da = ld_f32(xb + c * cs + d_off);
+        if constexpr (NC == 1) {
+            const int4 xa0 = ld_i32x4(x_blk);
+            const int4 xa1 = ld_i32x4(x_blk + 16);
+            const float da = ld_f32(xb + d_off);
 #pragma unroll
             for (int s = 0; s < S; ++s) {
-                int isum0 = dp4a_s8(wp[s][0], xa0.x, 0);
-                isum0 = dp4a_s8(wp[s][1], xa0.y, isum0);
-                isum0 = dp4a_s8(wp[s][2], xa0.z, isum0);
-                isum0 = dp4a_s8(wp[s][3], xa0.w, isum0);
-                int isum1 = dp4a_s8(wp[s][4], xa1.x, 0);
-                isum1 = dp4a_s8(wp[s][5], xa1.y, isum1);
-                isum1 = dp4a_s8(wp[s][6], xa1.z, isum1);
-                isum1 = dp4a_s8(wp[s][7], xa1.w, isum1);
-                acc[s][c] = __fmaf_rn(static_cast<float>(isum0), __fmul_rn(cur.db0[s], da), acc[s][c]);
-                acc[s][c] = __fmaf_rn(static_cast<float>(isum1), __fmul_rn(cur.db1[s], da), acc[s][c]);
+                const uint32_t a0 = aux0[s], a1 = aux1[s];
+                const uint64_t g0 = __ldg(iq2xxs_grid + (a0 & 0xFFu));
+                const uint64_t g1 = __ldg(iq2xxs_grid + ((a0 >> 8) & 0xFFu));
+                const uint64_t g2 = __ldg(iq2xxs_grid + ((a0 >> 16) & 0xFFu));
+                const uint64_t g3 = __ldg(iq2xxs_grid + (a0 >> 24));
+                const uint32_t sn0 = __ldg(ksigns_iq2xs + (a1 & 127u));
+                const uint32_t sn1 = __ldg(ksigns_iq2xs + ((a1 >> 7) & 127u));
+                const uint32_t sn2 = __ldg(ksigns_iq2xs + ((a1 >> 14) & 127u));
+                const uint32_t sn3 = __ldg(ksigns_iq2xs + ((a1 >> 21) & 127u));
+                int isum = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g0), sn0 & 0x0Fu), xa0.x, 0);
+                isum = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g0 >> 32), sn0 >> 4), xa0.y, isum);
+                isum = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g1), sn1 & 0x0Fu), xa0.z, isum);
+                isum = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g1 >> 32), sn1 >> 4), xa0.w, isum);
+                isum = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g2), sn2 & 0x0Fu), xa1.x, isum);
+                isum = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g2 >> 32), sn2 >> 4), xa1.y, isum);
+                isum = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g3), sn3 & 0x0Fu), xa1.z, isum);
+                isum = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g3 >> 32), sn3 >> 4), xa1.w, isum);
+                acc[s][0] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(db[s], da), acc[s][0]);
+            }
+        } else {
+            int wp[S][8];
+#pragma unroll
+            for (int s = 0; s < S; ++s) {
+                const uint32_t a0 = aux0[s], a1 = aux1[s];
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    const uint64_t g64 = __ldg(iq2xxs_grid + ((a0 >> (8 * l)) & 0xFFu));
+                    const uint32_t sn = __ldg(ksigns_iq2xs + ((a1 >> (7 * l)) & 127u));
+                    wp[s][2 * l]     = pack_signed_u32(static_cast<uint32_t>(g64), sn & 0x0Fu);
+                    wp[s][2 * l + 1] = pack_signed_u32(static_cast<uint32_t>(g64 >> 32), sn >> 4);
+                }
+            }
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                if (c < nc) {
+                    const int4 xa0 = ld_i32x4(x_blk + c * cs);
+                    const int4 xa1 = ld_i32x4(x_blk + c * cs + 16);
+                    const float da = ld_f32(xb + c * cs + d_off);
+#pragma unroll
+                    for (int s = 0; s < S; ++s) {
+                        int isum = dp4a_s8(wp[s][0], xa0.x, 0);
+                        isum = dp4a_s8(wp[s][1], xa0.y, isum);
+                        isum = dp4a_s8(wp[s][2], xa0.z, isum);
+                        isum = dp4a_s8(wp[s][3], xa0.w, isum);
+                        isum = dp4a_s8(wp[s][4], xa1.x, isum);
+                        isum = dp4a_s8(wp[s][5], xa1.y, isum);
+                        isum = dp4a_s8(wp[s][6], xa1.z, isum);
+                        isum = dp4a_s8(wp[s][7], xa1.w, isum);
+                        acc[s][c] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(db[s], da), acc[s][c]);
+                    }
+                }
             }
         }
     }
@@ -1249,58 +863,83 @@ __device__ __forceinline__ void iq2xs_accum_multi(const Iq2xsTile<S>& cur, const
 
 template <int NC, int S>
 __device__ __forceinline__ void row_iq2_xs(const char* const (&wr)[S], int nb, const char* xb, size_t cs, int n_in, int nc,
-                                           int lane, const uint64_t* s_grid, const uint8_t* s_signs, float (&acc)[S][NC]) {
+                                           int lane, float (&acc)[S][NC]) {
     const int ib32 = lane & 7;
     const int sb_off = lane >> 3;
-    const unsigned qmask = 0xFFu << (sb_off * 8);
-    if constexpr (NC <= 2) {
-        Iq2xsTile<S> cur, nxt;
-        if (sb_off < nb) iq2xs_load<S>(cur, wr, sb_off, ib32, qmask);
 #pragma unroll 1
-        for (int sb0 = 0; sb0 < nb; sb0 += 4) {
-            const int sb = sb0 + sb_off;
-            if (sb + 4 < nb) iq2xs_load<S>(nxt, wr, sb + 4, ib32, qmask);
-            if (sb < nb) {
-                const size_t blk_i = static_cast<size_t>(8 * sb + ib32);
-                if constexpr (NC == 1) {
-                    const char* x_blk = xb + blk_i * 32;
-                    const size_t d_off = static_cast<size_t>(n_in) + blk_i * 4;
-                    const int4 xa0 = ld_i32x4(x_blk);
-                    const int4 xa1 = ld_i32x4(x_blk + 16);
-                    const float da = ld_f32(xb + d_off);
+    for (int sb = sb_off; sb < nb; sb += 4) {
+        const size_t blk_i = static_cast<size_t>(8 * sb + ib32);
+        const char* x_blk = xb + blk_i * 32;
+        const size_t d_off = static_cast<size_t>(n_in) + blk_i * 4;
+        float db0[S], db1[S];
+        uint32_t q0[S], q1[S];
 #pragma unroll
-                    for (int s = 0; s < S; ++s) {
-                        const uint32_t q0 = cur.q0[s], q1 = cur.q1[s];
-                        const uint32_t k0 = q0 & 0xFFFFu, k1 = q0 >> 16, k2 = q1 & 0xFFFFu, k3 = q1 >> 16;
-                        const uint64_t g0 = s_grid[k0 & 511u], g1 = s_grid[k1 & 511u];
-                        const uint64_t g2 = s_grid[k2 & 511u], g3 = s_grid[k3 & 511u];
-                        const uint32_t sn0 = s_signs[k0 >> 9], sn1 = s_signs[k1 >> 9];
-                        const uint32_t sn2 = s_signs[k2 >> 9], sn3 = s_signs[k3 >> 9];
-                        int isum0 = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g0), sn0 & 0x0Fu), xa0.x, 0);
-                        isum0 = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g0 >> 32), sn0 >> 4), xa0.y, isum0);
-                        isum0 = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g1), sn1 & 0x0Fu), xa0.z, isum0);
-                        isum0 = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g1 >> 32), sn1 >> 4), xa0.w, isum0);
-                        int isum1 = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g2), sn2 & 0x0Fu), xa1.x, 0);
-                        isum1 = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g2 >> 32), sn2 >> 4), xa1.y, isum1);
-                        isum1 = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g3), sn3 & 0x0Fu), xa1.z, isum1);
-                        isum1 = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g3 >> 32), sn3 >> 4), xa1.w, isum1);
-                        acc[s][0] = __fmaf_rn(static_cast<float>(isum0), __fmul_rn(cur.db0[s], da), acc[s][0]);
-                        acc[s][0] = __fmaf_rn(static_cast<float>(isum1), __fmul_rn(cur.db1[s], da), acc[s][0]);
-                    }
-                } else {
-                    iq2xs_accum_multi<NC, S>(cur, xb, cs, blk_i, n_in, nc, s_grid, s_signs, acc);
+        for (int s = 0; s < S; ++s) {
+            const char* blk = wr[s] + static_cast<size_t>(sb) * 74;
+            unsigned d_bits;
+            ld_iq_hdr66(blk, ib32, d_bits, q0[s], q1[s]);
+            const unsigned sc_b = ld_u8(blk + 66 + ib32);
+            const float d = h2f(d_bits);
+            db0[s] = __fmul_rn(__fmul_rn(d, __fadd_rn(0.5f, static_cast<float>(sc_b & 0x0Fu))), 0.25f);
+            db1[s] = __fmul_rn(__fmul_rn(d, __fadd_rn(0.5f, static_cast<float>(sc_b >> 4))), 0.25f);
+        }
+        if constexpr (NC == 1) {
+            const int4 xa0 = ld_i32x4(x_blk);
+            const int4 xa1 = ld_i32x4(x_blk + 16);
+            const float da = ld_f32(xb + d_off);
+#pragma unroll
+            for (int s = 0; s < S; ++s) {
+                const uint32_t qv0 = q0[s], qv1 = q1[s];
+                const uint32_t k0 = qv0 & 0xFFFFu, k1 = qv0 >> 16, k2 = qv1 & 0xFFFFu, k3 = qv1 >> 16;
+                const uint64_t g0 = __ldg(iq2xs_grid + (k0 & 511u)), g1 = __ldg(iq2xs_grid + (k1 & 511u));
+                const uint64_t g2 = __ldg(iq2xs_grid + (k2 & 511u)), g3 = __ldg(iq2xs_grid + (k3 & 511u));
+                const uint32_t sn0 = __ldg(ksigns_iq2xs + (k0 >> 9)), sn1 = __ldg(ksigns_iq2xs + (k1 >> 9));
+                const uint32_t sn2 = __ldg(ksigns_iq2xs + (k2 >> 9)), sn3 = __ldg(ksigns_iq2xs + (k3 >> 9));
+                int isum0 = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g0), sn0 & 0x0Fu), xa0.x, 0);
+                isum0 = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g0 >> 32), sn0 >> 4), xa0.y, isum0);
+                isum0 = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g1), sn1 & 0x0Fu), xa0.z, isum0);
+                isum0 = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g1 >> 32), sn1 >> 4), xa0.w, isum0);
+                int isum1 = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g2), sn2 & 0x0Fu), xa1.x, 0);
+                isum1 = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g2 >> 32), sn2 >> 4), xa1.y, isum1);
+                isum1 = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g3), sn3 & 0x0Fu), xa1.z, isum1);
+                isum1 = dp4a_s8(pack_signed_u32(static_cast<uint32_t>(g3 >> 32), sn3 >> 4), xa1.w, isum1);
+                acc[s][0] = __fmaf_rn(static_cast<float>(isum0), __fmul_rn(db0[s], da), acc[s][0]);
+                acc[s][0] = __fmaf_rn(static_cast<float>(isum1), __fmul_rn(db1[s], da), acc[s][0]);
+            }
+        } else {
+            int wp[S][8];
+#pragma unroll
+            for (int s = 0; s < S; ++s) {
+                const uint32_t qv0 = q0[s], qv1 = q1[s];
+                const uint32_t ks[4] = {qv0 & 0xFFFFu, qv0 >> 16, qv1 & 0xFFFFu, qv1 >> 16};
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    const uint64_t g64 = __ldg(iq2xs_grid + (ks[l] & 511u));
+                    const uint32_t sn = __ldg(ksigns_iq2xs + (ks[l] >> 9));
+                    wp[s][2 * l]     = pack_signed_u32(static_cast<uint32_t>(g64), sn & 0x0Fu);
+                    wp[s][2 * l + 1] = pack_signed_u32(static_cast<uint32_t>(g64 >> 32), sn >> 4);
                 }
             }
-            cur = nxt;
-        }
-    } else {
-#pragma unroll 1
-        for (int sb0 = 0; sb0 < nb; sb0 += 4) {
-            const int sb = sb0 + sb_off;
-            if (sb < nb) {
-                Iq2xsTile<S> cur;
-                iq2xs_load<S>(cur, wr, sb, ib32, qmask);
-                iq2xs_accum_multi<NC, S>(cur, xb, cs, static_cast<size_t>(8 * sb + ib32), n_in, nc, s_grid, s_signs, acc);
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                if (c < nc) {
+                    const int4 xa0 = ld_i32x4(x_blk + c * cs);
+                    const int4 xa1 = ld_i32x4(x_blk + c * cs + 16);
+                    const float da = ld_f32(xb + c * cs + d_off);
+#pragma unroll
+                    for (int s = 0; s < S; ++s) {
+                        int isum0 = dp4a_s8(wp[s][0], xa0.x, 0);
+                        isum0 = dp4a_s8(wp[s][1], xa0.y, isum0);
+                        isum0 = dp4a_s8(wp[s][2], xa0.z, isum0);
+                        isum0 = dp4a_s8(wp[s][3], xa0.w, isum0);
+                        int isum1 = dp4a_s8(wp[s][4], xa1.x, 0);
+                        isum1 = dp4a_s8(wp[s][5], xa1.y, isum1);
+                        isum1 = dp4a_s8(wp[s][6], xa1.z, isum1);
+                        isum1 = dp4a_s8(wp[s][7], xa1.w, isum1);
+                        acc[s][c] = __fmaf_rn(static_cast<float>(isum0), __fmul_rn(db0[s], da), acc[s][c]);
+                        acc[s][c] = __fmaf_rn(static_cast<float>(isum1), __fmul_rn(db1[s], da), acc[s][c]);
+                    }
+                }
             }
         }
     }
@@ -1504,104 +1143,69 @@ __device__ __forceinline__ void row_q5_k(const char* const (&wr)[S], int nb, con
     }
 }
 
-template <int S>
-struct Mxfp4Tile {
-    float d[S];
-    uint32_t q[S][4];
-};
-
-template <int S>
-__device__ __forceinline__ void mxfp4_load(Mxfp4Tile<S>& t, const char* const (&wr)[S], int b) {
-#pragma unroll
-    for (int s = 0; s < S; ++s) {
-        const char* blk = wr[s] + static_cast<size_t>(b) * 17;
-        unsigned e;
-        ld_mxfp4_blk(blk, e, t.q[s]);
-        t.d[s] = e8m0_half_dev(e);
-    }
-}
-
-template <int NC, int S>
-__device__ __forceinline__ void mxfp4_accum_multi(const Mxfp4Tile<S>& cur, const char* xb, size_t cs, size_t b,
-                                                  int n_in, int nc, const int8_t* s_lut, float (&acc)[S][NC]) {
-    const char* x_blk = xb + b * 32;
-    const size_t d_off = static_cast<size_t>(n_in) + b * 4;
-    int wp[S][8];
-#pragma unroll
-    for (int s = 0; s < S; ++s) {
-#pragma unroll
-        for (int j = 0; j < 4; ++j) pack_lut4(cur.q[s][j], s_lut, wp[s][j], wp[s][j + 4]);
-    }
-#pragma unroll
-    for (int c = 0; c < NC; ++c) {
-        if (c < nc) {
-            const int4 xa0 = ld_i32x4(x_blk + c * cs);
-            const int4 xa1 = ld_i32x4(x_blk + c * cs + 16);
-            const float da = ld_f32(xb + c * cs + d_off);
-#pragma unroll
-            for (int s = 0; s < S; ++s) {
-                int isum = dp4a_s8(wp[s][0], xa0.x, 0);
-                isum = dp4a_s8(wp[s][1], xa0.y, isum);
-                isum = dp4a_s8(wp[s][2], xa0.z, isum);
-                isum = dp4a_s8(wp[s][3], xa0.w, isum);
-                isum = dp4a_s8(wp[s][4], xa1.x, isum);
-                isum = dp4a_s8(wp[s][5], xa1.y, isum);
-                isum = dp4a_s8(wp[s][6], xa1.z, isum);
-                isum = dp4a_s8(wp[s][7], xa1.w, isum);
-                acc[s][c] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(cur.d[s], da), acc[s][c]);
-            }
-        }
-    }
-}
-
 template <int NC, int S>
 __device__ __forceinline__ void row_mxfp4(const char* const (&wr)[S], int nb, const char* xb, size_t cs, int n_in, int nc,
-                                          int lane, const int8_t* s_lut, float (&acc)[S][NC]) {
-    if constexpr (NC <= 2) {
-        Mxfp4Tile<S> cur, nxt;
-        if (lane < nb) mxfp4_load<S>(cur, wr, lane);
+                                          int lane, float (&acc)[S][NC]) {
 #pragma unroll 1
-        for (int b0 = 0; b0 < nb; b0 += 32) {
-            const int b = b0 + lane;
-            if (b + 32 < nb) mxfp4_load<S>(nxt, wr, b + 32);
-            if (b < nb) {
-                if constexpr (NC == 1) {
-                    const char* x_blk = xb + static_cast<size_t>(b) * 32;
-                    const size_t d_off = static_cast<size_t>(n_in) + static_cast<size_t>(b) * 4;
-                    const int4 xa0 = ld_i32x4(x_blk);
-                    const int4 xa1 = ld_i32x4(x_blk + 16);
-                    const float da = ld_f32(xb + d_off);
+    for (int b = lane; b < nb; b += 32) {
+        const char* x_blk = xb + static_cast<size_t>(b) * 32;
+        const size_t d_off = static_cast<size_t>(n_in) + static_cast<size_t>(b) * 4;
+        float d[S];
+        uint32_t q[S][4];
+#pragma unroll
+        for (int s = 0; s < S; ++s) {
+            const char* blk = wr[s] + static_cast<size_t>(b) * 17;
+            unsigned e;
+            ld_mxfp4_blk(blk, e, q[s]);
+            d[s] = e8m0_half_dev(e);
+        }
+        if constexpr (NC == 1) {
+            const int4 xa0 = ld_i32x4(x_blk);
+            const int4 xa1 = ld_i32x4(x_blk + 16);
+            const float da = ld_f32(xb + d_off);
+#pragma unroll
+            for (int s = 0; s < S; ++s) {
+                int w0, w1, w2, w3, w4, w5, w6, w7;
+                pack_lut4(q[s][0], kvalues_fp4, w0, w4);
+                pack_lut4(q[s][1], kvalues_fp4, w1, w5);
+                pack_lut4(q[s][2], kvalues_fp4, w2, w6);
+                pack_lut4(q[s][3], kvalues_fp4, w3, w7);
+                int isum = dp4a_s8(w0, xa0.x, 0);
+                isum = dp4a_s8(w1, xa0.y, isum);
+                isum = dp4a_s8(w2, xa0.z, isum);
+                isum = dp4a_s8(w3, xa0.w, isum);
+                isum = dp4a_s8(w4, xa1.x, isum);
+                isum = dp4a_s8(w5, xa1.y, isum);
+                isum = dp4a_s8(w6, xa1.z, isum);
+                isum = dp4a_s8(w7, xa1.w, isum);
+                acc[s][0] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(d[s], da), acc[s][0]);
+            }
+        } else {
+            int wp[S][8];
+#pragma unroll
+            for (int s = 0; s < S; ++s) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) pack_lut4(q[s][j], kvalues_fp4, wp[s][j], wp[s][j + 4]);
+            }
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                if (c < nc) {
+                    const int4 xa0 = ld_i32x4(x_blk + c * cs);
+                    const int4 xa1 = ld_i32x4(x_blk + c * cs + 16);
+                    const float da = ld_f32(xb + c * cs + d_off);
 #pragma unroll
                     for (int s = 0; s < S; ++s) {
-                        int w0, w1, w2, w3, w4, w5, w6, w7;
-                        pack_lut4(cur.q[s][0], s_lut, w0, w4);
-                        pack_lut4(cur.q[s][1], s_lut, w1, w5);
-                        pack_lut4(cur.q[s][2], s_lut, w2, w6);
-                        pack_lut4(cur.q[s][3], s_lut, w3, w7);
-                        int isum = dp4a_s8(w0, xa0.x, 0);
-                        isum = dp4a_s8(w1, xa0.y, isum);
-                        isum = dp4a_s8(w2, xa0.z, isum);
-                        isum = dp4a_s8(w3, xa0.w, isum);
-                        isum = dp4a_s8(w4, xa1.x, isum);
-                        isum = dp4a_s8(w5, xa1.y, isum);
-                        isum = dp4a_s8(w6, xa1.z, isum);
-                        isum = dp4a_s8(w7, xa1.w, isum);
-                        acc[s][0] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(cur.d[s], da), acc[s][0]);
+                        int isum = dp4a_s8(wp[s][0], xa0.x, 0);
+                        isum = dp4a_s8(wp[s][1], xa0.y, isum);
+                        isum = dp4a_s8(wp[s][2], xa0.z, isum);
+                        isum = dp4a_s8(wp[s][3], xa0.w, isum);
+                        isum = dp4a_s8(wp[s][4], xa1.x, isum);
+                        isum = dp4a_s8(wp[s][5], xa1.y, isum);
+                        isum = dp4a_s8(wp[s][6], xa1.z, isum);
+                        isum = dp4a_s8(wp[s][7], xa1.w, isum);
+                        acc[s][c] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(d[s], da), acc[s][c]);
                     }
-                } else {
-                    mxfp4_accum_multi<NC, S>(cur, xb, cs, static_cast<size_t>(b), n_in, nc, s_lut, acc);
                 }
-            }
-            cur = nxt;
-        }
-    } else {
-#pragma unroll 1
-        for (int b0 = 0; b0 < nb; b0 += 32) {
-            const int b = b0 + lane;
-            if (b < nb) {
-                Mxfp4Tile<S> cur;
-                mxfp4_load<S>(cur, wr, b);
-                mxfp4_accum_multi<NC, S>(cur, xb, cs, static_cast<size_t>(b), n_in, nc, s_lut, acc);
             }
         }
     }
@@ -1609,7 +1213,7 @@ __device__ __forceinline__ void row_mxfp4(const char* const (&wr)[S], int nb, co
 
 template <int NC, int S>
 __device__ __forceinline__ void row_nvfp4(const char* const (&wr)[S], int nb, const char* xb, size_t cs, int n_in, int nc,
-                                          int lane, const int8_t* s_lut, float (&acc)[S][NC]) {
+                                          int lane, float (&acc)[S][NC]) {
     if constexpr (NC <= 2) {
 #pragma unroll 1
         for (int b = lane; b < nb; b += 32) {
@@ -1629,10 +1233,10 @@ __device__ __forceinline__ void row_nvfp4(const char* const (&wr)[S], int nb, co
                     d0[s] = dev_ue4m3_half(dh & 0xFFu);
                     d1[s] = dev_ue4m3_half((dh >> 8) & 0xFFu);
                     const char* q = wr[s] + static_cast<size_t>(b) * 36 + 4 + 16 * h;
-                    pack_lut4(ld_u32(q),      s_lut, wp[s][0], wp[s][2]);
-                    pack_lut4(ld_u32(q + 4),  s_lut, wp[s][1], wp[s][3]);
-                    pack_lut4(ld_u32(q + 8),  s_lut, wp[s][4], wp[s][6]);
-                    pack_lut4(ld_u32(q + 12), s_lut, wp[s][5], wp[s][7]);
+                    pack_lut4(ld_u32(q),      kvalues_fp4, wp[s][0], wp[s][2]);
+                    pack_lut4(ld_u32(q + 4),  kvalues_fp4, wp[s][1], wp[s][3]);
+                    pack_lut4(ld_u32(q + 8),  kvalues_fp4, wp[s][4], wp[s][6]);
+                    pack_lut4(ld_u32(q + 12), kvalues_fp4, wp[s][5], wp[s][7]);
                 }
 #pragma unroll
                 for (int c = 0; c < NC; ++c) {
@@ -1674,8 +1278,8 @@ __device__ __forceinline__ void row_nvfp4(const char* const (&wr)[S], int nb, co
                         const char* blk = wr[s] + static_cast<size_t>(b) * 36;
                         dp[s] = dev_ue4m3_half(ld_u8(blk + 2 * h + p));
                         const char* q = blk + 4 + 16 * h + 8 * p;
-                        pack_lut4(ld_u32(q),     s_lut, wp[s][0], wp[s][2]);
-                        pack_lut4(ld_u32(q + 4), s_lut, wp[s][1], wp[s][3]);
+                        pack_lut4(ld_u32(q),     kvalues_fp4, wp[s][0], wp[s][2]);
+                        pack_lut4(ld_u32(q + 4), kvalues_fp4, wp[s][1], wp[s][3]);
                     }
 #pragma unroll
                     for (int c = 0; c < NC; ++c) {
@@ -1700,20 +1304,20 @@ __device__ __forceinline__ void row_nvfp4(const char* const (&wr)[S], int nb, co
 
 template <int T, int NC, int S>
 __device__ __forceinline__ void row_dot(const char* const (&wr)[S], int n_in, size_t dsz, const char* xb, size_t cs, int nc,
-                                        int lane, const GridSmem<T>& smem, float (&acc)[S][NC]) {
+                                        int lane, float (&acc)[S][NC]) {
     if constexpr (T == kTypeQ8_0) row_q8_0<NC, S>(wr, n_in / 32, xb, cs, n_in, nc, lane, acc);
     else if constexpr (T == kTypeQ4_K) row_q4_k<NC, S>(wr, n_in / 256, xb, cs, n_in, dsz, nc, lane, acc);
     else if constexpr (T == kTypeQ2_K) row_q2_k<NC, S>(wr, n_in / 256, xb, cs, n_in, nc, lane, acc);
     else if constexpr (T == kTypeQ3_K) row_q3_k<NC, S>(wr, n_in / 256, xb, cs, n_in, nc, lane, acc);
     else if constexpr (T == kTypeQ5_K) row_q5_k<NC, S>(wr, n_in / 256, xb, cs, n_in, dsz, nc, lane, acc);
-    else if constexpr (T == kTypeIQ2_XXS) row_iq2_xxs<NC, S>(wr, n_in / 256, xb, cs, n_in, nc, lane, smem.g, smem.signs, acc);
-    else if constexpr (T == kTypeIQ2_XS) row_iq2_xs<NC, S>(wr, n_in / 256, xb, cs, n_in, nc, lane, smem.g, smem.signs, acc);
-    else if constexpr (T == kTypeIQ3_XXS) row_iq3_xxs<NC, S>(wr, n_in / 256, xb, cs, n_in, nc, lane, smem.g, smem.signs, acc);
-    else if constexpr (T == kTypeIQ3_S) row_iq3_s<NC, S>(wr, n_in / 256, xb, cs, n_in, nc, lane, smem.g, acc);
-    else if constexpr (T == kTypeIQ2_S) row_iq2_s<NC, S>(wr, n_in / 256, xb, cs, n_in, nc, lane, smem.g, acc);
-    else if constexpr (T == kTypeIQ4_XS) row_iq4_xs<NC, S>(wr, n_in / 256, xb, cs, n_in, nc, lane, smem.lut, acc);
-    else if constexpr (T == kTypeMXFP4) row_mxfp4<NC, S>(wr, n_in / 32, xb, cs, n_in, nc, lane, smem.lut, acc);
-    else if constexpr (T == kTypeNVFP4) row_nvfp4<NC, S>(wr, n_in / 64, xb, cs, n_in, nc, lane, smem.lut, acc);
+    else if constexpr (T == kTypeIQ2_XXS) row_iq2_xxs<NC, S>(wr, n_in / 256, xb, cs, n_in, nc, lane, acc);
+    else if constexpr (T == kTypeIQ2_XS) row_iq2_xs<NC, S>(wr, n_in / 256, xb, cs, n_in, nc, lane, acc);
+    else if constexpr (T == kTypeIQ3_XXS) row_iq3_xxs<NC, S>(wr, n_in / 256, xb, cs, n_in, nc, lane, acc);
+    else if constexpr (T == kTypeIQ3_S) row_iq3_s<NC, S>(wr, n_in / 256, xb, cs, n_in, nc, lane, acc);
+    else if constexpr (T == kTypeIQ2_S) row_iq2_s<NC, S>(wr, n_in / 256, xb, cs, n_in, nc, lane, acc);
+    else if constexpr (T == kTypeIQ4_XS) row_iq4_xs<NC, S>(wr, n_in / 256, xb, cs, n_in, nc, lane, acc);
+    else if constexpr (T == kTypeMXFP4) row_mxfp4<NC, S>(wr, n_in / 32, xb, cs, n_in, nc, lane, acc);
+    else if constexpr (T == kTypeNVFP4) row_nvfp4<NC, S>(wr, n_in / 64, xb, cs, n_in, nc, lane, acc);
     else row_q6_k<NC, S>(wr, n_in / 256, xb, cs, n_in, nc, lane, acc);
 }
 
@@ -1747,9 +1351,6 @@ struct DArgs {
 template <int T, int NC, bool PAIR, int MODE, int R>
 __global__ void __launch_bounds__(kBlockThreads, (PAIR && NC >= 4) ? 5 : 1) mv_kernel(const DArgs a) {
     own_pdl_trigger();
-    __shared__ GridSmem<T> smem;
-    smem.template load<kBlockThreads>();
-    own_pdl_wait();
     constexpr int S = PAIR ? 2 * R : R;
     const int lane = threadIdx.x & 31;
     // MODE 0: the column chunks of one row block are ADJACENT blocks (the fastest grid index), so that two chunks reading the
@@ -1761,6 +1362,7 @@ __global__ void __launch_bounds__(kBlockThreads, (PAIR && NC >= 4) ? 5 : 1) mv_k
     if (row0 >= a.n_out) return;
     constexpr size_t kBlk = WType<T>::kBlockBytes;
     const size_t wrow_bytes = (size_t) (a.n_in / WType<T>::kBlockElems) * kBlk;
+    own_pdl_wait();
     for (int item = blockIdx.y; item < a.items; item += gridDim.y) {
         int g, nc;
         const char* xb;
@@ -1800,7 +1402,7 @@ __global__ void __launch_bounds__(kBlockThreads, (PAIR && NC >= 4) ? 5 : 1) mv_k
         for (int s = 0; s < S; ++s)
 #pragma unroll
             for (int j = 0; j < NC; ++j) acc[s][j] = 0.0f;
-        row_dot<T, NC, S>(wr, a.n_in, a.dsz, xb, cs, nc, lane, smem, acc);
+        row_dot<T, NC, S>(wr, a.n_in, a.dsz, xb, cs, nc, lane, acc);
 #pragma unroll
         for (int s = 0; s < S; ++s)
 #pragma unroll
@@ -1849,10 +1451,7 @@ struct GuSwigluArgs {
 template <int T, int NC, int MODE, int R>
 __global__ void __launch_bounds__(kGuThreads, 1) mv_gu_swiglu_kernel(const GuSwigluArgs a) {
     own_pdl_trigger();
-    __shared__ GridSmem<T> smem;
     __shared__ float s_h[NC][32];
-    smem.template load<kGuThreads>();
-    own_pdl_wait();
     constexpr int S = 2 * R;
     constexpr int kPasses = 32 / (kGuWarps * R);
     const int lane = threadIdx.x & 31;
@@ -1865,6 +1464,7 @@ __global__ void __launch_bounds__(kGuThreads, 1) mv_gu_swiglu_kernel(const GuSwi
     constexpr size_t kBlk = WType<T>::kBlockBytes;
     const size_t wrow_bytes = static_cast<size_t>(a.n_in / WType<T>::kBlockElems) * kBlk;
     const bool clamp_on = a.clamp > 0.0f;
+    own_pdl_wait();
 
     for (int item = blockIdx.y; item < a.items; item += gridDim.y) {
         int g, nc;
@@ -1910,7 +1510,7 @@ __global__ void __launch_bounds__(kGuThreads, 1) mv_gu_swiglu_kernel(const GuSwi
             for (int s = 0; s < S; ++s)
 #pragma unroll
                 for (int j = 0; j < NC; ++j) acc[s][j] = 0.0f;
-            row_dot<T, NC, S>(wr, a.n_in, a.dsz, xb, cs, nc, lane, smem, acc);
+            row_dot<T, NC, S>(wr, a.n_in, a.dsz, xb, cs, nc, lane, acc);
 #pragma unroll
             for (int s = 0; s < S; ++s)
 #pragma unroll
