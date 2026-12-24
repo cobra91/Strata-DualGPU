@@ -325,9 +325,10 @@ inline void random_block(Rng& r, int type, uint8_t* b, int style) {
 }
 
 inline std::vector<uint8_t> random_matrix(Rng& r, int type, int64_t rows, int64_t K, int style = 0) {
-    std::vector<uint8_t> m(static_cast<size_t>(rows) * row_bytes(type, K));
-    const size_t nb = static_cast<size_t>(rows) * static_cast<size_t>(K / block_elems(type));
-    for (size_t i = 0; i < nb; ++i) random_block(r, type, m.data() + i * static_cast<size_t>(block_bytes(type)), style);
+    std::vector<uint8_t> m(static_cast<size_t>(rows) * pgext::row_bytes(type, K));
+    const size_t nb = static_cast<size_t>(rows) * static_cast<size_t>(K / pgext::block_elems(type));
+    for (size_t i = 0; i < nb; ++i)
+        pgext::random_block(r, type, m.data() + i * static_cast<size_t>(pgext::block_bytes(type)), style);
     return m;
 }
 

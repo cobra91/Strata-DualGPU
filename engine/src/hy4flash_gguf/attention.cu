@@ -363,10 +363,38 @@ __global__ __launch_bounds__(kThreads) void rms_norm_quant_k(float* x_, const fl
     }
     __syncthreads();
     const int nb = cols >> 5;
-    for (int b = tid; b < nb; b += kThreads) {
-        float v[32];
-        own::load32<true>(sm + 32 * b, v);
-        own::store_dec_block(q8_out, r * nb + b, nb, cols, row_bytes, dsz, v);
+    if (tid < nb) {
+        const float* sp = sm + 32 * tid;
+        float amax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) amax = fmaxf(amax, fabsf(sp[i]));
+        const bool live = amax >= own::kActFlush;
+        const float id = live ? __fdiv_rn(127.0f, amax) : 0.0f;
+        const float d = live ? __fdiv_rn(amax, 127.0f) : 0.0f;
+        char* col = q8_out + static_cast<std::size_t>(r) * row_bytes;
+        int4* q_out = reinterpret_cast<int4*>(col + 32 * static_cast<std::size_t>(tid));
+        int sum_q = 0;
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            int pw[4];
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const int base = 16 * half + 4 * w;
+                unsigned word = 0;
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    float rv = own::round_half_away_dev(__fmul_rn(sp[base + b], id));
+                    rv = fminf(127.0f, fmaxf(-127.0f, rv));
+                    const int qi = static_cast<int>(rv);
+                    sum_q += qi;
+                    word |= (static_cast<unsigned>(qi) & 0xffu) << (8 * b);
+                }
+                pw[w] = static_cast<int>(word);
+            }
+            q_out[half] = make_int4(pw[0], pw[1], pw[2], pw[3]);
+        }
+        reinterpret_cast<float*>(col + cols)[tid] = d;
+        reinterpret_cast<float*>(col + cols + dsz)[tid] = __fmul_rn(d, static_cast<float>(sum_q));
     }
 }
 
