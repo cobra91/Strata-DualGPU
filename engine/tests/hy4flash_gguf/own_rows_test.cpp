@@ -96,6 +96,38 @@ static void test_half() {
         ok &= static_cast<double>(f) == half_d(static_cast<std::uint16_t>(h));
     }
     check(ok, "half_to_float is exact for every finite binary16 (subnormals included)");
+
+    // Exhaustive 256-byte scale check for MXFP4 (E8M0) and NVFP4 (UE4M3) via single-block dot with a.d=1, a.q[0]=1, w0=1 (nibble 1 -> kvalues_fp4[1]=1).
+    const rows::Kernels& S = rows::scalar_kernels();
+    ActBlock act2[2] = {};
+    act2[0].d = 1.0f;
+    act2[0].s = 1.0f;
+    act2[0].q[0] = 1;
+    const void* ap[1] = {act2};
+    bool mx_ok = true, nv_ok = true;
+    for (int raw = 0; raw < 256; ++raw) {
+        std::uint8_t mxb[17] = {};
+        mxb[0] = static_cast<std::uint8_t>(raw);
+        mxb[1] = 0x01u;
+        float out = 0.0f;
+        float* op[1] = {&out};
+        S.for_type(rows::kTypeMXFP4)(mxb, 17, 32, ap, 1, 0, 1, op);
+        const float want = std::ldexp(0.5f, raw - 127);
+        mx_ok &= same_bits(&out, &want, 4);
+
+        std::uint8_t nvb[36] = {};
+        nvb[0] = static_cast<std::uint8_t>(raw);
+        nvb[4] = 0x01u;
+        out = 0.0f;
+        S.for_type(rows::kTypeNVFP4)(nvb, 36, 64, ap, 1, 0, 1, op);
+        const int e = (raw >> 3) & 15, m = raw & 7;
+        const float want_nv = (e == 0) ? (0.5f * std::ldexp(static_cast<float>(m), -9))
+                            : (e == 15 && m == 7) ? 0.0f
+                            : (0.5f * std::ldexp(1.0f + static_cast<float>(m) / 8.0f, e - 7));
+        nv_ok &= same_bits(&out, &want_nv, 4);
+    }
+    check(mx_ok, "MXFP4 E8M0 scale bit-exact to ldexp(0.5f, e-127) for all 256 byte values");
+    check(nv_ok, "NVFP4 UE4M3 scale bit-exact to 0.5*ldexp for all 256 byte values");
 }
 
 // ---- 3: per tier --------------------------------------------------------------------------------------------------------

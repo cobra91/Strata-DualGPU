@@ -20,6 +20,10 @@
 //          a = fma(isum0, (d sc_2g) da_2g, a);  a = fma(-(dmin m_2g), sa_2g, a);  a = fma(isum1, (d sc_2g+1) da_2g+1, a);  a = fma(-(dmin m_2g+1), sa_2g+1, a)
 //   Q6_K   lane = 16 (sb mod 2) + 8 n + u, n = the 128-half, u = 0..7 owns values 4u..4u+3 of each of the four 32-runs p of that half;
 //          per run p in order: a = fma(float(sc * isum_4), d * da, a), sc = the scale of the 16-run the lane's values lie in
+//   256-elem PR #11407 formats (Q2_K, Q3_K, Q5_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS):
+//          lane = 8 (sb mod 4) + ib, ib = 0..7 (32-value sub-block of superblock sb); Q5_K uses ActBlock::s for its min term
+//   MXFP4 / NVFP4:
+//          lane = b mod 32 (one 32-value MXFP4 block or one 64-value NVFP4 block per warp iteration; NVFP4 h = 0 then h = 1)
 // So a token's row is bit for bit the same alone, in a window of any width, in any job order, on any worker, in every
 // tier (scalar, AVX2, AVX-512 VNNI) of the same build, and as the GPU decode kernels' row.
 //

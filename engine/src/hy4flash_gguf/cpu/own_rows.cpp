@@ -273,7 +273,8 @@ void q8_0_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, con
     }
 }
 
-// IQ2_S (type 22): 256 values, 82 bytes: { fp16 d; uint8 qs[64]; uint8 qh[8]; uint8 scales[8]; }.
+// IQ2_S (type 22): 256 values, 82 bytes: { fp16 d; uint8 qs[32]; uint8 signs[32]; uint8 qh[8]; uint8 scales[8]; }.
+// Reduction contract: lane = 8 * (sb mod 4) + ib32, then xor-butterfly 16, 8, 4, 2, 1.
 void iq2_s_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt, int r0,
                        int r1, float* const* out) {
     const int nb = static_cast<int>(k / 256);
@@ -281,7 +282,7 @@ void iq2_s_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, co
         const int nn = std::min(kMaxTokens, nt - t0);
         for (int r = r0; r < r1; ++r) {
             const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
-            float acc[kMaxTokens] = {};
+            float lane[kMaxTokens][32] = {};
             for (int sb = 0; sb < nb; ++sb) {
                 const std::uint8_t* blk = row + static_cast<std::size_t>(sb) * 82;
                 const float d = half_to_float(rd16(blk));
@@ -289,9 +290,10 @@ void iq2_s_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, co
                 const std::uint8_t* signs = blk + 34;
                 const std::uint8_t* qh = blk + 66;
                 const std::uint8_t* scales = blk + 74;
+                const int sbl = sb & 3;
                 for (int ib32 = 0; ib32 < 8; ++ib32) {
-                    const float db = d * (0.5f + static_cast<float>(scales[ib32] & 0x0Fu)) * 0.25f;
-                    const float db2 = d * (0.5f + static_cast<float>(scales[ib32] >> 4)) * 0.25f;
+                    const float db0 = (d * (0.5f + static_cast<float>(scales[ib32] & 0x0Fu))) * 0.25f;
+                    const float db1 = (d * (0.5f + static_cast<float>(scales[ib32] >> 4))) * 0.25f;
                     for (int t = 0; t < nn; ++t) {
                         const ActBlock& a = ab(act[t0 + t])[8 * sb + ib32];
                         int isum0 = 0, isum1 = 0;
@@ -307,17 +309,21 @@ void iq2_s_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, co
                             if (l < 2) isum0 += s;
                             else isum1 += s;
                         }
-                        acc[t] = std::fmaf(static_cast<float>(isum0), db * a.d, acc[t]);
-                        acc[t] = std::fmaf(static_cast<float>(isum1), db2 * a.d, acc[t]);
+                        float& acc = lane[t][8 * sbl + ib32];
+                        float v = acc;
+                        v = std::fmaf(static_cast<float>(isum0), db0 * a.d, v);
+                        v = std::fmaf(static_cast<float>(isum1), db1 * a.d, v);
+                        acc = v;
                     }
                 }
             }
-            for (int t = 0; t < nn; ++t) out[t0 + t][r] = acc[t];
+            for (int t = 0; t < nn; ++t) out[t0 + t][r] = butterfly32(lane[t]);
         }
     }
 }
 
 // IQ3_S (type 21): 256 values, 110 bytes: { fp16 d; uint8 qs[64]; uint8 qh[8]; uint8 signs[32]; uint8 scales[4]; }.
+// Reduction contract: lane = 8 * (sb mod 4) + ib32, then xor-butterfly 16, 8, 4, 2, 1.
 void iq3_s_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt, int r0,
                        int r1, float* const* out) {
     const int nb = static_cast<int>(k / 256);
@@ -325,7 +331,7 @@ void iq3_s_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, co
         const int nn = std::min(kMaxTokens, nt - t0);
         for (int r = r0; r < r1; ++r) {
             const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
-            float acc[kMaxTokens] = {};
+            float lane[kMaxTokens][32] = {};
             for (int sb = 0; sb < nb; ++sb) {
                 const std::uint8_t* blk = row + static_cast<std::size_t>(sb) * 110;
                 const float d = half_to_float(rd16(blk));
@@ -333,6 +339,7 @@ void iq3_s_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, co
                 const std::uint8_t* qh = blk + 66;
                 const std::uint8_t* signs = blk + 74;
                 const std::uint8_t* scales = blk + 106;
+                const int sbl = sb & 3;
                 for (int ib32 = 0; ib32 < 8; ++ib32) {
                     const int sc_nib = (ib32 & 1) ? (scales[ib32 >> 1] >> 4) : (scales[ib32 >> 1] & 0x0Fu);
                     const float db = d * (1.0f + 2.0f * static_cast<float>(sc_nib));
@@ -350,16 +357,18 @@ void iq3_s_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, co
                                 isum += static_cast<int>(g2[j]) * ((sn & kmask_iq2xs[4 + j]) ? -1 : 1) * static_cast<int>(a.q[8 * l + 4 + j]);
                             }
                         }
-                        acc[t] = std::fmaf(static_cast<float>(isum), db * a.d, acc[t]);
+                        float& acc = lane[t][8 * sbl + ib32];
+                        acc = std::fmaf(static_cast<float>(isum), db * a.d, acc);
                     }
                 }
             }
-            for (int t = 0; t < nn; ++t) out[t0 + t][r] = acc[t];
+            for (int t = 0; t < nn; ++t) out[t0 + t][r] = butterfly32(lane[t]);
         }
     }
 }
 
 // IQ3_XXS (type 18): 256 values, 98 bytes: { fp16 d; uint8 qs[64]; uint8 scales_and_signs[32]; }.
+// Reduction contract: lane = 8 * (sb mod 4) + ib32, then xor-butterfly 16, 8, 4, 2, 1.
 void iq3_xxs_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt, int r0,
                          int r1, float* const* out) {
     const int nb = static_cast<int>(k / 256);
@@ -367,16 +376,17 @@ void iq3_xxs_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, 
         const int nn = std::min(kMaxTokens, nt - t0);
         for (int r = r0; r < r1; ++r) {
             const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
-            float acc[kMaxTokens] = {};
+            float lane[kMaxTokens][32] = {};
             for (int sb = 0; sb < nb; ++sb) {
                 const std::uint8_t* blk = row + static_cast<std::size_t>(sb) * 98;
                 const float d = half_to_float(rd16(blk));
                 const std::uint8_t* qs = blk + 2;
                 const std::uint8_t* sas = blk + 66;
+                const int sbl = sb & 3;
                 for (int ib32 = 0; ib32 < 8; ++ib32) {
                     std::uint32_t aux32;
                     std::memcpy(&aux32, sas + 4 * ib32, 4);
-                    const float db = d * (0.5f + static_cast<float>(aux32 >> 28)) * 0.5f;
+                    const float db = (d * (0.5f + static_cast<float>(aux32 >> 28))) * 0.5f;
                     for (int t = 0; t < nn; ++t) {
                         const ActBlock& a = ab(act[t0 + t])[8 * sb + ib32];
                         int isum = 0;
@@ -389,16 +399,18 @@ void iq3_xxs_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, 
                                 isum += static_cast<int>(g2[j]) * ((sn & kmask_iq2xs[4 + j]) ? -1 : 1) * static_cast<int>(a.q[8 * l + 4 + j]);
                             }
                         }
-                        acc[t] = std::fmaf(static_cast<float>(isum), db * a.d, acc[t]);
+                        float& acc = lane[t][8 * sbl + ib32];
+                        acc = std::fmaf(static_cast<float>(isum), db * a.d, acc);
                     }
                 }
             }
-            for (int t = 0; t < nn; ++t) out[t0 + t][r] = acc[t];
+            for (int t = 0; t < nn; ++t) out[t0 + t][r] = butterfly32(lane[t]);
         }
     }
 }
 
 // IQ4_XS (type 23): 256 values, 136 bytes: { fp16 d; uint16 scales_h; uint8 scales_l[4]; uint8 qs[128]; }.
+// Reduction contract: lane = 8 * (sb mod 4) + ib, then xor-butterfly 16, 8, 4, 2, 1.
 void iq4_xs_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt, int r0,
                         int r1, float* const* out) {
     const int nb = static_cast<int>(k / 256);
@@ -406,13 +418,14 @@ void iq4_xs_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, c
         const int nn = std::min(kMaxTokens, nt - t0);
         for (int r = r0; r < r1; ++r) {
             const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
-            float acc[kMaxTokens] = {};
+            float lane[kMaxTokens][32] = {};
             for (int sb = 0; sb < nb; ++sb) {
                 const std::uint8_t* blk = row + static_cast<std::size_t>(sb) * 136;
                 const float d = half_to_float(rd16(blk));
                 const std::uint16_t scales_h = rd16(blk + 2);
                 const std::uint8_t* scales_l = blk + 4;
                 const std::uint8_t* qs = blk + 8;
+                const int sbl = sb & 3;
                 for (int ib = 0; ib < 8; ++ib) {
                     const int ls = ((scales_l[ib >> 1] >> (4 * (ib & 1))) & 0x0Fu) | (((scales_h >> (2 * ib)) & 3u) << 4);
                     const float dl = d * static_cast<float>(ls - 32);
@@ -424,16 +437,18 @@ void iq4_xs_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, c
                             isum += static_cast<int>(kvalues_iq4nl[q[j] & 0x0Fu]) * static_cast<int>(a.q[j]);
                             isum += static_cast<int>(kvalues_iq4nl[q[j] >> 4]) * static_cast<int>(a.q[j + 16]);
                         }
-                        acc[t] = std::fmaf(static_cast<float>(isum), dl * a.d, acc[t]);
+                        float& acc = lane[t][8 * sbl + ib];
+                        acc = std::fmaf(static_cast<float>(isum), dl * a.d, acc);
                     }
                 }
             }
-            for (int t = 0; t < nn; ++t) out[t0 + t][r] = acc[t];
+            for (int t = 0; t < nn; ++t) out[t0 + t][r] = butterfly32(lane[t]);
         }
     }
 }
 
 // IQ2_XXS (type 16): 256 values, 66 bytes: { fp16 d; uint16 qs[32]; }.
+// Reduction contract: lane = 8 * (sb mod 4) + ib32, then xor-butterfly 16, 8, 4, 2, 1.
 void iq2_xxs_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt, int r0,
                          int r1, float* const* out) {
     const int nb = static_cast<int>(k / 256);
@@ -441,16 +456,17 @@ void iq2_xxs_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, 
         const int nn = std::min(kMaxTokens, nt - t0);
         for (int r = r0; r < r1; ++r) {
             const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
-            float acc[kMaxTokens] = {};
+            float lane[kMaxTokens][32] = {};
             for (int sb = 0; sb < nb; ++sb) {
                 const std::uint8_t* blk = row + static_cast<std::size_t>(sb) * 66;
                 const float d = half_to_float(rd16(blk));
                 const std::uint8_t* qs = blk + 2;
+                const int sbl = sb & 3;
                 for (int ib32 = 0; ib32 < 8; ++ib32) {
                     std::uint32_t aux0, aux1;
                     std::memcpy(&aux0, qs + 8 * ib32, 4);
                     std::memcpy(&aux1, qs + 8 * ib32 + 4, 4);
-                    const float db = d * (0.5f + static_cast<float>(aux1 >> 28)) * 0.25f;
+                    const float db = (d * (0.5f + static_cast<float>(aux1 >> 28))) * 0.25f;
                     for (int t = 0; t < nn; ++t) {
                         const ActBlock& a = ab(act[t0 + t])[8 * sb + ib32];
                         int isum = 0;
@@ -461,16 +477,18 @@ void iq2_xxs_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, 
                             for (int j = 0; j < 8; ++j)
                                 isum += static_cast<int>(gv[j]) * ((sn & kmask_iq2xs[j]) ? -1 : 1) * static_cast<int>(a.q[8 * l + j]);
                         }
-                        acc[t] = std::fmaf(static_cast<float>(isum), db * a.d, acc[t]);
+                        float& acc = lane[t][8 * sbl + ib32];
+                        acc = std::fmaf(static_cast<float>(isum), db * a.d, acc);
                     }
                 }
             }
-            for (int t = 0; t < nn; ++t) out[t0 + t][r] = acc[t];
+            for (int t = 0; t < nn; ++t) out[t0 + t][r] = butterfly32(lane[t]);
         }
     }
 }
 
 // IQ2_XS (type 17): 256 values, 74 bytes: { fp16 d; uint16 qs[32]; uint8 scales[8]; }.
+// Reduction contract: lane = 8 * (sb mod 4) + ib32, then xor-butterfly 16, 8, 4, 2, 1.
 void iq2_xs_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt, int r0,
                         int r1, float* const* out) {
     const int nb = static_cast<int>(k / 256);
@@ -478,15 +496,16 @@ void iq2_xs_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, c
         const int nn = std::min(kMaxTokens, nt - t0);
         for (int r = r0; r < r1; ++r) {
             const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
-            float acc[kMaxTokens] = {};
+            float lane[kMaxTokens][32] = {};
             for (int sb = 0; sb < nb; ++sb) {
                 const std::uint8_t* blk = row + static_cast<std::size_t>(sb) * 74;
                 const float d = half_to_float(rd16(blk));
                 const std::uint8_t* qs = blk + 2;
                 const std::uint8_t* scales = blk + 66;
+                const int sbl = sb & 3;
                 for (int ib32 = 0; ib32 < 8; ++ib32) {
-                    const float db0 = d * (0.5f + static_cast<float>(scales[ib32] & 0x0Fu)) * 0.25f;
-                    const float db1 = d * (0.5f + static_cast<float>(scales[ib32] >> 4)) * 0.25f;
+                    const float db0 = (d * (0.5f + static_cast<float>(scales[ib32] & 0x0Fu))) * 0.25f;
+                    const float db1 = (d * (0.5f + static_cast<float>(scales[ib32] >> 4))) * 0.25f;
                     for (int t = 0; t < nn; ++t) {
                         const ActBlock& a = ab(act[t0 + t])[8 * sb + ib32];
                         int isum0 = 0, isum1 = 0;
@@ -500,17 +519,21 @@ void iq2_xs_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, c
                             if (l < 2) isum0 += s;
                             else isum1 += s;
                         }
-                        acc[t] = std::fmaf(static_cast<float>(isum0), db0 * a.d, acc[t]);
-                        acc[t] = std::fmaf(static_cast<float>(isum1), db1 * a.d, acc[t]);
+                        float& acc = lane[t][8 * sbl + ib32];
+                        float v = acc;
+                        v = std::fmaf(static_cast<float>(isum0), db0 * a.d, v);
+                        v = std::fmaf(static_cast<float>(isum1), db1 * a.d, v);
+                        acc = v;
                     }
                 }
             }
-            for (int t = 0; t < nn; ++t) out[t0 + t][r] = acc[t];
+            for (int t = 0; t < nn; ++t) out[t0 + t][r] = butterfly32(lane[t]);
         }
     }
 }
 
 // Q2_K (type 10): 256 values, 84 bytes: { uint8 scales[16]; uint8 qs[64]; fp16 d; fp16 dmin; }.
+// Reduction contract: lane = 8 * (sb mod 4) + ib, then xor-butterfly 16, 8, 4, 2, 1.
 void q2_k_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt, int r0,
                       int r1, float* const* out) {
     const int nb = static_cast<int>(k / 256);
@@ -518,39 +541,43 @@ void q2_k_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, con
         const int nn = std::min(kMaxTokens, nt - t0);
         for (int r = r0; r < r1; ++r) {
             const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
-            float acc[kMaxTokens] = {};
+            float lane[kMaxTokens][32] = {};
             for (int sb = 0; sb < nb; ++sb) {
                 const std::uint8_t* blk = row + static_cast<std::size_t>(sb) * 84;
                 const std::uint8_t* sc = blk;
                 const std::uint8_t* qs = blk + 16;
                 const float d = half_to_float(rd16(blk + 80));
                 const float dmin = half_to_float(rd16(blk + 82));
+                const int sbl = sb & 3;
                 for (int ib = 0; ib < 8; ++ib) {
                     const int n128 = ib >> 2, sub = ib & 3;
                     const std::uint8_t* q = qs + 32 * n128;
+                    const int sc0 = sc[2 * ib] & 0x0Fu, m0 = sc[2 * ib] >> 4;
+                    const int sc1 = sc[2 * ib + 1] & 0x0Fu, m1 = sc[2 * ib + 1] >> 4;
                     for (int t = 0; t < nn; ++t) {
                         const ActBlock& a = ab(act[t0 + t])[8 * sb + ib];
-                        int s0 = 0, s1 = 0;
-                        const int sc0 = sc[2 * ib] & 0x0Fu, m0 = sc[2 * ib] >> 4;
-                        const int sc1 = sc[2 * ib + 1] & 0x0Fu, m1 = sc[2 * ib + 1] >> 4;
+                        int s0 = 0, s1 = 0, qsum0 = 0, qsum1 = 0;
                         for (int l = 0; l < 16; ++l) {
                             s0 += ((q[l] >> (2 * sub)) & 3) * static_cast<int>(a.q[l]);
                             s1 += ((q[l + 16] >> (2 * sub)) & 3) * static_cast<int>(a.q[l + 16]);
+                            qsum0 += static_cast<int>(a.q[l]);
+                            qsum1 += static_cast<int>(a.q[l + 16]);
                         }
-                        acc[t] = std::fmaf(static_cast<float>(s0 * sc0 + s1 * sc1), d * a.d, acc[t]);
-                        // Min term approximated across the 32-element block using act sum.
-                        int qsum0 = 0, qsum1 = 0;
-                        for (int l = 0; l < 16; ++l) { qsum0 += a.q[l]; qsum1 += a.q[l + 16]; }
-                        acc[t] = std::fmaf(-static_cast<float>(qsum0 * m0 + qsum1 * m1), dmin * a.d, acc[t]);
+                        float& acc = lane[t][8 * sbl + ib];
+                        float v = acc;
+                        v = std::fmaf(static_cast<float>(s0 * sc0 + s1 * sc1), d * a.d, v);
+                        v = std::fmaf(-static_cast<float>(qsum0 * m0 + qsum1 * m1), dmin * a.d, v);
+                        acc = v;
                     }
                 }
             }
-            for (int t = 0; t < nn; ++t) out[t0 + t][r] = acc[t];
+            for (int t = 0; t < nn; ++t) out[t0 + t][r] = butterfly32(lane[t]);
         }
     }
 }
 
 // Q3_K (type 11): 256 values, 110 bytes: { uint8 hmask[32]; uint8 qs[64]; uint8 scales[12]; fp16 d; }.
+// Reduction contract: lane = 8 * (sb mod 4) + ib, then xor-butterfly 16, 8, 4, 2, 1.
 void q3_k_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt, int r0,
                       int r1, float* const* out) {
     const int nb = static_cast<int>(k / 256);
@@ -558,7 +585,7 @@ void q3_k_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, con
         const int nn = std::min(kMaxTokens, nt - t0);
         for (int r = r0; r < r1; ++r) {
             const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
-            float acc[kMaxTokens] = {};
+            float lane[kMaxTokens][32] = {};
             for (int sb = 0; sb < nb; ++sb) {
                 const std::uint8_t* blk = row + static_cast<std::size_t>(sb) * 110;
                 const std::uint8_t* hm = blk;
@@ -575,6 +602,7 @@ void q3_k_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, con
                 aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
                 const std::int8_t* scales = reinterpret_cast<const std::int8_t*>(aux);
                 const float d_all = half_to_float(rd16(blk + 108));
+                const int sbl = sb & 3;
                 for (int ib = 0; ib < 8; ++ib) {
                     const int n128 = ib >> 2, sub = ib & 3;
                     const std::uint8_t* q = qs + 32 * n128;
@@ -589,16 +617,18 @@ void q3_k_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, con
                             s0 += w0 * static_cast<int>(a.q[l]);
                             s1 += w1 * static_cast<int>(a.q[l + 16]);
                         }
-                        acc[t] = std::fmaf(static_cast<float>(s0 * sc0 + s1 * sc1), d_all * a.d, acc[t]);
+                        float& acc = lane[t][8 * sbl + ib];
+                        acc = std::fmaf(static_cast<float>(s0 * sc0 + s1 * sc1), d_all * a.d, acc);
                     }
                 }
             }
-            for (int t = 0; t < nn; ++t) out[t0 + t][r] = acc[t];
+            for (int t = 0; t < nn; ++t) out[t0 + t][r] = butterfly32(lane[t]);
         }
     }
 }
 
 // Q5_K (type 13): 256 values, 176 bytes: { fp16 d; fp16 dmin; uint8 scales[12]; uint8 qh[32]; uint8 qs[128]; }.
+// Reduction contract: lane = 8 * (sb mod 4) + j, ActBlock::s min term, then xor-butterfly 16, 8, 4, 2, 1.
 void q5_k_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt, int r0,
                       int r1, float* const* out) {
     const int nb = static_cast<int>(k / 256);
@@ -606,7 +636,7 @@ void q5_k_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, con
         const int nn = std::min(kMaxTokens, nt - t0);
         for (int r = r0; r < r1; ++r) {
             const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
-            float acc[kMaxTokens] = {};
+            float lane[kMaxTokens][32] = {};
             for (int sb = 0; sb < nb; ++sb) {
                 const std::uint8_t* blk = row + static_cast<std::size_t>(sb) * 176;
                 const float d = half_to_float(rd16(blk));
@@ -614,32 +644,45 @@ void q5_k_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, con
                 const std::uint8_t* sc = blk + 4;
                 const std::uint8_t* qh = blk + 16;
                 const std::uint8_t* ql = blk + 48;
+                const int sbl = sb & 3;
                 for (int j = 0; j < 8; ++j) {
                     int s, m;
                     if (j < 4) { s = sc[j] & 63; m = sc[j + 4] & 63; }
                     else { s = (sc[j + 4] & 15) | ((sc[j - 4] >> 6) << 4); m = (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4); }
+                    const float dsc = d * static_cast<float>(s);
+                    const float mm = dmin * static_cast<float>(m);
                     const int g = j >> 1, hh = j & 1;
                     const std::uint8_t hm = static_cast<std::uint8_t>(1u << j);
                     for (int t = 0; t < nn; ++t) {
                         const ActBlock& a = ab(act[t0 + t])[8 * sb + j];
-                        int isum = 0, qsum = 0;
+                        int isum = 0;
                         for (int l = 0; l < 32; ++l) {
                             const int qb = hh ? (ql[32 * g + l] >> 4) : (ql[32 * g + l] & 15);
                             const int q = qb + ((qh[l] & hm) ? 16 : 0);
                             isum += q * static_cast<int>(a.q[l]);
-                            qsum += static_cast<int>(a.q[l]);
                         }
-                        acc[t] = std::fmaf(static_cast<float>(isum), (d * static_cast<float>(s)) * a.d, acc[t]);
-                        acc[t] = std::fmaf(-static_cast<float>(qsum), (dmin * static_cast<float>(m)) * a.d, acc[t]);
+                        float& acc = lane[t][8 * sbl + j];
+                        float v = acc;
+                        v = std::fmaf(static_cast<float>(isum), dsc * a.d, v);
+                        v = std::fmaf(-mm, a.s, v);
+                        acc = v;
                     }
                 }
             }
-            for (int t = 0; t < nn; ++t) out[t0 + t][r] = acc[t];
+            for (int t = 0; t < nn; ++t) out[t0 + t][r] = butterfly32(lane[t]);
         }
     }
 }
 
 // MXFP4 (type 39): 32 values, 17 bytes: { uint8 e (E8M0 exponent); uint8 qs[16]; }.
+// Reduction contract: lane = b mod 32, then xor-butterfly 16, 8, 4, 2, 1.
+inline float e8m0_to_float_half(std::uint8_t e) {
+    const std::uint32_t bits = e < 2u ? (0x00200000u << e) : (static_cast<std::uint32_t>(e - 1u) << 23);
+    float out;
+    std::memcpy(&out, &bits, 4);
+    return out;
+}
+
 void mxfp4_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt, int r0,
                        int r1, float* const* out) {
     const int nb = static_cast<int>(k / 32);
@@ -647,11 +690,11 @@ void mxfp4_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, co
         const int nn = std::min(kMaxTokens, nt - t0);
         for (int r = r0; r < r1; ++r) {
             const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
-            float acc[kMaxTokens] = {};
+            float lane[kMaxTokens][32] = {};
             for (int b = 0; b < nb; ++b) {
                 const std::uint8_t* blk = row + static_cast<std::size_t>(b) * 17;
-                // E8M0 scale = 2^(e - 127), exact as IEEE-754 float (times 0.5 since kvalues_fp4 is doubled).
-                const float d = std::ldexp(0.5f, static_cast<int>(blk[0]) - 127);
+                // E8M0 scale * 0.5 = 2^(e - 128), bit-exact to std::ldexp(0.5f, int(e) - 127) for all 256 byte values.
+                const float d = e8m0_to_float_half(blk[0]);
                 const std::uint8_t* q = blk + 1;
                 for (int t = 0; t < nn; ++t) {
                     const ActBlock& a = ab(act[t0 + t])[b];
@@ -660,20 +703,25 @@ void mxfp4_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, co
                         isum += static_cast<int>(kvalues_fp4[q[j] & 0x0Fu]) * static_cast<int>(a.q[j]);
                         isum += static_cast<int>(kvalues_fp4[q[j] >> 4]) * static_cast<int>(a.q[j + 16]);
                     }
-                    acc[t] = std::fmaf(static_cast<float>(isum), d * a.d, acc[t]);
+                    float& acc = lane[t][b & 31];
+                    acc = std::fmaf(static_cast<float>(isum), d * a.d, acc);
                 }
             }
-            for (int t = 0; t < nn; ++t) out[t0 + t][r] = acc[t];
+            for (int t = 0; t < nn; ++t) out[t0 + t][r] = butterfly32(lane[t]);
         }
     }
 }
 
 // NVFP4 (type 40): 64 values, 36 bytes: { uint8 d[4] (UE4M3 per 16 values); uint8 qs[32]; }.
-inline float ue4m3_to_float(std::uint8_t raw) {
-    const int e = (raw >> 3) & 0x0Fu, m = raw & 7;
-    if (e == 0) return std::ldexp(static_cast<float>(m), -9);
-    if (e == 15 && m == 7) return 0.f;
-    return std::ldexp(1.f + static_cast<float>(m) / 8.f, e - 7);
+// Reduction contract: lane = b mod 32 (h = 0 then h = 1), then xor-butterfly 16, 8, 4, 2, 1.
+inline float ue4m3_to_float_half(std::uint8_t raw) {
+    const unsigned e = (raw >> 3) & 0x0Fu, m = raw & 7u;
+    if (e == 0u) return static_cast<float>(m) * 9.765625e-4f;
+    if (e == 15u && m == 7u) return 0.0f;
+    const std::uint32_t bits = ((e + 119u) << 23) | (m << 20);
+    float out;
+    std::memcpy(&out, &bits, 4);
+    return out;
 }
 void nvfp4_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt, int r0,
                        int r1, float* const* out) {
@@ -682,14 +730,14 @@ void nvfp4_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, co
         const int nn = std::min(kMaxTokens, nt - t0);
         for (int r = r0; r < r1; ++r) {
             const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
-            float acc[kMaxTokens] = {};
+            float lane[kMaxTokens][32] = {};
             for (int b = 0; b < nb; ++b) {
                 const std::uint8_t* blk = row + static_cast<std::size_t>(b) * 36;
                 const std::uint8_t* ds = blk;
                 const std::uint8_t* qs = blk + 4;
                 for (int h = 0; h < 2; ++h) {
-                    const float d0 = 0.5f * ue4m3_to_float(ds[2 * h]);
-                    const float d1 = 0.5f * ue4m3_to_float(ds[2 * h + 1]);
+                    const float d0 = ue4m3_to_float_half(ds[2 * h]);
+                    const float d1 = ue4m3_to_float_half(ds[2 * h + 1]);
                     const std::uint8_t* q = qs + 16 * h;
                     for (int t = 0; t < nn; ++t) {
                         const ActBlock& a = ab(act[t0 + t])[2 * b + h];
@@ -700,12 +748,15 @@ void nvfp4_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, co
                             s1 += static_cast<int>(kvalues_fp4[q[j + 8] & 0x0Fu]) * static_cast<int>(a.q[j + 16]);
                             s1 += static_cast<int>(kvalues_fp4[q[j + 8] >> 4]) * static_cast<int>(a.q[j + 24]);
                         }
-                        acc[t] = std::fmaf(static_cast<float>(s0), d0 * a.d, acc[t]);
-                        acc[t] = std::fmaf(static_cast<float>(s1), d1 * a.d, acc[t]);
+                        float& acc = lane[t][b & 31];
+                        float v = acc;
+                        v = std::fmaf(static_cast<float>(s0), d0 * a.d, v);
+                        v = std::fmaf(static_cast<float>(s1), d1 * a.d, v);
+                        acc = v;
                     }
                 }
             }
-            for (int t = 0; t < nn; ++t) out[t0 + t][r] = acc[t];
+            for (int t = 0; t < nn; ++t) out[t0 + t][r] = butterfly32(lane[t]);
         }
     }
 }
