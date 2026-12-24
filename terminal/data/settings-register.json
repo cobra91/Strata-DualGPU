@@ -28070,6 +28070,46 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HY4_FLASH_SKIP_IDLE_MISS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/window_supply.inc",
+     "line": 276,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 1603,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/window_kernels.inc",
+     "line": 142,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Skip empty-miss consumer waits and conditional wait kernels in verify windows and publish empty async miss phases early (default 0).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HY4_FLASH_SKIP_LAST_FFN",
    "backends": [
     "cuda-hip"
@@ -103939,5 +103979,5 @@
    }
   }
  ],
- "count": 2587
+ "count": 2588
 }

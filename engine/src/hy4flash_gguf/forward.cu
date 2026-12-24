@@ -1599,17 +1599,23 @@ struct ExpertSlices {
                 if(async_device_plan && missing.empty() && !off_mask)++async_false_negative_groups;
                 for(int j=0;j<async_k;++j){a.host->hit[j]=hit[j]?indices[j]:-1;a.host->miss[j]=hit[j]?-1:indices[j];}
             }
+            static const bool skip_idle_miss = [] {
+                const char* e = std::getenv("STRATA_HY4_FLASH_SKIP_IDLE_MISS");
+                return e && std::atoi(e) != 0;
+            }();
+            const bool inject=async_abort_layer==a.block && request==async_abort_epoch;
+            const bool idle_miss_pub = skip_idle_miss && !fast && !inject && missing.empty();
             a.host->cpu_mask=off_mask;
             flag_store(&a.host->plan_ready,request);
+            if(idle_miss_pub) flag_store(&a.host->miss_ready,request);
             if(off_mask && !submit_cpu(a,request,off_mask,ids)){async_fail(23,"CPU queue busy");break;}
-            const bool inject=async_abort_layer==a.block && request==async_abort_epoch;
             if(inject || (!fast && !stage_async(a,missing))){async_fail(4,inject?"injected supply abort":"staging or DMA failed");break;}
             // The GPU is blocked on this real miss. Publish all cross-layer evictions only after
             // expert DMA completes; later layer probes cannot execute until B and this layer's done.
             if(async_device_plan && !missing.empty() && !upload_device_map()){
                 async_fail(13,"device residency map upload failed");break;
             }
-            flag_store(&a.host->miss_ready,request);
+            if(!idle_miss_pub) flag_store(&a.host->miss_ready,request);
             const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(30);
             while(flag_load(&a.host->done)!=request && !async_stop.load() && !async_error()) {
                 if(std::chrono::steady_clock::now()>deadline){async_fail(7,"GPU done timeout");break;}
