@@ -1361,7 +1361,7 @@ void mma_launch(int prec, int max_kv, const float* q_absorbed, const float* q_pe
     a.n_split = n_split;
     a.bit_exact_per_query = per_query;
     a.precision = prec <= 1 ? sk::MlaPrecision::kTcFast : sk::MlaPrecision::kTcSplit;
-    a.use_pdl = true;
+    a.use_pdl = strata::kernels::pdl_scope();
     const cudaError_t e = sk::mla_latent_attn_partials(a, static_cast<cudaStream_t>(stream));
     if (e != cudaSuccess)
         throw std::runtime_error(std::string("mla_attention: mla_latent_attn_partials failed: ") + cudaGetErrorString(e));
