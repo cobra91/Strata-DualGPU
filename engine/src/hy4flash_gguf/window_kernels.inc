@@ -118,6 +118,32 @@ struct WindowConditional {
 #else
 struct WindowConditional {cudaStream_t begin(cudaStream_t s,const int*,int){return s;}void finish(){}};
 #endif
+namespace window_t4_fallback {
+template <typename... Args> inline bool fused_gu_swiglu_enabled(Args...) noexcept { return false; }
+inline bool mmvq_window_pair_swiglu_quant(...) { return false; }
+inline bool mmvq_grouped_pair_swiglu_quant(...) { return false; }
+} // namespace window_t4_fallback
+namespace window_t4_call {
+using namespace window_t4_fallback;
+using namespace strata::hy4_flash::own;
+inline bool try_window_pair_swiglu_quant(int type, const void* w_gate, std::size_t gs,
+                                         const void* w_up, std::size_t us, const void* x, std::size_t xs,
+                                         void* y_q8, int n_in, int n_out, int entries, float clamp,
+                                         const int32_t* indices, int tokens, void* stream) {
+    return fused_gu_swiglu_enabled() &&
+           mmvq_window_pair_swiglu_quant(type, w_gate, gs, w_up, us, x, xs, y_q8,
+                                         n_in, n_out, entries, clamp, indices, tokens, stream);
+}
+inline bool try_grouped_pair_swiglu_quant(int type, const void* w_gate, std::size_t gs,
+                                          const void* w_up, std::size_t us, const void* x, std::size_t xs,
+                                          void* y_q8, int n_in, int n_out, int n_group, float clamp,
+                                          const int32_t* w_index, void* stream) {
+    return fused_gu_swiglu_enabled() &&
+           mmvq_grouped_pair_swiglu_quant(type, w_gate, gs, w_up, us, x, xs, y_q8,
+                                          n_in, n_out, n_group, clamp, w_index, stream);
+}
+} // namespace window_t4_call
+
 void window_experts(const float* input,float* parts,const LatentMoeWeights& w,
                     int dim,int ff,int nt,float clamp,void* stream) {
     auto& d=*w.window;const int n=nt*kWindowTopK;
@@ -165,20 +191,31 @@ void window_experts(const float* input,float* parts,const LatentMoeWeights& w,
             window_consumed_k<<<1,32,0,s>>>(d.mailbox,ph-1);
             continue;
         }
-        const bool striped=stripes && !ph && w.gate_exps_type==w.up_exps_type &&
-            own::mmvq_window_striped_pair(w.gate_exps_type,d.gate,d.gate_stride,d.up,d.up_stride,
-                xq,xb,gate,up,dim,ff,n,stream,index,stripes);
-        const bool fused=striped || (grouped && w.gate_exps_type==w.up_exps_type &&
-            own::mmvq_window_pair(w.gate_exps_type,d.gate,d.gate_stride,d.up,d.up_stride,
-                xq,xb,gate,up,dim,ff,n,index,nt,stream));
-        const bool paired=fused || (pair && w.gate_exps_type==w.up_exps_type &&
-            own::mmvq_grouped_pair(w.gate_exps_type,d.gate,d.gate_stride,d.up,d.up_stride,
-                xq,xb,gate,up,dim,ff,n,stream,index,1));
-        if(!paired) {
-            own::mmvq_grouped_context(w.gate_exps_type,d.gate,d.gate_stride,xq,xb,gate,dim,ff,n,stream,index,1);
-            own::mmvq_grouped_context(w.up_exps_type,d.up,d.up_stride,xq,xb,up,dim,ff,n,stream,index,1);
+        bool swiglu_done=false;
+        if(w.gate_exps_type==w.up_exps_type && !(stripes && !ph)) {
+            swiglu_done=(grouped && window_t4_call::try_window_pair_swiglu_quant(
+                             w.gate_exps_type,d.gate,d.gate_stride,d.up,d.up_stride,
+                             xq,xb,hq,dim,ff,n,clamp,index,nt,stream)) ||
+                        (pair && window_t4_call::try_grouped_pair_swiglu_quant(
+                             w.gate_exps_type,d.gate,d.gate_stride,d.up,d.up_stride,
+                             xq,xb,hq,dim,ff,n,clamp,index,stream));
         }
-        own::swiglu_clamp_quantize_act_masked(gate,up,hq,ff,n,clamp,index,stream);
+        if(!swiglu_done) {
+            const bool striped=stripes && !ph && w.gate_exps_type==w.up_exps_type &&
+                own::mmvq_window_striped_pair(w.gate_exps_type,d.gate,d.gate_stride,d.up,d.up_stride,
+                    xq,xb,gate,up,dim,ff,n,stream,index,stripes);
+            const bool fused=striped || (grouped && w.gate_exps_type==w.up_exps_type &&
+                own::mmvq_window_pair(w.gate_exps_type,d.gate,d.gate_stride,d.up,d.up_stride,
+                    xq,xb,gate,up,dim,ff,n,index,nt,stream));
+            const bool paired=fused || (pair && w.gate_exps_type==w.up_exps_type &&
+                own::mmvq_grouped_pair(w.gate_exps_type,d.gate,d.gate_stride,d.up,d.up_stride,
+                    xq,xb,gate,up,dim,ff,n,stream,index,1));
+            if(!paired) {
+                own::mmvq_grouped_context(w.gate_exps_type,d.gate,d.gate_stride,xq,xb,gate,dim,ff,n,stream,index,1);
+                own::mmvq_grouped_context(w.up_exps_type,d.up,d.up_stride,xq,xb,up,dim,ff,n,stream,index,1);
+            }
+            own::swiglu_clamp_quantize_act_masked(gate,up,hq,ff,n,clamp,index,stream);
+        }
         const bool striped_down=stripes && !ph && own::mmvq_window_striped(
             w.down_exps_type,d.down,d.down_stride,hq,hb,parts,ff,dim,n,stream,index,stripes);
         if(!striped_down)(compact && ph ? own::mmvq_grouped_compact_miss : own::mmvq_grouped_context)(

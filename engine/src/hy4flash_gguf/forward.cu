@@ -94,6 +94,28 @@ namespace { struct OffloadNvtx { explicit OffloadNvtx(const char*){} }; }
 
 namespace strata::hy4_flash {
 
+namespace forward_t4_fallback {
+template <typename... Args> inline bool fused_norm_quant_enabled(Args...) noexcept { return false; }
+inline void rms_norm_quantize_act(...) {}
+template <typename... Args> inline bool fused_gu_swiglu_enabled(Args...) noexcept { return false; }
+inline bool mmvq_pair_swiglu_quant(...) { return false; }
+} // namespace forward_t4_fallback
+namespace forward_t4_call {
+using namespace forward_t4_fallback;
+using namespace strata::hy4_flash::own;
+inline bool try_rms_norm_quantize_act(float* x, const float* w, void* out_q8,
+                                      std::int64_t rows, std::int64_t cols, float eps, void* stream) {
+    if (!fused_norm_quant_enabled() || (cols % 32) != 0) return false;
+    rms_norm_quantize_act(x, w, x, out_q8, rows, cols, eps, stream);
+    return true;
+}
+inline bool try_pair_swiglu_quant(int type, const void* w_gate, const void* w_up, const void* x,
+                                  void* y_q8, int n_in, int n_out, int ncols, float clamp, void* stream) {
+    return fused_gu_swiglu_enabled() &&
+           mmvq_pair_swiglu_quant(type, w_gate, w_up, x, y_q8, n_in, n_out, ncols, clamp, stream);
+}
+} // namespace forward_t4_call
+
 // Collect row-read statistics separately from the synchronization used in phase timing.
 double g_engram_secs = 0.0;      ///< wall inside the row read
 long g_engram_steps = 0;         ///< calls that read rows
@@ -1485,12 +1507,17 @@ struct ExpertSlices {
                         const uint8_t* w_gate = peer_blobs[i];
                         const uint8_t* w_up = w_gate + a->stride[0];
                         const uint8_t* w_down = w_up + a->stride[1];
-                        own::mmvq(gate_type, w_gate, peer.d_x_q8, peer.d_gate, dim, n_ff, 1, peer.st);
-                        own::mmvq(up_type, w_up, peer.d_x_q8, peer.d_up, dim, n_ff, 1, peer.st);
-                        if(clamp > 0.0f)
-                            own::swiglu_clamp_quantize_act(peer.d_gate, peer.d_up, peer.d_ff_q8, n_ff, 1, clamp, peer.st);
-                        else
-                            own::swiglu_quantize_act(peer.d_gate, peer.d_up, peer.d_ff_q8, n_ff, 1, peer.st);
+                        const bool fused_gu = gate_type == up_type &&
+                            forward_t4_call::try_pair_swiglu_quant(gate_type, w_gate, w_up, peer.d_x_q8,
+                                                                   peer.d_ff_q8, dim, n_ff, 1, clamp, peer.st);
+                        if(!fused_gu) {
+                            own::mmvq(gate_type, w_gate, peer.d_x_q8, peer.d_gate, dim, n_ff, 1, peer.st);
+                            own::mmvq(up_type, w_up, peer.d_x_q8, peer.d_up, dim, n_ff, 1, peer.st);
+                            if(clamp > 0.0f)
+                                own::swiglu_clamp_quantize_act(peer.d_gate, peer.d_up, peer.d_ff_q8, n_ff, 1, clamp, peer.st);
+                            else
+                                own::swiglu_quantize_act(peer.d_gate, peer.d_up, peer.d_ff_q8, n_ff, 1, peer.st);
+                        }
                         own::mmvq(d_type, w_down, peer.d_ff_q8, peer.d_out, n_ff, dim, 1, peer.st);
                         const std::size_t off = (std::size_t)peer_ranks[i]*dim;
                         if(cudaMemcpyAsync(a->cpu_output_host + off, peer.d_out, (std::size_t)dim*sizeof(float),
@@ -5355,8 +5382,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         // The norm and the one Q8 of it that the whole half shares, in one launch. `reduced` stays F32:
         // mla_output and the router read it as floats.
         S cur_q8 = sc_pool.get(Scratch::kCurQ8, own::act_size(n_embd, nt));
-        own::rms_norm_weighted_wide(reduced.as<float>(), anorm.as<float>(), nt, n_embd, rms_eps, stream);
-        own::quantize_act(reduced.as<float>(), cur_q8.p, n_embd, nt, stream);
+        if (!forward_t4_call::try_rms_norm_quantize_act(reduced.as<float>(), anorm.as<float>(), cur_q8.p,
+                                                        (std::int64_t) nt, (std::int64_t) n_embd, rms_eps, stream)) {
+            own::rms_norm_weighted_wide(reduced.as<float>(), anorm.as<float>(), nt, n_embd, rms_eps, stream);
+            own::quantize_act(reduced.as<float>(), cur_q8.p, n_embd, nt, stream);
+        }
         // The pair this half's projections read `reduced` through: the Q8_1 above, plus the FP16 image on a
         // prompt chunk.
         const MatIn cur_in = mat_staged(mc, reduced.as<float>(), cur_q8.p, n_embd, nt, stream);
@@ -5705,8 +5735,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                post.as<float>(), reduced.as<float>(), stream, mc, hcffn.type);
         // And the same for this half: the router and the shared expert read one normed hidden and one Q8.
         S f_cur_q8 = sc_pool.get(Scratch::kCurQ8, own::act_size(n_embd, nt));
-        own::rms_norm_weighted_wide(reduced.as<float>(), fnorm.as<float>(), nt, n_embd, rms_eps, stream);
-        own::quantize_act(reduced.as<float>(), f_cur_q8.p, n_embd, nt, stream);
+        if (!forward_t4_call::try_rms_norm_quantize_act(reduced.as<float>(), fnorm.as<float>(), f_cur_q8.p,
+                                                        (std::int64_t) nt, (std::int64_t) n_embd, rms_eps, stream)) {
+            own::rms_norm_weighted_wide(reduced.as<float>(), fnorm.as<float>(), nt, n_embd, rms_eps, stream);
+            own::quantize_act(reduced.as<float>(), f_cur_q8.p, n_embd, nt, stream);
+        }
         // The pair this half's projections read `reduced` through - the router, the shared expert and the
         // experts' down-projection all take it.
         const MatIn f_cur_in = mat_staged(mc, reduced.as<float>(), f_cur_q8.p, n_embd, nt, stream);
