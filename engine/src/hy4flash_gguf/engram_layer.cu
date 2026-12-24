@@ -273,21 +273,31 @@ void engram_layer(const float* x, const float* rows, const float* valid, const E
                r, w.lookup_norm, valid, head_dim, columns, r);
 
     // One fused key/value projection of the flattened lookup, then its bias.
-    const MatIn look = mat_stage(mc, r, q8, head_dim * columns, n_tok, stream, kSiteEngramKV);
+    const MatIn look = (own::fused_norm_quant_enabled() && (w.kv_type == 0 || w.kv_type == 30))
+                           ? mat_staged(mc, r, nullptr, head_dim * columns, n_tok, stream, kSiteEngramKV)
+                           : mat_stage(mc, r, q8, head_dim * columns, n_tok, stream, kSiteEngramKV);
     mat_apply(look, w.kv_type, w.kv, kv, head_dim * columns, n_embd * (hc + 1), n_tok, stream,
               kSiteEngramKV);
     launch_pdl(add_kv_bias_k, grid_for((long long) n_embd * (hc + 1) * n_tok), kBlock, 0,
                static_cast<cudaStream_t>(stream), kv, w.kv_b, n_embd, hc + 1, n_tok);
 
     // x is [n_embd, hc, n_tok] and its rows are contiguous, so one call covers them. The key and the
-    // value are slices of kv, which is [n_embd, hc + 1, n_tok]: a token's hc key rows ARE contiguous but
-    // the next token's are a slice away, so that one is a call a token (n_tok is 1 decoding and at most 8).
+    // value are slices of kv, which is [n_embd, hc + 1, n_tok]. Under STRATA_HY4_FLASH_FUSED_LAUNCH=1,
+    // collapse the 2 * n_tok per-token launches into 2 strided launches (0-ULP bit-exact).
     own::rms_norm_block(x, nullptr, nx, (long long) hc * n_tok, n_embd, kEngramEps, stream);
-    for (int t = 0; t < n_tok; ++t) {
-        own::rms_norm_block(kv + (std::size_t) t * (hc + 1) * n_embd, nullptr,
-                                nk + (std::size_t) t * hc * n_embd, hc, n_embd, kEngramEps, stream);
-        own::rms_norm_block(kv + ((std::size_t) t * (hc + 1) + hc) * n_embd, nullptr,
-                                nv + (std::size_t) t * n_embd, 1, n_embd, kEngramEps, stream);
+    if (own::fused_launch_enabled() && n_tok > 1) {
+        const std::int64_t kv_stride = static_cast<std::int64_t>(hc + 1) * n_embd;
+        own::rms_norm_strided(kv, nullptr, nk, static_cast<std::int64_t>(hc) * n_tok, n_embd,
+                              hc, kv_stride, static_cast<std::int64_t>(hc) * n_embd, kEngramEps, stream);
+        own::rms_norm_strided(kv + static_cast<std::size_t>(hc) * n_embd, nullptr, nv, n_tok, n_embd,
+                              1, kv_stride, n_embd, kEngramEps, stream);
+    } else {
+        for (int t = 0; t < n_tok; ++t) {
+            own::rms_norm_block(kv + (std::size_t) t * (hc + 1) * n_embd, nullptr,
+                                    nk + (std::size_t) t * hc * n_embd, hc, n_embd, kEngramEps, stream);
+            own::rms_norm_block(kv + ((std::size_t) t * (hc + 1) + hc) * n_embd, nullptr,
+                                    nv + (std::size_t) t * n_embd, 1, n_embd, kEngramEps, stream);
+        }
     }
     static const bool reference_sum = [] {
         const char* value = std::getenv("STRATA_HY4_FLASH_REFERENCE_ENGRAM");

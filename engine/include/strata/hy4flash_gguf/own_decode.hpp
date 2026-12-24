@@ -157,6 +157,13 @@ void moe_combine_multi(const float* parts, const float* weights, const float* sh
 bool dequant_f32(int type, const void* blocks, std::int64_t row0, std::int64_t rows, std::int64_t cols, float* out,
                  void* stream);
 
+/// Gather `n_tok` rows (`d_row_ids[t]` on device, or `single_row` when `d_row_ids == nullptr && n_tok == 1`),
+/// dequantise each row of `cols` values from `type` to F32, and broadcast into `hc` streams of `out` ([cols, hc, n_tok]).
+/// 0-ULP bit-exact with per-token `dequant_f32` + broadcast. False (nothing launched) for unsupported type/shape.
+bool dequant_f32_gather_broadcast(int type, const void* blocks, const std::int32_t* d_row_ids,
+                                  std::int64_t single_row, int n_tok, std::int64_t cols, int hc,
+                                  float* out, void* stream);
+
 /// y[c][o] = sum_i x[c][i] * bf16(w[o][i]) in fp32 (one fma chain a lane, fixed tree), c < ncols. n_in even.
 void bf16_gemv(const float* x, const std::uint16_t* w, float* y, std::int64_t n_in, std::int64_t n_out, void* stream);
 void bf16_gemv_cols(const float* x, const std::uint16_t* w, float* y, std::int64_t n_in, std::int64_t n_out, int ncols,

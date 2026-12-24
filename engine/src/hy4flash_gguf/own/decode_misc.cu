@@ -1,5 +1,6 @@
 // Strata's own small decode-side kernels for the Hy4-Flash GGUF engine: the rule E activation quantisers (plain and
 // fused with SwiGLU), the weighted expert combine, the weight dequantiser to F32 and the BF16 matvec. Clean-room.
+#include "strata/hy4flash_gguf/own.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
 #define GGML_COMMON_IMPL_CUDA
 #include "strata/quant/strata-quant-common.h"
@@ -30,6 +31,8 @@ void need_stream(const char* who, const void* stream) {
 
 template <bool VEC>
 __global__ void quant_k(const float* x, char* out, long long n_blocks, int nb, int K, size_t row, size_t dsz) {
+    own_pdl_trigger();
+    own_pdl_wait();
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_blocks) return;
     float v[32];
@@ -44,6 +47,8 @@ __device__ __forceinline__ float silu_dev(float g) { return own_silu(g); }
 template <bool VEC, bool CLAMP, bool MASKED>
 __global__ void swiglu_quant_k(const float* gate, const float* up, char* out, long long n_blocks, int blocks_per_col, int K, size_t row, size_t dsz,
                                float limit, const int32_t* mask) {
+    own_pdl_trigger();
+    own_pdl_wait();
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_blocks) return;
     if (MASKED && mask[i / blocks_per_col] < 0) return;
@@ -76,15 +81,19 @@ void swiglu_launch(const char* who, const float* gate, const float* up, void* ou
     auto* o = static_cast<char*>(out);
     const size_t row = act_row_size(n_in), dsz = row_dsz(n_in);
     if (aligned16(gate, up))
-        swiglu_quant_k<true, CLAMP, MASKED><<<grid_for(nb), kThreads, 0, s>>>(gate, up, o, nb, n_in / 32, n_in, row, dsz, limit, mask);
+        own_launch_pdl(swiglu_quant_k<true, CLAMP, MASKED>, dim3(grid_for(nb)), dim3(kThreads), 0, s,
+                       gate, up, o, nb, n_in / 32, n_in, row, dsz, limit, mask);
     else
-        swiglu_quant_k<false, CLAMP, MASKED><<<grid_for(nb), kThreads, 0, s>>>(gate, up, o, nb, n_in / 32, n_in, row, dsz, limit, mask);
+        own_launch_pdl(swiglu_quant_k<false, CLAMP, MASKED>, dim3(grid_for(nb)), dim3(kThreads), 0, s,
+                       gate, up, o, nb, n_in / 32, n_in, row, dsz, limit, mask);
 }
 
 // ------------------------------------------------------------------ expert combine
 
 __global__ void combine_k(const float* parts, const float* weights, const float* shared, float* out, long long n_embd,
                           int k, long long total) {
+    own_pdl_trigger();
+    own_pdl_wait();
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= total) return;
     const long long t = i / n_embd, e = i - t * n_embd;
@@ -111,11 +120,7 @@ __device__ __forceinline__ float ue4m3_half_dev(unsigned raw) {
     return __uint_as_float(((e + 119u) << 23) | (m << 20));
 }
 
-__global__ void dequant_k(int type, const unsigned char* blocks, long long row0, long long rows, long long cols, float* out) {
-    const long long e = (long long) blockIdx.x * blockDim.x + threadIdx.x;
-    if (e >= rows * cols) return;
-    const long long r = row0 + e / cols;
-    const int c = (int) (e % cols);
+__device__ __forceinline__ float dequant_elem(int type, const unsigned char* blocks, long long r, int c, long long cols) {
     float v;
     switch (type) {
         case kTypeQ8_0: {
@@ -317,7 +322,55 @@ __global__ void dequant_k(int type, const unsigned char* blocks, long long row0,
             break;
         }
     }
-    out[e] = v;
+    return v;
+}
+
+__global__ void dequant_k(int type, const unsigned char* blocks, long long row0, long long rows, long long cols, float* out) {
+    const long long e = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= rows * cols) return;
+    const long long r = row0 + e / cols;
+    const int c = (int) (e % cols);
+    out[e] = dequant_elem(type, blocks, r, c, cols);
+}
+
+__global__ void dequant_gather_broadcast_k(int type, const unsigned char* blocks, const int32_t* row_ids,
+                                           long long single_row, int n_tok, long long cols, int hc, float* out) {
+    own_pdl_trigger();
+    own_pdl_wait();
+    const long long total = (long long) n_tok * cols;
+    for (long long e = (long long) blockIdx.x * blockDim.x + threadIdx.x; e < total;
+         e += (long long) gridDim.x * blockDim.x) {
+        const long long t = e / cols;
+        const int c = (int) (e - t * cols);
+        const long long r = row_ids != nullptr ? static_cast<long long>(row_ids[t]) : single_row;
+        const float v = dequant_elem(type, blocks, r, c, cols);
+        const long long base = t * (long long) hc * cols + c;
+        for (int h = 0; h < hc; ++h) out[base + (long long) h * cols] = v;
+    }
+}
+
+int dequant_block_elems(int type) {
+    switch (type) {
+        case kTypeF32:
+        case kTypeF16:
+        case kTypeBF16:   return 1;
+        case kTypeQ8_0:
+        case kTypeIQ4_NL:
+        case kTypeMXFP4:  return 32;
+        case kTypeNVFP4:  return 64;
+        case kTypeQ2_K:
+        case kTypeQ3_K:
+        case kTypeQ4_K:
+        case kTypeQ5_K:
+        case kTypeQ6_K:
+        case kTypeIQ2_XXS:
+        case kTypeIQ2_XS:
+        case kTypeIQ3_XXS:
+        case kTypeIQ3_S:
+        case kTypeIQ2_S:
+        case kTypeIQ4_XS: return 256;
+        default:          return 0;
+    }
 }
 
 // ------------------------------------------------------------------ BF16 matvec
@@ -326,6 +379,8 @@ __global__ void dequant_k(int type, const unsigned char* blocks, long long row0,
 /// column; the 32 partials are added by the xor butterfly 16, 8, 4, 2, 1.
 template <int NC, bool VEC, bool XV>
 __global__ void __launch_bounds__(128) bf16_k(const float* x, const unsigned short* w, float* y, long long n_in, long long n_out) {
+    own_pdl_trigger();
+    own_pdl_wait();
     const int lane = threadIdx.x & 31;
     const long long row = (long long) blockIdx.x * 4 + (threadIdx.x >> 5);
     if (row >= n_out) return;
@@ -384,11 +439,11 @@ void bf16_launch(const float* x, const unsigned short* w, float* y, long long n_
     const unsigned grid = (unsigned) ((n_out + 3) / 4);
     if (n_in % 8 == 0 && aligned16(w)) {
         if (aligned16(x))   // the column stride n_in * 4 is then a multiple of 32 bytes too
-            bf16_k<NC, true, true><<<grid, 128, 0, s>>>(x, w, y, n_in, n_out);
+            own_launch_pdl(bf16_k<NC, true, true>, dim3(grid), dim3(128), 0, s, x, w, y, n_in, n_out);
         else
-            bf16_k<NC, true, false><<<grid, 128, 0, s>>>(x, w, y, n_in, n_out);
+            own_launch_pdl(bf16_k<NC, true, false>, dim3(grid), dim3(128), 0, s, x, w, y, n_in, n_out);
     } else {
-        bf16_k<NC, false, false><<<grid, 128, 0, s>>>(x, w, y, n_in, n_out);
+        own_launch_pdl(bf16_k<NC, false, false>, dim3(grid), dim3(128), 0, s, x, w, y, n_in, n_out);
     }
 }
 
@@ -400,9 +455,11 @@ void quantize_act(const float* x, void* out, int n_in, int ncols, void* stream) 
     const long long nb = (long long) ncols * (n_in / 32);
     const auto s = static_cast<cudaStream_t>(stream);
     if (aligned16(x))
-        quant_k<true><<<grid_for(nb), kThreads, 0, s>>>(x, static_cast<char*>(out), nb, n_in / 32, n_in, act_row_size(n_in), row_dsz(n_in));
+        own_launch_pdl(quant_k<true>, dim3(grid_for(nb)), dim3(kThreads), 0, s,
+                       x, static_cast<char*>(out), nb, n_in / 32, n_in, act_row_size(n_in), row_dsz(n_in));
     else
-        quant_k<false><<<grid_for(nb), kThreads, 0, s>>>(x, static_cast<char*>(out), nb, n_in / 32, n_in, act_row_size(n_in), row_dsz(n_in));
+        own_launch_pdl(quant_k<false>, dim3(grid_for(nb)), dim3(kThreads), 0, s,
+                       x, static_cast<char*>(out), nb, n_in / 32, n_in, act_row_size(n_in), row_dsz(n_in));
 }
 
 void swiglu_quantize_act(const float* gate, const float* up, void* out, int n_in, int ncols, void* stream) {
@@ -425,38 +482,32 @@ void moe_combine_multi(const float* parts, const float* weights, const float* sh
     need_stream("moe_combine_multi", stream);
     if (n_embd < 1 || k < 1 || n_tok < 1) throw std::invalid_argument("moe_combine_multi: bad shape");
     const long long total = (long long) n_tok * n_embd;
-    combine_k<<<grid_for(total, 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(parts, weights, shared, output, n_embd,
-                                                                                     (int) k, total);
+    own_launch_pdl(combine_k, dim3(grid_for(total, 256)), dim3(256), 0, static_cast<cudaStream_t>(stream),
+                   parts, weights, shared, output, (long long) n_embd, (int) k, total);
 }
 
 bool dequant_f32(int type, const void* blocks, std::int64_t row0, std::int64_t rows, std::int64_t cols, float* out,
                  void* stream) {
-    int be = 0;
-    switch (type) {
-        case kTypeF32:
-        case kTypeF16:
-        case kTypeBF16:   be = 1; break;
-        case kTypeQ8_0:
-        case kTypeIQ4_NL:
-        case kTypeMXFP4:  be = 32; break;
-        case kTypeNVFP4:  be = 64; break;
-        case kTypeQ2_K:
-        case kTypeQ3_K:
-        case kTypeQ4_K:
-        case kTypeQ5_K:
-        case kTypeQ6_K:
-        case kTypeIQ2_XXS:
-        case kTypeIQ2_XS:
-        case kTypeIQ3_XXS:
-        case kTypeIQ3_S:
-        case kTypeIQ2_S:
-        case kTypeIQ4_XS: be = 256; break;
-        default:          return false;
-    }
-    if (stream == nullptr || rows < 1 || cols < 1 || cols % be != 0) return false;
+    const int be = dequant_block_elems(type);
+    if (be == 0 || stream == nullptr || rows < 1 || cols < 1 || cols % be != 0) return false;
     const long long n = rows * cols;
     dequant_k<<<grid_for(n, 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
         type, static_cast<const unsigned char*>(blocks), row0, rows, cols, out);
+    return true;
+}
+
+bool dequant_f32_gather_broadcast(int type, const void* blocks, const std::int32_t* d_row_ids,
+                                  std::int64_t single_row, int n_tok, std::int64_t cols, int hc,
+                                  float* out, void* stream) {
+    const int be = dequant_block_elems(type);
+    if (be == 0 || blocks == nullptr || out == nullptr || stream == nullptr || n_tok < 1 || hc < 1 ||
+        cols < 1 || cols % be != 0 || (n_tok > 1 && d_row_ids == nullptr))
+        return false;
+    const long long total = (long long) n_tok * cols;
+    const unsigned grid = (unsigned) std::min<long long>(65535, std::max<long long>(1, (total + 255) / 256));
+    own_launch_pdl(dequant_gather_broadcast_k, dim3(grid), dim3(256), 0, static_cast<cudaStream_t>(stream),
+                   type, static_cast<const unsigned char*>(blocks), d_row_ids, (long long) single_row,
+                   n_tok, (long long) cols, hc, out);
     return true;
 }
 

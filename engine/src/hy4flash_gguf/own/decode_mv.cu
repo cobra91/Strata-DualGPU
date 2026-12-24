@@ -16,6 +16,7 @@
 // launches therefore give each output the same bits.
 //
 // Decode activation images (own_decode.hpp) must be 16-byte aligned.
+#include "strata/hy4flash_gguf/own.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
 #define GGML_COMMON_IMPL_CUDA
 #include "strata/quant/strata-quant-common.h"
@@ -1528,8 +1529,10 @@ struct DArgs {
 /// R rows a warp; PAIR adds the same rows of the second matrix.
 template <int T, int NC, bool PAIR, int MODE, int R>
 __global__ void __launch_bounds__(kBlockThreads, (PAIR && NC >= 4) ? 5 : 1) mv_kernel(const DArgs a) {
+    own_pdl_trigger();
     __shared__ GridSmem<T> smem;
     smem.template load<kBlockThreads>();
+    own_pdl_wait();
     constexpr int S = PAIR ? 2 * R : R;
     const int lane = threadIdx.x & 31;
     // MODE 0: the column chunks of one row block are ADJACENT blocks (the fastest grid index), so that two chunks reading the
@@ -1628,9 +1631,11 @@ struct GuSwigluArgs {
 /// and cooperatively Rule-E quantises each active column `j < nc` straight into `y_q8`. Requires `n_out % 32 == 0`.
 template <int T, int NC, int MODE, int R>
 __global__ void __launch_bounds__(kGuThreads, 2) mv_gu_swiglu_kernel(const GuSwigluArgs a) {
+    own_pdl_trigger();
     __shared__ GridSmem<T> smem;
     __shared__ float s_h[NC][32];
     smem.template load<kGuThreads>();
+    own_pdl_wait();
     constexpr int S = 2 * R;
     constexpr int kPasses = 32 / (kGuWarps * R);
     const int lane = threadIdx.x & 31;
@@ -1749,7 +1754,7 @@ void launch_gu_swiglu_nc(const GuSwigluArgs& a, int cap, cudaStream_t s) {
     const int nchunk = MODE == 0 ? (a.ncols + NC - 1) / NC : 1;
     const dim3 grid(static_cast<unsigned>((a.n_out / 32) * nchunk),
                     static_cast<unsigned>(std::max(1, std::min(a.items, std::min(cap, kMaxGridY)))), 1);
-    mv_gu_swiglu_kernel<T, NC, MODE, R><<<grid, kGuThreads, 0, s>>>(a);
+    own_launch_pdl(mv_gu_swiglu_kernel<T, NC, MODE, R>, grid, dim3(kGuThreads), 0, s, a);
 }
 
 template <int T, int MODE>
@@ -1821,7 +1826,7 @@ void launch(const DArgs& a, int grid_y_cap, cudaStream_t s) {
     const int rows_per_block = kWarpsPerBlock * R;
     const int nchunk = MODE == 0 ? (a.ncols + NC - 1) / NC : 1;
     const dim3 grid((unsigned) (((a.n_out + rows_per_block - 1) / rows_per_block) * nchunk), (unsigned) std::max(1, std::min(a.items, cap)), 1);
-    mv_kernel<T, NC, PAIR, MODE, R><<<grid, kBlockThreads, 0, s>>>(a);
+    own_launch_pdl(mv_kernel<T, NC, PAIR, MODE, R>, grid, dim3(kBlockThreads), 0, s, a);
 }
 
 /// R rows a warp amortise the activation loads (the L1 wavefronts that bound the multi-column kernels) over R rows of

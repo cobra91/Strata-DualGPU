@@ -2,6 +2,7 @@
 // synthetic edge blocks, every variant of the matvec family against its single-column / grouped reference bit for bit,
 // the SwiGLU quantisers, the combine, the dequantiser, the BF16 matvec and a graph-capture check.
 // usage: decode_test [format-vectors dir]      (exit 77: no GPU)
+#include "strata/hy4flash_gguf/own.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
 #define GGML_COMMON_IMPL_CPP
 #include "strata/quant/strata-quant-common.h"
@@ -1165,6 +1166,117 @@ void test_fused_gu_swiglu() {
                 g_fail == f0 ? "PASS" : "FAILED");
 }
 
+void test_fused_norm_and_launch() {
+    const int f0 = g_fail;
+    const float eps = 1e-5f;
+    // 1. rms_norm_quantize_act vs rms_norm_block + quantize_act (0-ULP bit-exact)
+    for (int cols : {64, 256, 1536, 3072, 12288}) {
+        const int rows = (cols >= 12288) ? 2 : 5;
+        std::vector<float> x = make_acts(cols, rows, 4100 + cols);
+        std::vector<float> w(cols);
+        for (int i = 0; i < cols; ++i) w[i] = 0.5f + urand();
+        Dev dx(x.size() * 4), dw(w.size() * 4);
+        dx.put(x); dw.put(w);
+        for (int weighted : {0, 1}) {
+            const float* wp = weighted ? dw.as<float>() : nullptr;
+            Dev ref_f(x.size() * 4), ref_q(own::act_size(cols, rows));
+            own::rms_norm_block(dx.as<float>(), wp, ref_f.as<float>(), rows, cols, eps, g_stream);
+            own::quantize_act(ref_f.as<float>(), ref_q.p, cols, rows, g_stream);
+
+            // out-of-place
+            Dev got_f(x.size() * 4), got_q(own::act_size(cols, rows));
+            own::rms_norm_quantize_act(dx.as<float>(), wp, got_f.as<float>(), got_q.p, rows, cols, eps, g_stream);
+            // in-place
+            Dev ip_f(x.size() * 4), ip_q(own::act_size(cols, rows));
+            ip_f.put(x);
+            own::rms_norm_quantize_act(ip_f.as<float>(), wp, ip_f.as<float>(), ip_q.p, rows, cols, eps, g_stream);
+            // null f32 output
+            Dev nf_q(own::act_size(cols, rows));
+            own::rms_norm_quantize_act(dx.as<float>(), wp, nullptr, nf_q.p, rows, cols, eps, g_stream);
+            ck(cudaStreamSynchronize(g_stream));
+
+            const auto rf = ref_f.get<float>(x.size()), gf = got_f.get<float>(x.size()), ipf = ip_f.get<float>(x.size());
+            const auto rq = read_image(ref_q, cols, rows);
+            const auto gq = read_image(got_q, cols, rows);
+            const auto ipq = read_image(ip_q, cols, rows);
+            const auto nfq = read_image(nf_q, cols, rows);
+            CHECK(bits_equal(rf.data(), gf.data(), rf.size()), "rms_norm_quant f32 cols=%d w=%d", cols, weighted);
+            CHECK(bits_equal(rf.data(), ipf.data(), rf.size()), "rms_norm_quant in-place f32 cols=%d w=%d", cols, weighted);
+            CHECK(std::memcmp(rq.data(), gq.data(), rq.size() * sizeof(own::ActBlock)) == 0, "rms_norm_quant q8 cols=%d w=%d", cols, weighted);
+            CHECK(std::memcmp(rq.data(), ipq.data(), rq.size() * sizeof(own::ActBlock)) == 0, "rms_norm_quant in-place q8 cols=%d w=%d", cols, weighted);
+            CHECK(std::memcmp(rq.data(), nfq.data(), rq.size() * sizeof(own::ActBlock)) == 0, "rms_norm_quant null-f32 q8 cols=%d w=%d", cols, weighted);
+        }
+    }
+
+    // 2. rms_norm_strided vs per-token rms_norm_block (Engram kv -> nk + nv pattern)
+    {
+        const int n_embd = 3072, hc = 4, n_tok = 17;
+        const size_t kv_elems = (size_t) n_tok * (hc + 1) * n_embd;
+        std::vector<float> kv(kv_elems);
+        for (auto& v : kv) v = nrand();
+        Dev dkv(kv_elems * 4);
+        dkv.put(kv);
+        Dev ref_nk((size_t) n_tok * hc * n_embd * 4), ref_nv((size_t) n_tok * n_embd * 4);
+        Dev got_nk((size_t) n_tok * hc * n_embd * 4), got_nv((size_t) n_tok * n_embd * 4);
+        for (int t = 0; t < n_tok; ++t) {
+            own::rms_norm_block(dkv.as<float>() + (size_t) t * (hc + 1) * n_embd, nullptr,
+                                ref_nk.as<float>() + (size_t) t * hc * n_embd, hc, n_embd, eps, g_stream);
+            own::rms_norm_block(dkv.as<float>() + ((size_t) t * (hc + 1) + hc) * n_embd, nullptr,
+                                ref_nv.as<float>() + (size_t) t * n_embd, 1, n_embd, eps, g_stream);
+        }
+        const std::int64_t kv_stride = (std::int64_t) (hc + 1) * n_embd;
+        own::rms_norm_strided(dkv.as<float>(), nullptr, got_nk.as<float>(), (std::int64_t) hc * n_tok, n_embd,
+                              hc, kv_stride, (std::int64_t) hc * n_embd, eps, g_stream);
+        own::rms_norm_strided(dkv.as<float>() + (size_t) hc * n_embd, nullptr, got_nv.as<float>(), n_tok, n_embd,
+                              1, kv_stride, n_embd, eps, g_stream);
+        ck(cudaStreamSynchronize(g_stream));
+        CHECK(bits_equal(ref_nk.get<float>((size_t) n_tok * hc * n_embd).data(),
+                         got_nk.get<float>((size_t) n_tok * hc * n_embd).data(), (size_t) n_tok * hc * n_embd),
+              "rms_norm_strided nk differs");
+        CHECK(bits_equal(ref_nv.get<float>((size_t) n_tok * n_embd).data(),
+                         got_nv.get<float>((size_t) n_tok * n_embd).data(), (size_t) n_tok * n_embd),
+              "rms_norm_strided nv differs");
+    }
+
+    // 3. dequant_f32_gather_broadcast vs per-token dequant_f32 + host broadcast
+    {
+        const int K = 512, vocab = 29, hc = 4;
+        const std::vector<int32_t> ids = {0, 28, 5, 5, 13, 1, 27, 19, 0, 11, 7, 22, 16, 3, 28, 9, 4, 15, 2};
+        const int n_tok = (int) ids.size();
+        Dev dids(ids.size() * 4);
+        dids.put(ids);
+        const int types[] = {own::kTypeQ8_0, own::kTypeQ4_K, own::kTypeQ6_K,
+                             own::kTypeIQ2_S, own::kTypeIQ3_S, own::kTypeIQ4_XS,
+                             own::kTypeQ5_K, own::kTypeMXFP4, own::kTypeNVFP4};
+        for (int type : types) {
+            const auto w = make_weights(type, K, vocab, 4500 + type);
+            Dev dw(w.size());
+            dw.put(w);
+            Dev ref_rows((size_t) n_tok * K * 4), got_out((size_t) n_tok * hc * K * 4), got_one((size_t) hc * K * 4);
+            for (int t = 0; t < n_tok; ++t)
+                CHECK(own::dequant_f32(type, dw.p, ids[t], 1, K, ref_rows.as<float>() + (size_t) t * K, g_stream),
+                      "dequant_f32 ref %s", type_name(type));
+            CHECK(own::dequant_f32_gather_broadcast(type, dw.p, dids.as<int32_t>(), 0, n_tok, K, hc, got_out.as<float>(), g_stream),
+                  "gather_broadcast %s", type_name(type));
+            CHECK(own::dequant_f32_gather_broadcast(type, dw.p, nullptr, ids[4], 1, K, hc, got_one.as<float>(), g_stream),
+                  "gather_broadcast single %s", type_name(type));
+            ck(cudaStreamSynchronize(g_stream));
+            const auto rr = ref_rows.get<float>((size_t) n_tok * K);
+            const auto go = got_out.get<float>((size_t) n_tok * hc * K);
+            const auto g1 = got_one.get<float>((size_t) hc * K);
+            int bad = 0;
+            for (int t = 0; t < n_tok; ++t)
+                for (int h = 0; h < hc; ++h)
+                    bad += std::memcmp(&rr[(size_t) t * K], &go[((size_t) t * hc + h) * K], K * 4) != 0;
+            for (int h = 0; h < hc; ++h)
+                bad += std::memcmp(&rr[(size_t) 4 * K], &g1[(size_t) h * K], K * 4) != 0;
+            CHECK(bad == 0, "dequant_f32_gather_broadcast %s: %d stream mismatches", type_name(type), bad);
+        }
+    }
+    std::printf("%s fused rms_norm+quant, strided rms_norm, and gather_broadcast bit-identical\n",
+                g_fail == f0 ? "PASS" : "FAILED");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1202,6 +1314,7 @@ int main(int argc, char** argv) {
     test_bf16();
     test_graph();
     test_fused_gu_swiglu();
+    test_fused_norm_and_launch();
     ck(cudaStreamDestroy(g_stream));
     std::printf("decode_test: %d checks, %d failures\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;
