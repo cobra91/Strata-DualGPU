@@ -590,14 +590,59 @@ OWN_INLINE __m256i iq2xs_load_gv256(const std::uint64_t* grid, std::uint64_t w) 
 }
 
 #if OWN_VNNI
-OWN_INLINE __m512i iq2s_load_gv512(const std::uint64_t* grid, const std::uint8_t* qp, std::uint32_t h0, std::uint32_t h1) {
-    return _mm512_inserti64x4(_mm512_castsi256_si512(iq2s_load_gv256(grid, qp, h0)),
-                              iq2s_load_gv256(grid, qp + 4, h1), 1);
+alignas(64) constexpr std::int8_t kIq2sQhShuf[64] = {
+    0, -1, 0, -1, 0, -1, 0, -1,  8, -1, 8, -1, 8, -1, 8, -1,
+    0, -1, 0, -1, 0, -1, 0, -1,  8, -1, 8, -1, 8, -1, 8, -1,
+    0, -1, 0, -1, 0, -1, 0, -1,  8, -1, 8, -1, 8, -1, 8, -1,
+    0, -1, 0, -1, 0, -1, 0, -1,  8, -1, 8, -1, 8, -1, 8, -1,
+};
+alignas(64) constexpr std::uint16_t kIq2sQhShift[32] = {
+    8, 6, 4, 2, 8, 6, 4, 2, 8, 6, 4, 2, 8, 6, 4, 2,
+    8, 6, 4, 2, 8, 6, 4, 2, 8, 6, 4, 2, 8, 6, 4, 2,
+};
+
+OWN_INLINE __m256i iq2s_load4_u64(const std::uint64_t* grid, std::uint64_t w) {
+    const std::uint32_t lo = static_cast<std::uint32_t>(w);
+    const std::uint32_t hi = static_cast<std::uint32_t>(w >> 32);
+    const __m128i a0 = _mm_set_epi64x(static_cast<long long>(grid[lo >> 16]), static_cast<long long>(grid[lo & 0xFFFFu]));
+    const __m128i a1 = _mm_set_epi64x(static_cast<long long>(grid[hi >> 16]), static_cast<long long>(grid[hi & 0xFFFFu]));
+    return _mm256_inserti128_si256(_mm256_castsi128_si256(a0), a1, 1);
 }
 
-OWN_INLINE __m512i iq3s_load_gv512(const std::uint32_t* grid, const std::uint8_t* qp, std::uint32_t h0, std::uint32_t h1) {
-    return _mm512_inserti64x4(_mm512_castsi256_si512(iq3s_load_gv256(grid, qp, h0)),
-                              iq3s_load_gv256(grid, qp + 8, h1), 1);
+OWN_INLINE __m512i iq2s_load8_idx128(const std::uint64_t* grid, __m128i idx8) {
+    const __m256i lo = iq2s_load4_u64(grid, static_cast<std::uint64_t>(_mm_cvtsi128_si64(idx8)));
+    const __m256i hi = iq2s_load4_u64(grid, static_cast<std::uint64_t>(_mm_extract_epi64(idx8, 1)));
+    return _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+}
+
+OWN_INLINE __m512i iq2s_indices32_vnni(const std::uint8_t* qs, const std::uint8_t* qh, __m512i shuf, __m512i shift,
+                                       __m512i m0300) {
+    const __m512i q_u16 = _mm512_cvtepu8_epi16(load256(qs));
+    const __m512i h_q = _mm512_cvtepu8_epi64(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qh)));
+    const __m512i h_sh = _mm512_sllv_epi16(_mm512_shuffle_epi8(h_q, shuf), shift);
+    return _mm512_or_si512(q_u16, _mm512_and_si512(h_sh, m0300));
+}
+
+OWN_INLINE __m128i iq3s_load4_u64(const std::uint32_t* grid, std::uint64_t w) {
+    const std::uint32_t lo = static_cast<std::uint32_t>(w);
+    const std::uint32_t hi = static_cast<std::uint32_t>(w >> 32);
+    __m128i v = _mm_cvtsi32_si128(static_cast<int>(grid[lo & 0xFFFFu]));
+    v = _mm_insert_epi32(v, static_cast<int>(grid[lo >> 16]), 1);
+    v = _mm_insert_epi32(v, static_cast<int>(grid[hi & 0xFFFFu]), 2);
+    v = _mm_insert_epi32(v, static_cast<int>(grid[hi >> 16]), 3);
+    return v;
+}
+
+OWN_INLINE __m512i iq3s_load16_idx256(const std::uint32_t* grid, __m256i idx16) {
+    const __m128i x0 = _mm256_castsi256_si128(idx16);
+    const __m128i x1 = _mm256_extracti128_si256(idx16, 1);
+    const __m128i a0 = iq3s_load4_u64(grid, static_cast<std::uint64_t>(_mm_cvtsi128_si64(x0)));
+    const __m128i a1 = iq3s_load4_u64(grid, static_cast<std::uint64_t>(_mm_extract_epi64(x0, 1)));
+    const __m128i a2 = iq3s_load4_u64(grid, static_cast<std::uint64_t>(_mm_cvtsi128_si64(x1)));
+    const __m128i a3 = iq3s_load4_u64(grid, static_cast<std::uint64_t>(_mm_extract_epi64(x1, 1)));
+    const __m256i lo = _mm256_inserti128_si256(_mm256_castsi128_si256(a0), a1, 1);
+    const __m256i hi = _mm256_inserti128_si256(_mm256_castsi128_si256(a2), a3, 1);
+    return _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
 }
 
 OWN_INLINE __m512i iq3xxs_load_gv512(const std::uint32_t* grid, const std::uint8_t* qp) {
@@ -613,20 +658,6 @@ OWN_INLINE __m512i iq2xxs_load_gv512(const std::uint64_t* grid, std::uint32_t a0
 OWN_INLINE __m512i iq2xs_load_gv512(const std::uint64_t* grid, std::uint64_t w0, std::uint64_t w1) {
     return _mm512_inserti64x4(_mm512_castsi256_si512(iq2xs_load_gv256(grid, w0)),
                               iq2xs_load_gv256(grid, w1), 1);
-}
-
-OWN_INLINE __m512i iq2s_step64_vnni(const std::uint64_t* grid, const std::uint8_t* qs, const std::uint8_t* signs,
-                                    const std::uint8_t* qh, int p, __m512i xv, __m512i zero512) {
-    const __m512i gv = iq2s_load_gv512(grid, qs + 8 * p, qh[2 * p], qh[2 * p + 1]);
-    const __mmask64 sm = _cvtu64_mask64(rd64(signs + 8 * p));
-    return _mm512_dpbusd_epi32(zero512, gv, _mm512_mask_sub_epi8(xv, sm, zero512, xv));
-}
-
-OWN_INLINE __m512i iq3s_step64_vnni(const std::uint32_t* grid, const std::uint8_t* qs, const std::uint8_t* qh,
-                                    const std::uint8_t* signs, int p, __m512i xv, __m512i zero512) {
-    const __m512i gv = iq3s_load_gv512(grid, qs + 16 * p, qh[2 * p], qh[2 * p + 1]);
-    const __mmask64 sm = _cvtu64_mask64(rd64(signs + 8 * p));
-    return _mm512_dpbusd_epi32(zero512, gv, _mm512_mask_sub_epi8(xv, sm, zero512, xv));
 }
 
 OWN_INLINE __m512i iq3xxs_step64_vnni(const std::uint32_t* grid, const std::uint8_t* qs, const std::uint8_t* sas,
@@ -700,6 +731,9 @@ OWN_NOINLINE void iq2_s_rows_1tok(const std::uint8_t* w, std::size_t rb, int nsb
     const __m256 half = _mm256_set1_ps(0.5f), quarter = _mm256_set1_ps(0.25f);
 #if OWN_VNNI
     const __m512i zero512 = _mm512_setzero_si512();
+    const __m512i qh_shuf = _mm512_load_si512(kIq2sQhShuf);
+    const __m512i qh_shift = _mm512_load_si512(kIq2sQhShift);
+    const __m512i m0300 = _mm512_set1_epi16(0x0300);
 #endif
     for (int r = r0; r < r1; ++r) {
         const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
@@ -719,10 +753,23 @@ OWN_NOINLINE void iq2_s_rows_1tok(const std::uint8_t* w, std::size_t rb, int nsb
             const std::int8_t* qsb = aq + 256 * sb;
             __m256i isum0, isum1;
 #if OWN_VNNI
-            const __m512i d0 = iq2s_step64_vnni(grid, qs, signs, qh, 0, _mm512_load_si512(qsb +   0), zero512);
-            const __m512i d1 = iq2s_step64_vnni(grid, qs, signs, qh, 1, _mm512_load_si512(qsb +  64), zero512);
-            const __m512i d2 = iq2s_step64_vnni(grid, qs, signs, qh, 2, _mm512_load_si512(qsb + 128), zero512);
-            const __m512i d3 = iq2s_step64_vnni(grid, qs, signs, qh, 3, _mm512_load_si512(qsb + 192), zero512);
+            const __m512i idx = iq2s_indices32_vnni(qs, qh, qh_shuf, qh_shift, m0300);
+            const __m512i x0 = _mm512_load_si512(qsb +   0);
+            const __m512i x1 = _mm512_load_si512(qsb +  64);
+            const __m512i x2 = _mm512_load_si512(qsb + 128);
+            const __m512i x3 = _mm512_load_si512(qsb + 192);
+            const __m512i d0 = _mm512_dpbusd_epi32(
+                zero512, iq2s_load8_idx128(grid, _mm512_castsi512_si128(idx)),
+                _mm512_mask_sub_epi8(x0, _cvtu64_mask64(rd64(signs + 0)), zero512, x0));
+            const __m512i d1 = _mm512_dpbusd_epi32(
+                zero512, iq2s_load8_idx128(grid, _mm512_extracti32x4_epi32(idx, 1)),
+                _mm512_mask_sub_epi8(x1, _cvtu64_mask64(rd64(signs + 8)), zero512, x1));
+            const __m512i d2 = _mm512_dpbusd_epi32(
+                zero512, iq2s_load8_idx128(grid, _mm512_extracti32x4_epi32(idx, 2)),
+                _mm512_mask_sub_epi8(x2, _cvtu64_mask64(rd64(signs + 16)), zero512, x2));
+            const __m512i d3 = _mm512_dpbusd_epi32(
+                zero512, iq2s_load8_idx128(grid, _mm512_extracti32x4_epi32(idx, 3)),
+                _mm512_mask_sub_epi8(x3, _cvtu64_mask64(rd64(signs + 24)), zero512, x3));
             sum4_512_split2(d0, d1, d2, d3, isum0, isum1);
 #else
             __m256i dp[8];
@@ -753,6 +800,9 @@ OWN_NOINLINE void iq2_s_rows_gen(const std::uint8_t* w, std::size_t rb, int nsb,
     const __m256 half = _mm256_set1_ps(0.5f), quarter = _mm256_set1_ps(0.25f);
 #if OWN_VNNI
     const __m512i zero512 = _mm512_setzero_si512();
+    const __m512i qh_shuf = _mm512_load_si512(kIq2sQhShuf);
+    const __m512i qh_shift = _mm512_load_si512(kIq2sQhShift);
+    const __m512i m0300 = _mm512_set1_epi16(0x0300);
 #endif
     for (int r = r0; r < r1; ++r) {
         __m256 acc[kMaxTokens][4];
@@ -772,12 +822,17 @@ OWN_NOINLINE void iq2_s_rows_gen(const std::uint8_t* w, std::size_t rb, int nsb,
             const std::uint8_t *qs = blk + 2, *signs = blk + 34, *qh = blk + 66;
             const int sbl = sb & 3;
 #if OWN_VNNI
-            __m512i gv[4];
-            __mmask64 sm[4];
-            for (int p = 0; p < 4; ++p) {
-                gv[p] = iq2s_load_gv512(grid, qs + 8 * p, qh[2 * p], qh[2 * p + 1]);
-                sm[p] = _cvtu64_mask64(rd64(signs + 8 * p));
-            }
+            const __m512i idx = iq2s_indices32_vnni(qs, qh, qh_shuf, qh_shift, m0300);
+            const __m512i gv[4] = {
+                iq2s_load8_idx128(grid, _mm512_castsi512_si128(idx)),
+                iq2s_load8_idx128(grid, _mm512_extracti32x4_epi32(idx, 1)),
+                iq2s_load8_idx128(grid, _mm512_extracti32x4_epi32(idx, 2)),
+                iq2s_load8_idx128(grid, _mm512_extracti32x4_epi32(idx, 3)),
+            };
+            const __mmask64 sm[4] = {
+                _cvtu64_mask64(rd64(signs + 0)), _cvtu64_mask64(rd64(signs + 8)),
+                _cvtu64_mask64(rd64(signs + 16)), _cvtu64_mask64(rd64(signs + 24)),
+            };
             for (int t = 0; t < nn; ++t) {
                 __m512i dp[4];
                 for (int p = 0; p < 4; ++p) {
@@ -840,6 +895,7 @@ OWN_NOINLINE void iq3_s_rows_1tok(const std::uint8_t* w, std::size_t rb, int nsb
     const __m256i one32 = _mm256_set1_epi32(1);
 #if OWN_VNNI
     const __m512i zero512 = _mm512_setzero_si512();
+    const __m512i c256_16 = _mm512_set1_epi16(256);
 #endif
     for (int r = r0; r < r1; ++r) {
         const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
@@ -858,11 +914,27 @@ OWN_NOINLINE void iq3_s_rows_1tok(const std::uint8_t* w, std::size_t rb, int nsb
             const std::int8_t* qsb = aq + 256 * sb;
             __m256i isum;
 #if OWN_VNNI
-            isum = sum4_512_merge8(
-                iq3s_step64_vnni(grid, qs, qh, signs, 0, _mm512_load_si512(qsb +   0), zero512),
-                iq3s_step64_vnni(grid, qs, qh, signs, 1, _mm512_load_si512(qsb +  64), zero512),
-                iq3s_step64_vnni(grid, qs, qh, signs, 2, _mm512_load_si512(qsb + 128), zero512),
-                iq3s_step64_vnni(grid, qs, qh, signs, 3, _mm512_load_si512(qsb + 192), zero512));
+            const __m512i q0 = _mm512_cvtepu8_epi16(load256(qs));
+            const __m512i q1 = _mm512_cvtepu8_epi16(load256(qs + 32));
+            const __m512i idx0 = _mm512_mask_add_epi16(q0, _cvtu32_mask32(rd32(qh)), q0, c256_16);
+            const __m512i idx1 = _mm512_mask_add_epi16(q1, _cvtu32_mask32(rd32(qh + 4)), q1, c256_16);
+            const __m512i x0 = _mm512_load_si512(qsb +   0);
+            const __m512i x1 = _mm512_load_si512(qsb +  64);
+            const __m512i x2 = _mm512_load_si512(qsb + 128);
+            const __m512i x3 = _mm512_load_si512(qsb + 192);
+            const __m512i d0 = _mm512_dpbusd_epi32(
+                zero512, iq3s_load16_idx256(grid, _mm512_castsi512_si256(idx0)),
+                _mm512_mask_sub_epi8(x0, _cvtu64_mask64(rd64(signs + 0)), zero512, x0));
+            const __m512i d1 = _mm512_dpbusd_epi32(
+                zero512, iq3s_load16_idx256(grid, _mm512_extracti64x4_epi64(idx0, 1)),
+                _mm512_mask_sub_epi8(x1, _cvtu64_mask64(rd64(signs + 8)), zero512, x1));
+            const __m512i d2 = _mm512_dpbusd_epi32(
+                zero512, iq3s_load16_idx256(grid, _mm512_castsi512_si256(idx1)),
+                _mm512_mask_sub_epi8(x2, _cvtu64_mask64(rd64(signs + 16)), zero512, x2));
+            const __m512i d3 = _mm512_dpbusd_epi32(
+                zero512, iq3s_load16_idx256(grid, _mm512_extracti64x4_epi64(idx1, 1)),
+                _mm512_mask_sub_epi8(x3, _cvtu64_mask64(rd64(signs + 24)), zero512, x3));
+            isum = sum4_512_merge8(d0, d1, d2, d3);
 #else
             __m256i dp[8];
             for (int ib = 0; ib < 8; ++ib) {
@@ -889,6 +961,7 @@ OWN_NOINLINE void iq3_s_rows_gen(const std::uint8_t* w, std::size_t rb, int nsb,
     const __m256i one32 = _mm256_set1_epi32(1);
 #if OWN_VNNI
     const __m512i zero512 = _mm512_setzero_si512();
+    const __m512i c256_16 = _mm512_set1_epi16(256);
 #endif
     for (int r = r0; r < r1; ++r) {
         __m256 acc[kMaxTokens][4];
@@ -907,12 +980,20 @@ OWN_NOINLINE void iq3_s_rows_gen(const std::uint8_t* w, std::size_t rb, int nsb,
             const std::uint8_t *qs = blk + 2, *qh = blk + 66, *signs = blk + 74;
             const int sbl = sb & 3;
 #if OWN_VNNI
-            __m512i gv[4];
-            __mmask64 sm[4];
-            for (int p = 0; p < 4; ++p) {
-                gv[p] = iq3s_load_gv512(grid, qs + 16 * p, qh[2 * p], qh[2 * p + 1]);
-                sm[p] = _cvtu64_mask64(rd64(signs + 8 * p));
-            }
+            const __m512i q0 = _mm512_cvtepu8_epi16(load256(qs));
+            const __m512i q1 = _mm512_cvtepu8_epi16(load256(qs + 32));
+            const __m512i idx0 = _mm512_mask_add_epi16(q0, _cvtu32_mask32(rd32(qh)), q0, c256_16);
+            const __m512i idx1 = _mm512_mask_add_epi16(q1, _cvtu32_mask32(rd32(qh + 4)), q1, c256_16);
+            const __m512i gv[4] = {
+                iq3s_load16_idx256(grid, _mm512_castsi512_si256(idx0)),
+                iq3s_load16_idx256(grid, _mm512_extracti64x4_epi64(idx0, 1)),
+                iq3s_load16_idx256(grid, _mm512_castsi512_si256(idx1)),
+                iq3s_load16_idx256(grid, _mm512_extracti64x4_epi64(idx1, 1)),
+            };
+            const __mmask64 sm[4] = {
+                _cvtu64_mask64(rd64(signs + 0)), _cvtu64_mask64(rd64(signs + 8)),
+                _cvtu64_mask64(rd64(signs + 16)), _cvtu64_mask64(rd64(signs + 24)),
+            };
             for (int t = 0; t < nn; ++t) {
                 __m512i dp[4];
                 for (int p = 0; p < 4; ++p) {
