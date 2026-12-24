@@ -28204,6 +28204,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HY4_FLASH_UNIFIED_STARTUP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 3778,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-24",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-24",
+   "status": "opt-in",
+   "owner": "hy4-flash",
+   "note": "Opt-in offset-sorted multi-threaded unified startup pass with double-buffered pinned H2D ring and overlapped RAM complement reads (default off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HY4_FLASH_VERIFY_DECODE_EQUIVALENT",
    "backends": [
     "cuda-hip"

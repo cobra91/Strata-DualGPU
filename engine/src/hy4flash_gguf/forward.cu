@@ -3735,44 +3735,227 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
     if (cudaHostAlloc((void**)&s.exchange, 2*s.slot_bytes, strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault)) != cudaSuccess) {
         err = "expert exchange staging allocation failed"; return false;
     }
-    size_t uploads = 0;
+    static const bool unified_startup_opt = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_UNIFIED_STARTUP");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
     std::vector<int> next(s.n_pools);
-    for (int il = 0; il < blocks; ++il) {
-        const int pi = s.pool_of[il];
-        if (pi < 0) continue;
-        auto& q = s.pools[pi];
-        for (int e = 0; e < gpu_count[il]; ++e) {
-            const int key = il*s.n_expert + e, slot = next[pi]++;
-            s.slot_of[key] = slot;
-            s.key_of[q.g0+slot] = key;
+    bool ran_unified = false;
+    if (unified_startup_opt && s.pool != nullptr) {
+        std::vector<int> base_slot(blocks, -1);
+        for (int il = 0; il < blocks; ++il) {
+            const int pi = s.pool_of[il];
+            if (pi < 0) continue;
+            auto& q = s.pools[pi];
+            if (gpu_count[il] > 0) base_slot[il] = next[pi];
+            for (int e = 0; e < gpu_count[il]; ++e) {
+                const int key = il*s.n_expert + e, slot = next[pi]++;
+                s.slot_of[key] = slot;
+                s.key_of[q.g0+slot] = key;
+            }
         }
-        for (int r = 0; r < 3; ++r) {
-            const auto* tensor = file.info(prefixes[il] + roles[r]);
-            const size_t per = tensor_payload_bytes(*tensor) / s.n_expert;
-            for (int e = 0; e < s.n_expert; ++e) {
-                const uint64_t from = file.data_start() + tensor->offset + uint64_t(e)*per;
-                const int key = il*s.n_expert + e, slot = s.slot_of[key];
-                if (slot >= 0) {
-                    auto* dst = static_cast<uint8_t*>(s.tier.p) + q.plane[r] + size_t(slot)*q.stride_r[r];
-                    // Read the next plane or RAM expert while the previous GPU upload is in flight.
-                    const size_t bank = uploads++ % 2;
-                    auto* buffer = s.exchange + bank * s.slot_bytes;
-                    if ((bank == 0 && cudaStreamSynchronize(s.copy) != cudaSuccess) ||
-                        !file.pread_at(from, buffer, per) ||
-                        cudaMemcpyAsync(dst, buffer, per, cudaMemcpyHostToDevice, s.copy) != cudaSuccess) {
-                        err = "GPU expert initialization failed"; return false;
+        struct StartupTask {
+            int il;
+            int r;
+            uint64_t src0;
+            size_t per;
+        };
+        std::vector<StartupTask> tasks;
+        tasks.reserve((size_t)blocks * 3);
+        size_t max_per = 0;
+        for (int il = 0; il < blocks; ++il) {
+            const int pi = s.pool_of[il];
+            if (pi < 0) continue;
+            const auto& q = s.pools[pi];
+            for (int r = 0; r < 3; ++r) {
+                const auto* tensor = file.info(prefixes[il] + roles[r]);
+                if (!tensor) { err = "missing trunk expert tensor: " + prefixes[il] + roles[r]; return false; }
+                const size_t per = tensor_payload_bytes(*tensor) / s.n_expert;
+                if (per == 0 || per > q.stride_r[r]) { err = "invalid expert plane size in unified startup"; return false; }
+                if (per > max_per) max_per = per;
+                tasks.push_back({il, r, file.data_start() + tensor->offset, per});
+            }
+        }
+        std::sort(tasks.begin(), tasks.end(), [](const StartupTask& a, const StartupTask& b) {
+            return a.src0 < b.src0;
+        });
+        static constexpr int kStartupRing = 2;
+        struct StageRing {
+            void* stage[kStartupRing] = {};
+            cudaEvent_t done[kStartupRing] = {};
+            bool in_flight[kStartupRing] = {};
+            cudaStream_t stream = nullptr;
+            ~StageRing() {
+                if (stream) (void) cudaStreamSynchronize(stream);
+                for (int i = 0; i < kStartupRing; ++i) {
+                    if (done[i]) cudaEventDestroy(done[i]);
+                    if (stage[i]) cudaFreeHost(stage[i]);
+                }
+            }
+        } ring_buf;
+        ring_buf.stream = s.copy;
+        size_t chunk_bytes = 0;
+        for (size_t try_bytes : {std::max<size_t>(size_t(32) << 20, max_per),
+                                 std::max<size_t>(size_t(8) << 20, max_per)}) {
+            bool ok_alloc = true;
+            for (int i = 0; i < kStartupRing && ok_alloc; ++i) {
+                if (cudaHostAlloc(&ring_buf.stage[i], try_bytes,
+                                  strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault)) != cudaSuccess)
+                    ok_alloc = false;
+            }
+            if (ok_alloc) { chunk_bytes = try_bytes; break; }
+            (void) cudaGetLastError();
+            for (int i = 0; i < kStartupRing; ++i) {
+                if (ring_buf.stage[i]) { cudaFreeHost(ring_buf.stage[i]); ring_buf.stage[i] = nullptr; }
+            }
+        }
+        bool events_ok = chunk_bytes > 0;
+        for (int i = 0; i < kStartupRing && events_ok; ++i) {
+            if (cudaEventCreateWithFlags(&ring_buf.done[i], cudaEventDisableTiming) != cudaSuccess)
+                events_ok = false;
+        }
+        if (events_ok) {
+            auto* tbase = static_cast<uint8_t*>(s.tier.p);
+            int ring = 0;
+            for (const StartupTask& tk : tasks) {
+                const auto& q = s.pools[s.pool_of[tk.il]];
+                const int n_gpu = gpu_count[tk.il];
+                if (n_gpu > 0) {
+                    uint8_t* dst0 = tbase + q.plane[tk.r] + size_t(base_slot[tk.il]) * q.stride_r[tk.r];
+                    const bool packed = tk.per == q.stride_r[tk.r];
+                    if (packed) {
+                        const size_t gpu_bytes = size_t(n_gpu) * tk.per;
+                        for (size_t off = 0; off < gpu_bytes; ) {
+                            const size_t n = std::min(chunk_bytes, gpu_bytes - off);
+                            if (ring_buf.in_flight[ring] && cudaEventSynchronize(ring_buf.done[ring]) != cudaSuccess) {
+                                err = "GPU expert unified startup sync failed"; return false;
+                            }
+                            const int parts = (int) std::max<size_t>(1, std::min<size_t>(n >> 20, ExpertSlices::kWays));
+                            std::atomic<bool> failed{false};
+                            auto* into = static_cast<uint8_t*>(ring_buf.stage[ring]);
+                            s.pool->run(parts, [&](int wi) {
+                                const size_t lo = n * size_t(wi) / size_t(parts);
+                                const size_t hi = n * size_t(wi + 1) / size_t(parts);
+                                if (hi <= lo || failed.load()) return;
+                                if (!file.pread_at(tk.src0 + off + lo, into + lo, hi - lo))
+                                    failed.store(true);
+                            });
+                            if (failed.load()) { err = "GPU expert unified startup read failed"; return false; }
+                            if (cudaMemcpyAsync(dst0 + off, into, n, cudaMemcpyHostToDevice, s.copy) != cudaSuccess ||
+                                cudaEventRecord(ring_buf.done[ring], s.copy) != cudaSuccess) {
+                                err = "GPU expert unified startup H2D failed"; return false;
+                            }
+                            ring_buf.in_flight[ring] = true;
+                            ring = (ring + 1) % kStartupRing;
+                            off += n;
+                        }
+                    } else {
+                        const int chunk_exp = std::max(1, (int)(chunk_bytes / tk.per));
+                        for (int e0 = 0; e0 < n_gpu; e0 += chunk_exp) {
+                            const int count = std::min(chunk_exp, n_gpu - e0);
+                            const size_t n = size_t(count) * tk.per;
+                            if (ring_buf.in_flight[ring] && cudaEventSynchronize(ring_buf.done[ring]) != cudaSuccess) {
+                                err = "GPU expert unified startup sync failed"; return false;
+                            }
+                            const int parts = (int) std::max<size_t>(1, std::min<size_t>(n >> 20, ExpertSlices::kWays));
+                            std::atomic<bool> failed{false};
+                            auto* into = static_cast<uint8_t*>(ring_buf.stage[ring]);
+                            const uint64_t chunk_src = tk.src0 + uint64_t(e0) * tk.per;
+                            s.pool->run(parts, [&](int wi) {
+                                const size_t lo = n * size_t(wi) / size_t(parts);
+                                const size_t hi = n * size_t(wi + 1) / size_t(parts);
+                                if (hi <= lo || failed.load()) return;
+                                if (!file.pread_at(chunk_src + lo, into + lo, hi - lo))
+                                    failed.store(true);
+                            });
+                            if (failed.load()) { err = "GPU expert unified startup read failed"; return false; }
+                            if (cudaMemcpy2DAsync(dst0 + size_t(e0) * q.stride_r[tk.r], q.stride_r[tk.r],
+                                                  into, tk.per, tk.per, size_t(count),
+                                                  cudaMemcpyHostToDevice, s.copy) != cudaSuccess ||
+                                cudaEventRecord(ring_buf.done[ring], s.copy) != cudaSuccess) {
+                                err = "GPU expert unified startup 2D H2D failed"; return false;
+                            }
+                            ring_buf.in_flight[ring] = true;
+                            ring = (ring + 1) % kStartupRing;
+                        }
                     }
-                } else if (auto* plane = s.ram_plane(key, r)) {
-                    if (!file.pread_at(from, plane, per)) {
-                        err = "RAM expert initialization failed"; return false;
+                }
+                const int n_ram = s.n_expert - n_gpu;
+                if (n_ram > 0) {
+                    const int parts = std::min(ExpertSlices::kWays, n_ram);
+                    std::atomic<bool> failed{false};
+                    s.pool->run(parts, [&](int wi) {
+                        const int e_lo = n_gpu + n_ram * wi / parts;
+                        const int e_hi = n_gpu + n_ram * (wi + 1) / parts;
+                        for (int e = e_lo; e < e_hi; ++e) {
+                            if (failed.load()) return;
+                            const int key = tk.il * s.n_expert + e;
+                            if (auto* plane = s.ram_plane(key, tk.r)) {
+                                if (!file.pread_at(tk.src0 + uint64_t(e) * tk.per, plane, tk.per)) {
+                                    failed.store(true);
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                    if (failed.load()) { err = "RAM expert unified startup read failed"; return false; }
+                }
+            }
+            if (cudaStreamSynchronize(s.copy) != cudaSuccess) {
+                err = "initial expert unified upload failed";
+                return false;
+            }
+            ring_buf.stream = nullptr;
+            std::fprintf(stderr, "HY4_FLASH_RESIDENT unified_startup=1 chunk_bytes=%zu tensors=%zu\n",
+                         chunk_bytes, tasks.size());
+            ran_unified = true;
+        } else {
+            (void) cudaGetLastError();
+            // Reset slot map before falling back to the default loop.
+            std::fill(s.slot_of.begin(), s.slot_of.end(), -1);
+            std::fill(s.key_of.begin(), s.key_of.end(), -1);
+            std::fill(next.begin(), next.end(), 0);
+        }
+    }
+    if (!ran_unified) {
+        size_t uploads = 0;
+        for (int il = 0; il < blocks; ++il) {
+            const int pi = s.pool_of[il];
+            if (pi < 0) continue;
+            auto& q = s.pools[pi];
+            for (int e = 0; e < gpu_count[il]; ++e) {
+                const int key = il*s.n_expert + e, slot = next[pi]++;
+                s.slot_of[key] = slot;
+                s.key_of[q.g0+slot] = key;
+            }
+            for (int r = 0; r < 3; ++r) {
+                const auto* tensor = file.info(prefixes[il] + roles[r]);
+                const size_t per = tensor_payload_bytes(*tensor) / s.n_expert;
+                for (int e = 0; e < s.n_expert; ++e) {
+                    const uint64_t from = file.data_start() + tensor->offset + uint64_t(e)*per;
+                    const int key = il*s.n_expert + e, slot = s.slot_of[key];
+                    if (slot >= 0) {
+                        auto* dst = static_cast<uint8_t*>(s.tier.p) + q.plane[r] + size_t(slot)*q.stride_r[r];
+                        // Read the next plane or RAM expert while the previous GPU upload is in flight.
+                        const size_t bank = uploads++ % 2;
+                        auto* buffer = s.exchange + bank * s.slot_bytes;
+                        if ((bank == 0 && cudaStreamSynchronize(s.copy) != cudaSuccess) ||
+                            !file.pread_at(from, buffer, per) ||
+                            cudaMemcpyAsync(dst, buffer, per, cudaMemcpyHostToDevice, s.copy) != cudaSuccess) {
+                            err = "GPU expert initialization failed"; return false;
+                        }
+                    } else if (auto* plane = s.ram_plane(key, r)) {
+                        if (!file.pread_at(from, plane, per)) {
+                            err = "RAM expert initialization failed"; return false;
+                        }
                     }
                 }
             }
         }
-    }
-    if (cudaStreamSynchronize(s.copy) != cudaSuccess) {
-        err = "initial expert upload failed";
-        return false;
+        if (cudaStreamSynchronize(s.copy) != cudaSuccess) {
+            err = "initial expert upload failed";
+            return false;
+        }
     }
     std::fprintf(stderr, "HY4_FLASH_EXPERT_HOST mode=resident pool_bytes=%zu spare_bytes=%zu\n",
                  ram_bytes + (s.direct_ram_base() ? spare_bytes : 0),
