@@ -78,7 +78,15 @@ __global__ void window_condition_k(const int* index,int n,cudaGraphConditionalHa
 struct WindowConditional {
     cudaStream_t main=nullptr,body=nullptr;cudaGraphNode_t node=nullptr;
     cudaStream_t begin(cudaStream_t stream,const int* index,int n) {
-        static const bool on=[] {const char* e=std::getenv("STRATA_HY4_FLASH_WINDOW_SKIP_EMPTY");const char* l=std::getenv("STRATA_HY4_FLASH_DEVICE_LOOP");return e&&std::atoi(e)!=0&&!(l&&std::atoi(l)!=0);}();
+        static const bool on=[] {
+            const char* l=std::getenv("STRATA_HY4_FLASH_DEVICE_LOOP");
+            if(l&&std::atoi(l)!=0)return false;
+            const char* e=std::getenv("STRATA_HY4_FLASH_WINDOW_SKIP_EMPTY");
+            if(e&&e[0]!='\0')return std::atoi(e)!=0;
+            int major=0;
+            const int dev=strata::hy4_flash::own::engine_device();
+            return cudaDeviceGetAttribute(&major,cudaDevAttrComputeCapabilityMajor,dev)==cudaSuccess&&major>=12;
+        }();
         if(!on)return stream;
         auto checked=[](cudaError_t e){if(e!=cudaSuccess)throw std::runtime_error(std::string("window conditional: ")+cudaGetErrorString(e));};
         // Create the side stream during eager warmup, never lazily inside capture.

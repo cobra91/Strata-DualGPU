@@ -134,6 +134,24 @@ def is_48g_4090(card: dict) -> bool:
             and 45 <= float(card.get("vram_gb") or 0) <= 50)
 
 
+def is_sm120_plus(card: dict | None) -> bool:
+    if not card or card.get("vendor") != "nvidia":
+        return False
+    cc = str(card.get("compute_cap") or card.get("cc") or "")
+    if "." in cc:
+        try:
+            return int(cc.split(".", 1)[0]) >= 12
+        except ValueError:
+            pass
+    raw = str(card.get("arch") or card.get("sm") or card.get("sm_version") or "").strip().lower()
+    if raw.startswith("sm_"):
+        raw = raw[3:]
+    if raw.isdigit() and int(raw) >= 120:
+        return True
+    name = str(card.get("name") or "")
+    return re.search(r"\b(?:RTX\s*(?:50\d0|PRO\s*[456]000\s*Blackwell)|Blackwell|GB10|B[123]00)\b", name, re.I) is not None
+
+
 #: Cards on which the working peak was measured above what trunk_reserve_gib() plus the prefill-chunk extra predicts, as
 #: (name pattern, GiB to add).  NVIDIA A40 (GA102, sm_86, 45 GiB), engine built for sm_86, CUDA 12.8, int8 KV: the peak GPU
 #: memory of a 4K or 16K prompt was pool + 13.52 GiB (chunk 1024, context 20000), pool + 12.48 (chunk 512) and pool + 15.74
@@ -220,6 +238,7 @@ def apply_runtime_defaults(cfg: dict, s, computer) -> None:
                  and int(c.get("index", -1)) == selected[0] and c.get("vendor") == "nvidia"), None)
     h20 = card is not None and re.search(r"\bH20\b", card.get("name", ""), re.I) is not None
     ada_4090 = card is not None and is_48g_4090(card)
+    sm120 = is_sm120_plus(card)
     # Feature defaults follow what the engine build supports, on any single CUDA card.
     caps = runtime_capabilities(cfg.get("exe", "")) if len(selected) == 1 and cfg.get("backend") == "cuda" else set()
     auto = {}
@@ -284,7 +303,7 @@ def apply_runtime_defaults(cfg: dict, s, computer) -> None:
     default("STRATA_HY4_FLASH_WINDOW_COMPACT_ROWS", compatible and on("STRATA_HY4_FLASH_WINDOW"))
     default("STRATA_HY4_FLASH_MTP_GRAPH", mtp_shape_ok and not on("STRATA_DF_PDL"))
     default("STRATA_HY4_FLASH_MTP_CACHE_ONLY", mtp_shape_ok)
-    default("STRATA_HY4_FLASH_WINDOW_SKIP_EMPTY", h20 and "conditional" in caps and on("STRATA_HY4_FLASH_WINDOW_GRAPH"))
+    default("STRATA_HY4_FLASH_WINDOW_SKIP_EMPTY", (h20 or sm120) and "conditional" in caps and on("STRATA_HY4_FLASH_WINDOW_GRAPH"))
     cfg["hy4_flash_runtime_defaults"] = auto
 
 
