@@ -3022,6 +3022,8 @@ struct DenseResidency::Work {
     int window_kv_stride=0;
     int window_kv_format=-1;
     std::vector<void*> window_kv,window_pe;
+    std::vector<const void*> window_dfly_addresses;
+    std::vector<int> window_dfly_shape;
     void invalidate_window_graphs() {
         for(auto& row:window_graph)for(auto& graph:row) {
             if(graph.exec)cudaGraphExecDestroy(graph.exec);
@@ -4717,11 +4719,26 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         const char* v = std::getenv("STRATA_HY4_FLASH_TOKEN_GRAPH");
         return v && std::atoi(v) != 0;
     }();
+    // The fallback attention loop bakes each query's host length. Capture only geometries that
+    // use the merged, device-length implementation in every block.
+    bool verify_geometry = verify_prepare;
+    if (verify_geometry && nt > 1) {
+        for (int il = 0; il < n_blocks; ++il) {
+            const auto* kb = gg.info(blk(il) + "attn_k_b.weight");
+            const auto* vb = gg.info(blk(il) + "attn_v_b.weight");
+            if (!kb || !vb || !mla_per_query_supported(g.kv_lora_rank, g.rope_dim,
+                    g.layers[il].n_heads, opt.cache->fp16, (int)kb->type, (int)vb->type)) {
+                verify_geometry = false;
+                break;
+            }
+        }
+    }
     // Only the mature partial-resident async T1 path is covered initially. Host observers,
     // prefill, no-cache and Graph0 retain the original implementation.
     static const bool window_graph_option=[] {const char* e=std::getenv("STRATA_HY4_FLASH_WINDOW_GRAPH");return e&&std::atoi(e)!=0;}();
+    const bool dfly_window_ok = (opt.dfly == nullptr) || verify_geometry;
     const bool window_graph_path=window_decode && window_graph_option && graphs_enabled() &&
-        wk.warm && opt.want_logits && !opt.logits_last_only && opt.dfly == nullptr;
+        wk.warm && opt.want_logits && !opt.logits_last_only && dfly_window_ok;
     const bool token_path = window_graph_path || (!opt.picture && !opt.speculative && token_graph_option && graphs_enabled() && async_decode &&
                             opt.dfly == nullptr && res != nullptr && opt.cache != nullptr && opt.want_logits && wk.warm);
     const int head_rows = opt.hidden_all_rows ? nt : opt.logits_last_only ? 1 : nt;
@@ -4744,32 +4761,44 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     }
     if(window_graph_path) {
         d_logits=sc_pool.get(Scratch::kLogits,(std::size_t)vocab*logit_rows*4);
-        if(!wk.window_hidden.p)wk.window_hidden=Buf((std::size_t)kWindowTokens*n_embd*4);
-        if(!wk.window_hidden.p){err="window hidden scratch allocation failed";return false;}
+        if(opt.dfly==nullptr) {
+            if(!wk.window_hidden.p)wk.window_hidden=Buf((std::size_t)kWindowTokens*n_embd*4);
+            if(!wk.window_hidden.p){err="window hidden scratch allocation failed";return false;}
+        }
+        std::vector<const void*> w_dfly_addr;
+        std::vector<int> w_dfly_shape;
+        if(opt.dfly!=nullptr) {
+            // Below engagement, plan.n_sel still grows with position. Reserve its ceiling before capture.
+            const int max_sel = g.idx_top_k + g.idx_kpool;
+            if (!sc_pool.get(Scratch::kIndexerSc, indexer_scratch_bytes(g.idx_heads, g.idx_key_dim,
+                    g.idx_kpool, nt, wk.idx->max_pool, max_sel)).p ||
+                !sc_pool.get(Scratch::kIndexerSel, (std::size_t)max_sel * nt * 4).p) {
+                err = "window dfly graph: indexer scratch allocation failed";
+                return false;
+            }
+            w_dfly_addr = {opt.cache, wk.idx.get(), opt.dfly->hidden,
+                           wk.idx ? wk.idx->counters : nullptr};
+            for (const auto& v : {opt.cache->kv_cmpr, opt.cache->k_pe, wk.idx->pooled, wk.idx->vg,
+                                  wk.idx->verify_vg, opt.dfly->sel, opt.dfly->vg})
+                w_dfly_addr.insert(w_dfly_addr.end(), v.begin(), v.end());
+            for (const auto& b : wk.async_engram_rows) w_dfly_addr.push_back(b.p);
+            for (const auto& b : wk.async_engram_valid) w_dfly_addr.push_back(b.p);
+            w_dfly_shape = {kv_stride, kv_format(*opt.cache), opt.dfly->capacity_rows,
+                            opt.dfly->sel_cap, opt.dfly->n_embd, opt.dfly->key_dim, opt.dfly->kpool};
+            w_dfly_shape.insert(w_dfly_shape.end(), opt.dfly->sel_blocks.begin(), opt.dfly->sel_blocks.end());
+        }
         if(wk.window_generation!=sc_pool.generation || wk.window_kv_stride!=kv_stride ||
-           wk.window_kv_format!=kv_format(*opt.cache) || wk.window_kv!=opt.cache->kv_cmpr || wk.window_pe!=opt.cache->k_pe) {
+           wk.window_kv_format!=kv_format(*opt.cache) || wk.window_kv!=opt.cache->kv_cmpr || wk.window_pe!=opt.cache->k_pe ||
+           wk.window_dfly_addresses!=w_dfly_addr || wk.window_dfly_shape!=w_dfly_shape) {
             wk.invalidate_window_graphs();wk.window_generation=sc_pool.generation;
             wk.window_kv_format=kv_format(*opt.cache);
             wk.window_kv_stride=kv_stride;wk.window_kv=opt.cache->kv_cmpr;wk.window_pe=opt.cache->k_pe;
+            wk.window_dfly_addresses=std::move(w_dfly_addr);wk.window_dfly_shape=std::move(w_dfly_shape);
         }
     }
     auto& wg=wk.window_graph[window_graph_path?nt:0][window_graph_path?base_pos%4:0];
     cudaGraphExec_t& pass_graph=window_graph_path?wg.exec:wk.token_graph;
     bool& pass_warm=window_graph_path?wg.warm:wk.token_warm;
-    // The fallback attention loop bakes each query's host length. Capture only geometries that
-    // use the merged, device-length implementation in every block.
-    bool verify_geometry = verify_prepare;
-    if (verify_geometry && nt > 1) {
-        for (int il = 0; il < n_blocks; ++il) {
-            const auto* kb = gg.info(blk(il) + "attn_k_b.weight");
-            const auto* vb = gg.info(blk(il) + "attn_v_b.weight");
-            if (!kb || !vb || !mla_per_query_supported(g.kv_lora_rank, g.rope_dim,
-                    g.layers[il].n_heads, opt.cache->fp16, (int)kb->type, (int)vb->type)) {
-                verify_geometry = false;
-                break;
-            }
-        }
-    }
     // ASYNC_MOE enables offload when the tier is partial; a complete tier never
     // enters that executor. Admit graphs from the actual execution path, since
     // the serving environment also enables ASYNC_MOE on fully resident models.
@@ -5796,7 +5825,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         output_head(state.as<float>() + (std::size_t) (nt - head_rows) * n_embd * hc, hfn.p, hfn.type,
                     hcs.as<float>(), hcb.as<float>(), on.as<float>(), ow.p, ow.type, n_embd, hc, vocab,
                     head_rows, rms_eps, hc_eps, logit_rows ? d_logits.as<float>() : nullptr, sc.p,
-                    stream, mc, window_graph_path?static_cast<float*>(wk.window_hidden.p):opt.hidden_out, logit_rows,
+                    stream, mc, (window_graph_path && opt.dfly == nullptr) ? static_cast<float*>(wk.window_hidden.p) : opt.hidden_out, logit_rows,
                     opt.dfly != nullptr ? (float*) opt.dfly->hidden : nullptr,
                     opt.dfly == nullptr ? 0
                         : (opt.dfly->mode == DflyCapture::Mode::prefill_tail ? 1 : nt));
@@ -5829,7 +5858,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         const cudaError_t instantiated = cudaGraphInstantiate(destination, graph, nullptr, nullptr, 0);
         const auto instantiate_end = std::chrono::steady_clock::now();
         const char* loop_mode=std::getenv("STRATA_HY4_FLASH_DEVICE_LOOP");
-        if(window_graph_path&&loop_mode&&std::atoi(loop_mode))wg.source=graph;
+        if(window_graph_path&&opt.dfly==nullptr&&loop_mode&&std::atoi(loop_mode))wg.source=graph;
         else cudaGraphDestroy(graph);
         if (instantiated != cudaSuccess) {
             if (verify_capturing) wk.invalidate_verify_graphs();
@@ -5837,9 +5866,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             err = "forward_prefill: token graph instantiate failed";
             return false;
         }
-        if (verify_capturing)
         std::fprintf(stderr, "%s captured T=%d carry=%d nodes=%zu scratch_generation=%llu capture_ms=%.3f instantiate_ms=%.3f\n",
-                     window_graph_path?"HY4_FLASH_WINDOW_GRAPH":"HY4_FLASH_TOKEN_GRAPH",nt,base_pos%4,nodes,(unsigned long long)sc_pool.generation,
+                     verify_capturing ? "HY4_FLASH_DFLY_GRAPH" : (window_graph_path ? "HY4_FLASH_WINDOW_GRAPH" : "HY4_FLASH_TOKEN_GRAPH"),
+                     nt, base_pos%4, nodes, (unsigned long long)sc_pool.generation,
                      std::chrono::duration<double, std::milli>(capture_end-capture_start).count(),
                      std::chrono::duration<double, std::milli>(instantiate_end-instantiate_start).count());
     }
@@ -5870,7 +5899,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             return false;
         }
     }
-    if(window_graph_path && opt.hidden_out &&
+    if(window_graph_path && opt.dfly == nullptr && opt.hidden_out &&
        cudaMemcpyAsync(opt.hidden_out,wk.window_hidden.p,(std::size_t)n_embd*head_rows*4,cudaMemcpyDeviceToDevice,stream)!=cudaSuccess) {
         err="window hidden result copy failed";return false;
     }
@@ -6159,7 +6188,10 @@ DflyResetResult dfly_abort_reset(DenseResidency& res, KvCache& cache, std::strin
         err = "dfly_abort_reset: the device did not drain; restart the worker";
         return DflyResetResult::restart_worker;
     }
-    if (res.work != nullptr) res.work->invalidate_verify_graphs();
+    if (res.work != nullptr) {
+        res.work->invalidate_window_graphs();
+        res.work->invalidate_verify_graphs();
+    }
     if (res.work != nullptr && res.work->idx != nullptr) {
         if (!indexer_force_reset(*res.work->idx, err))
             return DflyResetResult::restart_worker;
