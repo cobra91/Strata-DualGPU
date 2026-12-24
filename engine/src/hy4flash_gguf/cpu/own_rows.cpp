@@ -768,6 +768,17 @@ const CpuFeatures& features() {
 
 }  // namespace
 
+namespace tables {
+const std::uint64_t* iq2xxs_grid() noexcept { return ::iq2xxs_grid; }
+const std::uint64_t* iq2xs_grid() noexcept { return ::iq2xs_grid; }
+const std::uint64_t* iq2s_grid() noexcept { return ::iq2s_grid; }
+const std::uint32_t* iq3xxs_grid() noexcept { return ::iq3xxs_grid; }
+const std::uint32_t* iq3s_grid() noexcept { return ::iq3s_grid; }
+const std::uint8_t* ksigns_iq2xs() noexcept { return ::ksigns_iq2xs; }
+const std::int8_t* kvalues_iq4nl() noexcept { return ::kvalues_iq4nl; }
+const std::int8_t* kvalues_fp4() noexcept { return ::kvalues_fp4; }
+}  // namespace tables
+
 const Kernels& scalar_kernels() { return g_scalar; }
 DotRowsFn iq2_xxs_rows_fn() { return iq2_xxs_rows_scalar; }
 DotRowsFn iq2_xs_rows_fn() { return iq2_xs_rows_scalar; }

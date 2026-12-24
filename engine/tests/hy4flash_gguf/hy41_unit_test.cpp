@@ -40,9 +40,13 @@ int main() {
         check(rows::block_elems(c.type) == c.elems, c.name);
         check(rows::block_bytes(c.type) == c.bytes, c.name);
         check(rows::row_bytes(c.type, 1536) == (std::size_t(1536) / c.elems) * c.bytes, c.name);
+        check(rows::best().for_type(c.type) != nullptr, c.name);
     }
 
-    // Engram IQ4_NL (type 20): 32 values / 18 bytes.
+    // Engram IQ4_NL (type 20): 32 values / 18 bytes, not a row-dot expert type (must not silently fall back to Q8_0).
+    check(!rows::type_supported(rows::kTypeIQ4_NL), "IQ4_NL not row-supported");
+    check(rows::best().for_type(rows::kTypeIQ4_NL) == nullptr, "IQ4_NL for_type returns nullptr");
+    check(rows::best().for_type(1) == nullptr, "F16 for_type returns nullptr");
     check(rows::block_elems(rows::kTypeIQ4_NL) == 32, "IQ4_NL elems");
     check(rows::block_bytes(rows::kTypeIQ4_NL) == 18, "IQ4_NL bytes");
 

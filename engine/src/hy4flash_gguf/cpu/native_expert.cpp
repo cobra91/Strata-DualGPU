@@ -37,8 +37,9 @@ bool native_experts_available() noexcept { return true; }
 
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err) {
     if (!rows::type_supported(gu_type) || !rows::type_supported(d_type)) {
-        err = "native experts: only Q4_K, Q6_K and Q8_0 planes are supported (got types " + std::to_string(gu_type) +
-              " and " + std::to_string(d_type) + ")";
+        err = "native experts: unsupported quant plane type (got types " + std::to_string(gu_type) + " and " +
+              std::to_string(d_type) +
+              "; supported: Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, MXFP4, NVFP4)";
         return false;
     }
     if (n_embd <= 0 || n_ff <= 0) {
@@ -51,7 +52,8 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     }
     if (n_embd % rows::block_elems(gu_type) != 0 || n_ff % rows::block_elems(d_type) != 0) {
         err = "native experts: widths " + std::to_string(n_embd) + " / " + std::to_string(n_ff) +
-              " are not whole blocks of the plane types (256 for Q4_K/Q6_K, 32 for Q8_0)";
+              " are not whole blocks of the plane types (" + std::to_string(rows::block_elems(gu_type)) + " / " +
+              std::to_string(rows::block_elems(d_type)) + ")";
         return false;
     }
     if (act_row_bytes(n_embd) > kNativeActBytes || act_row_bytes(n_ff) > kNativeHBytesMax) {
@@ -83,6 +85,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
     if (r1 <= r0 || nt <= 0) return;
     const rows::Kernels& k = rows::best();
     const rows::DotRowsFn dot = k.for_type(f.gu_type);
+    if (!dot) return;
     const uint8_t* gate = f.gate_data ? f.gate_data : blob;
     const uint8_t* up = f.up_data ? f.up_data : blob + f.up_off;
     // one buffer pair per thread: row r of token t lives at [t][r], so the kernels' absolute row index needs no offset
@@ -106,6 +109,7 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
                       int r1) {
     if (r1 <= r0 || nt <= 0) return;
     const rows::DotRowsFn dot = rows::best().for_type(f.d_type);
+    if (!dot) return;
     const uint8_t* down = f.down_data ? f.down_data : blob + f.down_off;
     dot(down, f.d_row, f.n_ff, hq, nt, r0, r1, out);
 }

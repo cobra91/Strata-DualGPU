@@ -3,8 +3,8 @@
 // Clean-room: written from the model's maths, FORMAT-SPEC.md (block layouts) and act_format.hpp (RULE E, the shared
 // activation block).  No ggml / llama.cpp code, linked or derived.
 //
-// What a "row" is here: one weight row (K values, K/256 Q4_K or Q6_K superblocks, or K/32 Q8_0 blocks, read in place in
-// their GGUF layout) times one RULE-D activation row (K/32 ActBlocks of 40 bytes, own/act_format.hpp).  The result is
+// What a "row" is here: one weight row (K values in any of the 14 supported GGUF quant formats, read in place in its
+// GGUF layout) times one RULE-E activation row (K/32 ActBlocks of 40 bytes, own/act_format.hpp).  The result is
 // one float.  Integer sums are exact (int32) in every tier.  The float part is the same fixed sequence of IEEE-754
 // binary32 operations in every tier, THE REDUCTION CONTRACT OF THE GPU DECODE KERNELS (own_decode.hpp, own/decode_mv.cu),
 // so that a CPU row and a GPU row of the same expert are the same float, bit for bit (which experts run where depends on
@@ -47,8 +47,8 @@ std::size_t row_bytes(int type, std::int64_t k);
 enum class Tier { Scalar = 0, Avx2 = 1, Vnni = 2 };
 
 /// out[t][r] = (weight row r) . (activation row act[t]) for r in [r0, r1), t in [0, nt).  `w` is the first row of the
-/// matrix, row r starts at w + r * row_bytes.  `k` is a multiple of 256 (Q4_K, Q6_K) or 32 (Q8_0).  `act[t]` points at
-/// k/32 ActBlocks.  Any `nt` >= 1.
+/// matrix, row r starts at w + r * row_bytes.  `k` is a multiple of `block_elems(type)` (256 for K-/IQ-quants, 64 for
+/// NVFP4, 32 for Q8_0/MXFP4).  `act[t]` points at k/32 ActBlocks.  Any `nt` >= 1.
 using DotRowsFn = void (*)(const std::uint8_t* w, std::size_t row_bytes, std::int64_t k, const void* const* act, int nt,
                            int r0, int r1, float* const* out);
 /// Rule E: k floats (a multiple of 32) -> k/32 ActBlocks at `out`.
@@ -71,8 +71,10 @@ struct Kernels {
     const char* name;
     QuantFn quant;
     DotRowsFn q4k, q6k, q8_0;
+    /// Returns the row-dot kernel for `type`, or nullptr if `type` is not supported (for example IQ4_NL = 20).
     DotRowsFn for_type(int type) const {
         switch (type) {
+            case kTypeQ8_0:    return q8_0;
             case kTypeQ2_K:    return q2_k_rows_fn();
             case kTypeQ3_K:    return q3_k_rows_fn();
             case kTypeQ4_K:    return q4k;
@@ -86,7 +88,7 @@ struct Kernels {
             case kTypeIQ4_XS:  return iq4_xs_rows_fn();
             case kTypeMXFP4:   return mxfp4_rows_fn();
             case kTypeNVFP4:   return nvfp4_rows_fn();
-            default:           return q8_0;
+            default:           return nullptr;
         }
     }
 };
@@ -97,6 +99,18 @@ bool available(Tier tier);
 const Kernels& kernels(Tier tier);
 /// The fastest available tier, or the one STRATA_HY4_FLASH_CPU_TIER names (scalar | avx2 | vnni) when it is available.
 const Kernels& best();
+
+/// Read-only accessors to the canonical GGUF quant codebooks defined once in own_rows.cpp.
+namespace tables {
+const std::uint64_t* iq2xxs_grid() noexcept;
+const std::uint64_t* iq2xs_grid() noexcept;
+const std::uint64_t* iq2s_grid() noexcept;
+const std::uint32_t* iq3xxs_grid() noexcept;
+const std::uint32_t* iq3s_grid() noexcept;
+const std::uint8_t* ksigns_iq2xs() noexcept;
+const std::int8_t* kvalues_iq4nl() noexcept;
+const std::int8_t* kvalues_fp4() noexcept;
+}  // namespace tables
 
 /// binary16 -> binary32, exact (subnormals included).
 float half_to_float(std::uint16_t h);

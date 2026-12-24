@@ -1,9 +1,9 @@
 // include/strata/hy4flash_gguf/cpu/native_expert.hpp - one routed Hy4 expert in its GGUF form on the CPU.
 //
-// A native expert is the three GGUF planes [gate rows | up rows | down rows] (Q4_K, Q6_K or Q8_0, read in place; the
-// planes may also be three separate pointers, see NativeFmt::gate_data).  The activation x and the intermediate h are
-// quantised by RULE E (own/act_format.hpp: 40-byte blocks of 32 values) and multiplied by Strata's own row kernels
-// (cpu/own_rows.hpp).  The per-expert maths is the model's own:
+// A native expert is the three GGUF planes [gate rows | up rows | down rows] (any supported own_rows quant format, read
+// in place; the planes may also be three separate pointers, see NativeFmt::gate_data).  The activation x and the
+// intermediate h are quantised by RULE E (own/act_format.hpp: 40-byte blocks of 32 values) and multiplied by Strata's
+// own row kernels (cpu/own_rows.hpp).  The per-expert maths is the model's own:
 //     h = silu(min(gate . x, c)) * clamp(up . x, -c, c)     (c = swiglu_clamp; c == 0: no clamp),  out = down . h
 // Every token's result is independent of how many tokens share a call, of the job order and of the worker.
 #pragma once
@@ -29,7 +29,7 @@ enum class NativeArithmetic { Default, WindowInvariant };
 
 /// One layer's native expert geometry.
 struct NativeFmt {
-    int gu_type = -1, d_type = -1;      ///< GGUF type ids of gate/up and of down (Q8_0 = 8, Q4_K = 12, Q6_K = 14)
+    int gu_type = -1, d_type = -1;      ///< GGUF type ids of gate/up and of down (see own_rows::type_supported)
     int64_t n_embd = 0, n_ff = 0;
     size_t gu_row = 0, d_row = 0;       ///< bytes per weight row
     size_t up_off = 0, down_off = 0;    ///< inside the blob
@@ -53,8 +53,8 @@ struct NativeFmt {
 
 /// Whether this build has the native CPU row kernels (always: the scalar tier is portable).
 bool native_experts_available() noexcept;
-/// Fills `f` for a layer; false (with a reason) for a type other than Q4_K / Q6_K / Q8_0, a width that is not a whole
-/// number of blocks (256 for the K-quants, 32 for Q8_0), n_ff > kNativeFfMax or an activation that does not fit the buffers.
+/// Fills `f` for a layer; false (with a reason) for an unsupported quant type, a width that is not a whole number of
+/// blocks (`own_rows::block_elems`), n_ff > kNativeFfMax or an activation that does not fit the buffers.
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err);
 
 /// x (n_embd floats) -> the gate/up activation (act_bytes).
