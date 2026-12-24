@@ -692,7 +692,7 @@ std::size_t grouped_mmq_scratch_bytes(int ggml_type, int n_in, int n_group, int 
                          ggml_type);
         return 0;
     }
-    if (MMQ::matrix_bytes(ggml_type, 1, n_in) == 0) return 0;
+    if (n_in % 32 != 0) return 0;
     const std::size_t rows = (std::size_t) n_group * (std::size_t) n_tok;
     std::size_t b = 0;
     b += align16((std::size_t) (n_group + 1) * 4);   // bounds
@@ -705,6 +705,7 @@ bool grouped_product_mmq(const void* w, int ggml_type, std::size_t head_stride, 
                          int n_out, int n_group, int n_tok, float* y, void* scratch,
                          std::size_t scratch_bytes, void* stream) {
     if (!grouped_mmq_usable(ggml_type, n_out, n_tok)) return false;
+    if (MMQ::matrix_bytes(ggml_type, 1, n_in) == 0) return false;
     if (w == nullptr || x == nullptr || y == nullptr || scratch == nullptr || stream == nullptr) return false;
     const std::size_t need = grouped_mmq_scratch_bytes(ggml_type, n_in, n_group, n_tok);
     if (need == 0 || scratch_bytes < need) return false;
