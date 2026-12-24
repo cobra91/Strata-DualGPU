@@ -135,6 +135,130 @@ bool dfly_batch_head_on() {
     return on;
 }
 
+bool dfly_fuse_lc_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_DFLY_FUSE_LC");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+/// Fill x[0] = e0 and x[1..q_w-1] = emask in one launch (replaces q_w D2D memcpys).
+__global__ void fill_block_embed_k(float* __restrict__ x, const float* __restrict__ e0,
+                                   const float* __restrict__ emask, int n) {
+    const int row = (int) blockIdx.y;
+    const float* src = (row == 0) ? e0 : emask;
+    float* dst = x + (std::size_t) row * n;
+    for (int i = (int) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int) gridDim.x * blockDim.x)
+        dst[i] = src[i];
+}
+
+/// c = sigmoid(w . concat(h0, h1) + b), one block; exact same loop and reduction order as confidence_k.
+__global__ void confidence_pair_k(const float* __restrict__ h0, int n0, const float* __restrict__ h1, int n1,
+                                  const float* __restrict__ w, const float* __restrict__ b, float* __restrict__ out) {
+    __shared__ float part[kThreads];
+    const int total = n0 + n1;
+    float s = 0.f;
+    for (int i = (int) threadIdx.x; i < total; i += (int) blockDim.x) {
+        const float hv = (i < n0) ? h0[i] : h1[i - n0];
+        s += hv * w[i];
+    }
+    part[threadIdx.x] = s;
+    __syncthreads();
+    for (int k = (int) blockDim.x / 2; k > 0; k >>= 1) {
+        if ((int) threadIdx.x < k) part[threadIdx.x] += part[threadIdx.x + k];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) out[0] = 1.f / (1.f + expf(-(part[0] + b[0])));
+}
+
+constexpr int kFusedArgBlocks = 128;
+
+struct FusedArgRow {
+    unsigned counter;
+    unsigned pad[3];
+    float v[kFusedArgBlocks];
+    int32_t i[kFusedArgBlocks];
+    uint32_t nf[kFusedArgBlocks];
+};
+
+__device__ __forceinline__ void dfly_arg_take(float ov, int oi, float& bv, int& bi) {
+    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+}
+
+__device__ __forceinline__ void dfly_arg_block(float& bv, int& bi, int none) {
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+        const int oi = __shfl_down_sync(0xffffffffu, bi, off);
+        dfly_arg_take(ov, oi, bv, bi);
+    }
+    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+    if (lane == 0) { sv[warp] = bv; si[warp] = bi; }
+    __syncthreads();
+    if (warp == 0) {
+        const int nw = (int) (blockDim.x >> 5);
+        bv = lane < nw ? sv[lane] : __int_as_float(0xff800000);
+        bi = lane < nw ? si[lane] : none;
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+            const int oi = __shfl_down_sync(0xffffffffu, bi, off);
+            dfly_arg_take(ov, oi, bv, bi);
+        }
+    }
+}
+
+/// Fused single-pass (base + scale * lc) + argmax (lowest-index tie break, NaN ignored) + nonfinite check.
+/// Does not write combined logits back to DRAM; overwrites all kNonfiniteBlocks flag words and resets counter.
+__global__ __launch_bounds__(kThreads) void fused_add_argmax_nonfinite_k(
+    const float* __restrict__ base, const float* __restrict__ lc, const float* __restrict__ s, int idx, int n,
+    int per_block, FusedArgRow* __restrict__ sc, int32_t* __restrict__ out_id, uint32_t* __restrict__ out_flags) {
+    const int b = (int) blockIdx.x, nb = (int) gridDim.x;
+    const int lo = b * per_block, hi = min(n, lo + per_block);
+    const bool has_scale = (s != nullptr);
+    const float sc_val = has_scale ? s[idx] : 1.0f;
+    float bv = __int_as_float(0xff800000);
+    int bi = n;
+    int bad = 0;
+    for (int v = lo + (int) threadIdx.x; v < hi; v += (int) blockDim.x) {
+        const float val = has_scale ? __fadd_rn(base[v], __fmul_rn(lc[v], sc_val))
+                                    : __fadd_rn(base[v], lc[v]);
+        bad |= (__float_as_uint(val) & 0x7f800000u) == 0x7f800000u;
+        if (val > bv) { bv = val; bi = v; }
+    }
+    dfly_arg_block(bv, bi, n);
+    bad = __syncthreads_or(bad);
+    __shared__ bool last;
+    if (threadIdx.x == 0) {
+        sc->v[b] = bv;
+        sc->i[b] = bi;
+        sc->nf[b] = bad ? 1u : 0u;
+        __threadfence();
+        last = atomicAdd(&sc->counter, 1u) == (unsigned) (nb - 1);
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    bv = __int_as_float(0xff800000);
+    bi = n;
+    int any_bad = 0;
+    if ((int) threadIdx.x < nb) {
+        bv = ((volatile const float*) sc->v)[threadIdx.x];
+        bi = ((volatile const int32_t*) sc->i)[threadIdx.x];
+        any_bad = ((volatile const uint32_t*) sc->nf)[threadIdx.x] != 0u ? 1 : 0;
+    }
+    dfly_arg_block(bv, bi, n);
+    any_bad = __syncthreads_or(any_bad);
+    if (threadIdx.x == 0) {
+        *out_id = bi < n ? bi : 0;
+        sc->counter = 0u;
+    }
+    if ((int) threadIdx.x < kernels::kNonfiniteBlocks) {
+        out_flags[threadIdx.x] = (threadIdx.x == 0 && any_bad) ? 1u : 0u;
+    }
+}
+
 struct Expect {
     std::string name;
     int type;
@@ -232,6 +356,7 @@ struct DflyDrafter::Impl {
     int32_t *d_pq = nullptr, *d_ids = nullptr;    // [W key counts | W * n_head head map]; the k picks
     uint32_t* d_flags = nullptr;                  // logits_nonfinite_rows, a row a slot
     void* arg_sc = nullptr;                       // argmax_rows' partials, zero between launches
+    FusedArgRow* fused_arg_sc = nullptr;          // fused_add_argmax_nonfinite_k scratch, zero between launches
     uint8_t* emb_row = nullptr;
     float *emask = nullptr, *e0 = nullptr, *eprev = nullptr;
     float *x = nullptr, *u = nullptr, *attn_out = nullptr, *t = nullptr, *ffn_out = nullptr, *hs = nullptr;
@@ -654,6 +779,7 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
         {(void**) &m.d_pq, f4(W + (long long) W * m.n_head)}, {(void**) &m.d_ids, f4(DflyDrafter::kMaxK)},
         {(void**) &m.d_flags, f4((long long) DflyDrafter::kMaxK * kernels::kNonfiniteBlocks)},
         {&m.arg_sc, (std::size_t) kernels::argmax_rows_scratch_bytes(1)},
+        {(void**) &m.fused_arg_sc, sizeof(FusedArgRow)},
         {(void**) &m.emb_row, m.emb_row_bytes},
         {(void**) &m.d_kv_pos, f4(m.max_tokens)},
         {(void**) &m.d_sel, f4((long long) W * m.max_sel)},
@@ -711,6 +837,8 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
         iota_k<<<blocks_for(m.max_tokens), kThreads, 0, m.stream>>>(m.d_kv_pos, m.max_tokens);
         if (cudaMemsetAsync(m.arg_sc, 0, (std::size_t) kernels::argmax_rows_scratch_bytes(1), m.stream) != cudaSuccess)
             throw std::runtime_error("the argmax scratch did not clear");
+        if (cudaMemsetAsync(m.fused_arg_sc, 0, sizeof(FusedArgRow), m.stream) != cudaSuccess)
+            throw std::runtime_error("the fused argmax scratch did not clear");
         if (cudaMemsetAsync(m.hs, 0, f4((long long) W * n), m.stream) != cudaSuccess)
             throw std::runtime_error("the hidden scratch did not clear");
         if (!own::dequant_f32(tw.token_embd_type, tw.token_embd, m.mask_id, 1, n, m.emask, m.stream))
@@ -790,6 +918,7 @@ DflyResult DflyDrafter::propose(int32_t anchor, int a, const DflyContext& ctx, i
 DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx, int k, int32_t* draft,
                                   float* confidence, std::string& err) {
     const bool anchor_fix = dfly_anchor_fix_on();
+    const bool fuse_lc = dfly_fuse_lc_on();
     const bool use_anchor = anchor_fix && sample_from_anchor;
     const int n = n_embd, w = use_anchor ? k : (k + 1), slot_offset = use_anchor ? 0 : 1;
     cudaStream_t s = stream;
@@ -823,10 +952,14 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
     if (!own::dequant_f32(tw.token_embd_type, tw.token_embd, anchor, 1, n, e0, s))
         throw std::runtime_error("dequant_f32 failed for anchor embedding (type " +
                                  std::to_string(tw.token_embd_type) + ")");
-    check(cudaMemcpyAsync(x, e0, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "embedding");
-    for (int j = 1; j < w; ++j)
-        check(cudaMemcpyAsync(x + (std::size_t) j * n, emask, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s),
-              "mask embedding");
+    if (fuse_lc) {
+        fill_block_embed_k<<<dim3(blocks_for(n), (unsigned) w), kThreads, 0, s>>>(x, e0, emask, n);
+    } else {
+        check(cudaMemcpyAsync(x, e0, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "embedding");
+        for (int j = 1; j < w; ++j)
+            check(cudaMemcpyAsync(x + (std::size_t) j * n, emask, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s),
+                  "mask embedding");
+    }
     own::rms_norm_block(e0, F(G_F_ENORM), f_in, 1, n, eps, s);            // E first
     own::rms_norm_block(ctx.hidden, F(G_F_HNORM), f_in + n, 1, n, eps, s); // then H
     own::quantize_act(f_in, f_q8, 2 * n, 1, s);
@@ -910,14 +1043,20 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
     }
 
     // Keep correction-head picks on device. Break argmax ties by lowest ID.
+    const int fused_nb = std::min(kFusedArgBlocks, std::max(1, (vocab + 4095) / 4096));
+    const int fused_per_block = (vocab + fused_nb - 1) / fused_nb;
     for (int step = 0; step < k; ++step) {
         const float* hj = hs + (std::size_t) (step + slot_offset) * n;
         const float* prev = step == 0 ? e0 : eprev;
         own::rms_norm_block(hj, F(G_C_HNORM), c_in, 1, n, eps, s);       // H first
         own::rms_norm_block(prev, F(G_C_ENORM), c_in + n, 1, n, eps, s); // then E
         own::quantize_act(c_in, c_q8, 2 * n, 1, s);
-        own::mmvq(glob[G_C_GATE].type, glob[G_C_GATE].p, c_q8, cg, 2 * n, n_corr, 1, s);
-        own::mmvq(glob[G_C_UP].type, glob[G_C_UP].p, c_q8, cu, 2 * n, n_corr, 1, s);
+        if (fuse_lc && glob[G_C_GATE].type == glob[G_C_UP].type &&
+            own::mmvq_pair(glob[G_C_GATE].type, glob[G_C_GATE].p, glob[G_C_UP].p, c_q8, cg, cu, 2 * n, n_corr, 1, s)) {
+        } else {
+            own::mmvq(glob[G_C_GATE].type, glob[G_C_GATE].p, c_q8, cg, 2 * n, n_corr, 1, s);
+            own::mmvq(glob[G_C_UP].type, glob[G_C_UP].p, c_q8, cu, 2 * n, n_corr, 1, s);
+        }
         own::swiglu_quantize_act(cg, cu, cff_q8, n_corr, 1, s);
         if (has_lc) {
             const int slot_idx = std::min(step, lc_slots - 1);
@@ -937,18 +1076,31 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
             }
             own::quantize_act(lc_delta, lc_q8, lc_rank, 1, s);
             own::mmvq(glob[G_C_OUT].type, glob[G_C_OUT].p, lc_q8, logits_lc, lc_rank, vocab, 1, s);
-            if (anchor_fix)
-                add_vec_k<<<blocks_for(vocab), kThreads, 0, s>>>(slot_logits, logits_lc, vocab);
-            else
-                scaled_add_k<<<blocks_for(vocab), kThreads, 0, s>>>(slot_logits, logits_lc, F(G_C_SLOT_SCALE),
-                                                                    slot_idx, vocab);
-            kernels::argmax_rows(slot_logits, 1, vocab, arg_sc, d_ids + step, s);
-            kernels::logits_nonfinite_rows(slot_logits, 1, vocab,
-                                           d_flags + (std::size_t) step * kernels::kNonfiniteBlocks, s);
+            if (fuse_lc) {
+                fused_add_argmax_nonfinite_k<<<(unsigned) fused_nb, kThreads, 0, s>>>(
+                    slot_logits, logits_lc, anchor_fix ? nullptr : F(G_C_SLOT_SCALE), slot_idx, vocab,
+                    fused_per_block, fused_arg_sc, d_ids + step,
+                    d_flags + (std::size_t) step * kernels::kNonfiniteBlocks);
+            } else {
+                if (anchor_fix)
+                    add_vec_k<<<blocks_for(vocab), kThreads, 0, s>>>(slot_logits, logits_lc, vocab);
+                else
+                    scaled_add_k<<<blocks_for(vocab), kThreads, 0, s>>>(slot_logits, logits_lc, F(G_C_SLOT_SCALE),
+                                                                        slot_idx, vocab);
+                kernels::argmax_rows(slot_logits, 1, vocab, arg_sc, d_ids + step, s);
+                kernels::logits_nonfinite_rows(slot_logits, 1, vocab,
+                                               d_flags + (std::size_t) step * kernels::kNonfiniteBlocks, s);
+            }
             if (conf_with_lc) {
-                check(cudaMemcpyAsync(conf_in, hj, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "conf h");
-                check(cudaMemcpyAsync(conf_in + n, lc_delta, (std::size_t) lc_rank * 4, cudaMemcpyDeviceToDevice, s), "conf lc");
-                confidence_k<<<1, kThreads, 0, s>>>(conf_in, F(G_CONF_W), F(G_CONF_B), conf + step, n + lc_rank);
+                if (fuse_lc) {
+                    confidence_pair_k<<<1, kThreads, 0, s>>>(hj, n, lc_delta, lc_rank, F(G_CONF_W), F(G_CONF_B),
+                                                             conf + step);
+                } else {
+                    check(cudaMemcpyAsync(conf_in, hj, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "conf h");
+                    check(cudaMemcpyAsync(conf_in + n, lc_delta, (std::size_t) lc_rank * 4, cudaMemcpyDeviceToDevice, s),
+                          "conf lc");
+                    confidence_k<<<1, kThreads, 0, s>>>(conf_in, F(G_CONF_W), F(G_CONF_B), conf + step, n + lc_rank);
+                }
             } else {
                 confidence_k<<<1, kThreads, 0, s>>>(hj, F(G_CONF_W), F(G_CONF_B), conf + step, n);
             }
