@@ -93,8 +93,8 @@ bool forward_device_loop(DenseResidency& dense,KvCache& cache,const Geometry& g,
         const size_t row_count=(size_t)nb*T*cols*dim,valid_count=(size_t)nb*T*cols;
         ck(cudaHostAlloc((void**)&r.pinned,(row_count+valid_count)*4,strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault)));
         result={base,remaining,history.back(),0,0,0,0,0,0};
-        ck(cudaMemcpy(state.p,&result,sizeof result,cudaMemcpyHostToDevice));
-        ck(cudaMemcpy(hist.p,history.data(),history.size()*4,cudaMemcpyHostToDevice));
+        ck(cudaMemcpyAsync(state.p,&result,sizeof result,cudaMemcpyHostToDevice,r.stream));
+        ck(cudaMemcpyAsync(hist.p,history.data(),history.size()*4,cudaMemcpyHostToDevice,r.stream));
         int embedding_type=0;const void* embedding=forward_weight(dense,"token_embd.weight",embedding_type);
         ck(cudaGraphCreate(&r.graph,0));
         cudaGraphConditionalHandle repeat;ck(cudaGraphConditionalHandleCreate(&repeat,r.graph,1,cudaGraphCondAssignDefault));

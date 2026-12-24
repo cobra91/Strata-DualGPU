@@ -135,6 +135,7 @@ struct Buf {
         if (p == nullptr) return;
         if (!g_poison) {
             cudaMemset(p, 0, bytes);
+            cudaStreamSynchronize(0);
             return;
         }
         // 0x7fc00000 is a quiet NaN as float32; written byte-wise so it covers any element type.
@@ -150,6 +151,7 @@ struct Buf {
             cudaMemcpy(static_cast<char*>(p) + at, pat.data(), n, cudaMemcpyHostToDevice);
             at += n;
         }
+        cudaStreamSynchronize(0);
     }
     ~Buf() { reset(); }
     Buf(const Buf&) = delete;
@@ -448,6 +450,7 @@ public:
             if (++copied == 1 && fail_stage == 2) return fail("dense arena injected failure after first tensor");
         }
         if (fail_stage == 3) return fail("dense arena injected failure before publication");
+        if (cudaStreamSynchronize(0) != cudaSuccess) return fail("dense arena sync failed");
         // Publish only after every synchronous upload succeeded. No Slot yet contains an arena pointer.
         dense_offsets_.swap(offsets);
         dense_arena_bytes_ = total;
@@ -486,6 +489,7 @@ public:
                 return Buf();
             at += want;
         }
+        if (cudaStreamSynchronize(0) != cudaSuccess) return Buf();
         if (type) *type = (int) t->type;
         if (shape) {
             shape->clear();
@@ -1735,6 +1739,7 @@ struct ExpertSlices {
                 if(async_device_epoch)a->group.device_epoch=async_epoch_arena+block_id*2;
                 async_layers[block_id]=std::move(a);
             }
+            if(cudaStreamSynchronize(0)!=cudaSuccess)return false;
             const char* pin_experts = std::getenv("STRATA_HY4_FLASH_PIN_EXPERT_MMAP");
             if (!exclusive && pin_experts && std::atoi(pin_experts) != 0) {
                 // The first forward registered the source during initialization, before prefill.
@@ -2156,7 +2161,8 @@ struct ExpertSlices {
             err = "prefill ring: no room for " + std::to_string(total >> 20) + " MiB";
             return false;
         }
-        if (cudaMemset(pring.dev, 0, total) != cudaSuccess) {   // the guard, and any slot never written
+        if (cudaMemset(pring.dev, 0, total) != cudaSuccess ||
+            cudaStreamSynchronize(0) != cudaSuccess) {   // the guard, and any slot never written
             cudaGetLastError();
             err = "prefill ring: cannot clear";
             return false;
@@ -2598,7 +2604,8 @@ struct ExpertSlices {
         slot_dev = Buf(slot_of.size() * sizeof(int32_t));
         if (slot_dev.p == nullptr) return false;
         if (cudaMemcpy(slot_dev.p, slot_of.data(), slot_of.size() * sizeof(int32_t),
-                       cudaMemcpyHostToDevice) != cudaSuccess)
+                       cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaStreamSynchronize(0) != cudaSuccess)
             return false;
         for (int p = 0; p < n_pools; ++p) pools[p].next_free = pools[p].n;
         complete = true;
@@ -2832,7 +2839,8 @@ struct Scratch {
         if(borrowed_layout && bytes<=cap[slot] && bytes>borrowed_used[slot]){
             // Ordinary growth allocates a zeroed Buf. A preplanned maximum capacity must not skip
             // that initialization when a later layer first requests a larger logical shape.
-            if(cudaMemset(buf[slot].p,0,bytes)!=cudaSuccess)throw std::runtime_error("prefill loan: scratch initialization failed");
+            if(cudaMemset(buf[slot].p,0,bytes)!=cudaSuccess ||
+               cudaStreamSynchronize(0)!=cudaSuccess)throw std::runtime_error("prefill loan: scratch initialization failed");
             borrowed_used[slot]=bytes;
         }
         // Re-made when it is too small, and also when poisoning is on - or the NaN diagnostic would only
@@ -3747,8 +3755,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 if(!forward_prefill(gguf_path,g,pack_dir,part,row,err,co)){
                     opt.cache->len=original;logits_out.clear();return false;}
                 const size_t last_row = co.logits_last_only ? 0 : n - 1;
-                if (tail_hidden.p && cudaMemcpy(opt.hidden_out, co.hidden_out + last_row * g.hidden_dim,
-                                                g.hidden_dim * sizeof(float), cudaMemcpyDeviceToDevice) != cudaSuccess) {
+                if (tail_hidden.p && (cudaMemcpy(opt.hidden_out, co.hidden_out + last_row * g.hidden_dim,
+                                                 g.hidden_dim * sizeof(float), cudaMemcpyDeviceToDevice) != cudaSuccess ||
+                                      cudaStreamSynchronize(0) != cudaSuccess)) {
                     opt.cache->len = original;
                     err = "layer-major: last hidden row copy failed";
                     return false;
@@ -3956,7 +3965,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     std::vector<int32_t> pos((std::size_t) nt);
     for (int i = 0; i < nt; ++i) pos[(std::size_t) i] = base_pos + i;
     S d_pos = sc_pool.get(Scratch::kPos, (std::size_t) nt * 4);
-    cudaMemcpy(d_pos.p, pos.data(), pos.size() * 4, cudaMemcpyHostToDevice);
+    if (cudaMemcpyAsync(d_pos.p, pos.data(), pos.size() * 4, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+        err = "forward_prefill: position upload failed";
+        return false;
+    }
 
     // Cached positions are absolute. Initialize the position table once to capacity.
     const int n_kv = opt.cache != nullptr ? opt.cache->len + nt : nt;
@@ -3972,14 +3984,20 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         if (!res->kv_pos_filled) {
             std::vector<int32_t> kvp((std::size_t) kv_stride);
             for (int i = 0; i < kv_stride; ++i) kvp[(std::size_t) i] = i;
-            cudaMemcpy(d_kv_pos.p, kvp.data(), kvp.size() * 4, cudaMemcpyHostToDevice);
+            if (cudaMemcpyAsync(d_kv_pos.p, kvp.data(), kvp.size() * 4, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                err = "forward_prefill: KV positions upload failed";
+                return false;
+            }
             res->kv_pos_filled = true;
         }
         // The two counts the attention half needs that change every token: where to append, and how many
         // keys there now are. On the device so a captured graph can read them instead of baking them.
         const int32_t meta[2] = {(int32_t) opt.cache->len, (int32_t) (opt.cache->len + nt)};
         d_len = sc_pool.get(Scratch::kLen, 2 * sizeof(int32_t));
-        cudaMemcpy(d_len.p, meta, sizeof meta, cudaMemcpyHostToDevice);
+        if (cudaMemcpyAsync(d_len.p, meta, sizeof meta, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+            err = "forward_prefill: length metadata upload failed";
+            return false;
+        }
     }
 
     const float rms_eps = g.rms_norm_eps, hc_eps = g.hc_eps, magnitude = g.hc_magnitude;
@@ -4245,12 +4263,12 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         // no earlier GPU computation in this call has consumed them.
         if(sc_pool.generation!=before){
         d_pos=sc_pool.get(Scratch::kPos,(std::size_t)nt*4);
-        if(cudaMemcpy(d_pos.p,pos.data(),pos.size()*4,cudaMemcpyHostToDevice)!=cudaSuccess){err="prefill borrow: position upload failed";return false;}
+        if(cudaMemcpyAsync(d_pos.p,pos.data(),pos.size()*4,cudaMemcpyHostToDevice,stream)!=cudaSuccess){err="prefill borrow: position upload failed";return false;}
         d_kv_pos=sc_pool.get(Scratch::kKvPos,(std::size_t)kv_stride*4);
         if(!res->kv_pos_filled){std::vector<int32_t> kp(kv_stride);for(int i=0;i<kv_stride;++i)kp[i]=i;
-            if(cudaMemcpy(d_kv_pos.p,kp.data(),kp.size()*4,cudaMemcpyHostToDevice)!=cudaSuccess){err="prefill borrow: KV positions failed";return false;}res->kv_pos_filled=true;}
+            if(cudaMemcpyAsync(d_kv_pos.p,kp.data(),kp.size()*4,cudaMemcpyHostToDevice,stream)!=cudaSuccess){err="prefill borrow: KV positions failed";return false;}res->kv_pos_filled=true;}
         d_len=sc_pool.get(Scratch::kLen,8);const int32_t meta[2]={base_pos,base_pos+nt};
-        if(cudaMemcpy(d_len.p,meta,8,cudaMemcpyHostToDevice)!=cudaSuccess){err="prefill borrow: metadata upload failed";return false;}
+        if(cudaMemcpyAsync(d_len.p,meta,8,cudaMemcpyHostToDevice,stream)!=cudaSuccess){err="prefill borrow: metadata upload failed";return false;}
         }
     }
     // Allocate only after dense/tier setup and the prefill loan transition. The outer owner
@@ -4470,8 +4488,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 if(wk.async_engram_valid_cap[ei]<vb){wk.async_engram_valid[ei]=Buf(vb);wk.async_engram_valid_cap[ei]=vb;}
             }
             if(!wk.async_engram_rows[ei].p || !wk.async_engram_valid[ei].p ||
-               cudaMemcpy(wk.async_engram_rows[ei].p,engram_rows[ei].data(),rb,cudaMemcpyHostToDevice)!=cudaSuccess ||
-               cudaMemcpy(wk.async_engram_valid[ei].p,engram_valid[ei].data(),vb,cudaMemcpyHostToDevice)!=cudaSuccess){
+               cudaMemcpyAsync(wk.async_engram_rows[ei].p,engram_rows[ei].data(),rb,cudaMemcpyHostToDevice,stream)!=cudaSuccess ||
+               cudaMemcpyAsync(wk.async_engram_valid[ei].p,engram_valid[ei].data(),vb,cudaMemcpyHostToDevice,stream)!=cudaSuccess){
                 err="async Engram preupload failed";return false;
             }
         }
@@ -4532,6 +4550,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             has[(std::size_t) bi] = g.layers[(std::size_t) bi].attention == Attention::Sliding ? 0 : 1;
         auto c = std::make_unique<IndexerCache>();
         if (!indexer_cache_init(*c, has, g.idx_key_dim, g.idx_kpool, (int) kv_stride, err)) return false;
+        if (cudaStreamSynchronize(0) != cudaSuccess) {
+            err = "forward_prefill: indexer init sync failed";
+            return false;
+        }
         wk.idx = std::move(c);
     }
     // ---- THE OPT-IN SPECULATIVE-VERIFY CONTRACT (`ForwardOptions::dfly`, `exact_columns`). Everything is
@@ -4621,9 +4643,14 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         const int counters[2]={wk.idx->carry,wk.idx->n_pool};
         if(cudaMemcpyAsync(wk.idx->counters,counters,sizeof(counters),cudaMemcpyHostToDevice,stream)!=cudaSuccess){err="layer-major: indexer cursor upload failed";return false;}
     }
+    const bool idx_will_rewind = wk.idx != nullptr && wk.idx->valid_pos != base_pos;
     if (wk.idx != nullptr && !indexer_cache_rewind(*wk.idx, base_pos)) {
         err = "indexer cache cannot rewind from " + std::to_string(wk.idx->valid_pos) + " to " +
               std::to_string(base_pos) + " (mid-group); align reuse to " + std::to_string(g.idx_kpool);
+        return false;
+    }
+    if (idx_will_rewind && cudaStreamSynchronize(0) != cudaSuccess) {
+        err = "forward_prefill: indexer rewind sync failed";
         return false;
     }
     if (wk.idx && opt.speculative) {
@@ -4852,8 +4879,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 d_rows=sc_pool.get(Scratch::kEngramRows, rows.size()*4);
                 d_valid=sc_pool.get(Scratch::kEngramValid, valid.size()*4);
                 if (!d_rows.p || !d_valid.p ||
-                    cudaMemcpy(d_rows.p,rows.data(),rows.size()*4,cudaMemcpyHostToDevice) != cudaSuccess ||
-                    cudaMemcpy(d_valid.p,valid.data(),valid.size()*4,cudaMemcpyHostToDevice) != cudaSuccess) {
+                    cudaMemcpyAsync(d_rows.p,rows.data(),rows.size()*4,cudaMemcpyHostToDevice,stream) != cudaSuccess ||
+                    cudaMemcpyAsync(d_valid.p,valid.data(),valid.size()*4,cudaMemcpyHostToDevice,stream) != cudaSuccess) {
                     err = "forward_prefill: cannot upload Engram inputs for " + std::to_string(nt) + " tokens";
                     return false;
                 }
@@ -5559,7 +5586,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     if(lm.identity_count!=n_expert){
                         lm.identity.reset();lm.identity=Buf((std::size_t)n_expert*4);
                         std::vector<int32_t> ident(n_expert);for(int e=0;e<n_expert;++e)ident[e]=e;
-                        if(!lm.identity.p || cudaMemcpy(lm.identity.p,ident.data(),ident.size()*4,cudaMemcpyHostToDevice)!=cudaSuccess){err="layer-major: expert identity map failed";return false;}
+                        if(!lm.identity.p || cudaMemcpyAsync(lm.identity.p,ident.data(),ident.size()*4,cudaMemcpyHostToDevice,stream)!=cudaSuccess){err="layer-major: expert identity map failed";return false;}
                         lm.identity_count=n_expert;
                     }
                     // Same free-slot-only prompt admission as B2. The whole layer stays readable until
@@ -5709,7 +5736,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         }
         if (opt.teacher_state != nullptr)
             if (const float* t = opt.teacher_state(il, opt.user)) {
-                cudaMemcpy(state.p, t, (std::size_t) n_embd * hc * nt * 4, cudaMemcpyHostToDevice);
+                cudaMemcpyAsync(state.p, t, (std::size_t) n_embd * hc * nt * 4, cudaMemcpyHostToDevice, stream);
                 cudaStreamSynchronize(stream);
             }
     }
@@ -6118,6 +6145,10 @@ bool dfly_rewind(DenseResidency& res, KvCache& cache, const DflyCapture& cap, in
         return false;
     }
     if (new_len != end && !indexer_restore_window(c, cap.vg, cap.win_start, end, new_len, err)) return false;
+    if (new_len != end && cudaStreamSynchronize(0) != cudaSuccess) {
+        err = "dfly_rewind: indexer restore sync failed";
+        return false;
+    }
     cache.len = new_len;
     return true;
 }
@@ -6129,8 +6160,11 @@ DflyResetResult dfly_abort_reset(DenseResidency& res, KvCache& cache, std::strin
         return DflyResetResult::restart_worker;
     }
     if (res.work != nullptr) res.work->invalidate_verify_graphs();
-    if (res.work != nullptr && res.work->idx != nullptr && !indexer_force_reset(*res.work->idx, err))
-        return DflyResetResult::restart_worker;
+    if (res.work != nullptr && res.work->idx != nullptr) {
+        if (!indexer_force_reset(*res.work->idx, err))
+            return DflyResetResult::restart_worker;
+        (void) cudaStreamSynchronize(0);
+    }
     cache.len = 0;
     return DflyResetResult::clean;
 }
