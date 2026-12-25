@@ -1,5 +1,6 @@
 // Strata's own small decode-side kernels for the Hy4-Flash GGUF engine: the rule E activation quantisers (plain and
 // fused with SwiGLU), the weighted expert combine, the weight dequantiser to F32 and the BF16 matvec. Clean-room.
+#include "strata/hy4flash_gguf/own.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
 
 #include <cuda_fp16.h>
@@ -126,11 +127,7 @@ __device__ __forceinline__ float ue4m3_half_dev(unsigned char raw) {
     return (1.0f + static_cast<float>(m) * 0.125f) * ldexpf(1.0f, e - 7) * 0.5f;
 }
 
-__global__ void dequant_k(int type, const unsigned char* blocks, long long row0, long long rows, long long cols, float* out) {
-    const long long e = (long long) blockIdx.x * blockDim.x + threadIdx.x;
-    if (e >= rows * cols) return;
-    const long long r = row0 + e / cols;
-    const int c = (int) (e % cols);
+__device__ __forceinline__ float dequant_elem(int type, const unsigned char* blocks, long long r, int c, long long cols) {
     float v;
     switch (type) {
         case kTypeQ8_0: {
@@ -337,7 +334,55 @@ __global__ void dequant_k(int type, const unsigned char* blocks, long long row0,
             break;
         }
     }
-    out[e] = v;
+    return v;
+}
+
+__global__ void dequant_k(int type, const unsigned char* blocks, long long row0, long long rows, long long cols, float* out) {
+    const long long e = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= rows * cols) return;
+    const long long r = row0 + e / cols;
+    const int c = (int) (e % cols);
+    out[e] = dequant_elem(type, blocks, r, c, cols);
+}
+
+__global__ void dequant_gather_broadcast_k(int type, const unsigned char* blocks, const int32_t* row_ids,
+                                           long long single_row, int n_tok, long long cols, int hc, float* out) {
+    own_pdl_trigger();
+    own_pdl_wait();
+    const long long total = (long long) n_tok * cols;
+    for (long long e = (long long) blockIdx.x * blockDim.x + threadIdx.x; e < total;
+         e += (long long) gridDim.x * blockDim.x) {
+        const long long t = e / cols;
+        const int c = (int) (e - t * cols);
+        const long long r = row_ids != nullptr ? static_cast<long long>(row_ids[t]) : single_row;
+        const float v = dequant_elem(type, blocks, r, c, cols);
+        const long long base = t * (long long) hc * cols + c;
+        for (int h = 0; h < hc; ++h) out[base + (long long) h * cols] = v;
+    }
+}
+
+int dequant_block_elems(int type) {
+    switch (type) {
+        case kTypeF32:
+        case kTypeF16:
+        case kTypeBF16:   return 1;
+        case kTypeQ8_0:
+        case kTypeIQ4_NL:
+        case kTypeMXFP4:  return 32;
+        case kTypeNVFP4:  return 64;
+        case kTypeQ2_K:
+        case kTypeQ3_K:
+        case kTypeQ4_K:
+        case kTypeQ5_K:
+        case kTypeQ6_K:
+        case kTypeIQ2_XXS:
+        case kTypeIQ2_XS:
+        case kTypeIQ3_XXS:
+        case kTypeIQ3_S:
+        case kTypeIQ2_S:
+        case kTypeIQ4_XS: return 256;
+        default:          return 0;
+    }
 }
 
 // ------------------------------------------------------------------ BF16 matvec
@@ -463,32 +508,26 @@ void moe_combine_multi(const float* parts, const float* weights, const float* sh
 
 bool dequant_f32(int type, const void* blocks, std::int64_t row0, std::int64_t rows, std::int64_t cols, float* out,
                  void* stream) {
-    int be = 0;
-    switch (type) {
-        case kTypeF32:
-        case kTypeF16:
-        case kTypeBF16:   be = 1; break;
-        case kTypeQ8_0:
-        case kTypeIQ4_NL:
-        case kTypeMXFP4:  be = 32; break;
-        case kTypeNVFP4:  be = 64; break;
-        case kTypeQ2_K:
-        case kTypeQ3_K:
-        case kTypeQ4_K:
-        case kTypeQ5_K:
-        case kTypeQ6_K:
-        case kTypeIQ2_XXS:
-        case kTypeIQ2_XS:
-        case kTypeIQ3_XXS:
-        case kTypeIQ3_S:
-        case kTypeIQ2_S:
-        case kTypeIQ4_XS: be = 256; break;
-        default:          return false;
-    }
-    if (stream == nullptr || rows < 1 || cols < 1 || cols % be != 0) return false;
+    const int be = dequant_block_elems(type);
+    if (be == 0 || stream == nullptr || rows < 1 || cols < 1 || cols % be != 0) return false;
     const long long n = rows * cols;
     dequant_k<<<grid_for(n, 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
         type, static_cast<const unsigned char*>(blocks), row0, rows, cols, out);
+    return true;
+}
+
+bool dequant_f32_gather_broadcast(int type, const void* blocks, const std::int32_t* d_row_ids,
+                                  std::int64_t single_row, int n_tok, std::int64_t cols, int hc,
+                                  float* out, void* stream) {
+    const int be = dequant_block_elems(type);
+    if (be == 0 || blocks == nullptr || out == nullptr || stream == nullptr || n_tok < 1 || hc < 1 ||
+        cols < 1 || cols % be != 0 || (n_tok > 1 && d_row_ids == nullptr))
+        return false;
+    const long long total = (long long) n_tok * cols;
+    const unsigned grid = (unsigned) std::min<long long>(65535, std::max<long long>(1, (total + 255) / 256));
+    own_launch_pdl(dequant_gather_broadcast_k, dim3(grid), dim3(256), 0, static_cast<cudaStream_t>(stream),
+                   type, static_cast<const unsigned char*>(blocks), d_row_ids, (long long) single_row,
+                   n_tok, (long long) cols, hc, out);
     return true;
 }
 
