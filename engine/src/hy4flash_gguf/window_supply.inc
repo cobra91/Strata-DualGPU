@@ -440,8 +440,8 @@ bool prepare_window(Gguf& file,int tokens,int expert_dim,int expert_ff,float cla
                 const auto* up=file.info(blk(il)+roles[1]);
                 const auto* down=file.info(blk(il)+roles[2]);
                 std::string why;
-                if(gate->type!=up->type || !CpuExperts::make_format(gate->type,down->type,expert_dim,expert_ff,clamp,a->cpu_fmt,why,
-                                                                     cpu_gpu_quant))return false;
+                if(!CpuExperts::make_format(gate->type,up->type,down->type,expert_dim,expert_ff,clamp,a->cpu_fmt,why,
+                                            cpu_gpu_quant))return false;
                 a->device.cpu_input=c->device;
                 a->device.cpu_parts=c->device+c->input_elements;
             }

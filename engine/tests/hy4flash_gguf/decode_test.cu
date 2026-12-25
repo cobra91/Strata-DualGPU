@@ -581,7 +581,7 @@ void test_grouped(int type, int K = 1536, int n_out = 48, int slots = 24) {
     // grouped_multi: group g applies matrix g (or ids) to ncols columns
     for (int ncols : {1, 2, 3, 5, 8, 9, 16}) {
         const int n_group = std::min(6, 64 / ncols);
-        std::vector<int32_t> ids = {3, 0, -1, 5, 5, slots - 1};
+        std::vector<int32_t> ids = {3 % slots, 0, -1, 5 % slots, 5 % slots, slots - 1};
         Dev di(ids.size() * 4), y1((size_t) n_group * ncols * n_out * 4);
         di.put(ids);
         y1.fill(0x42);

@@ -271,7 +271,7 @@ __global__ void scale_k(float* __restrict__ x, float s, long long n) {
 __global__ __launch_bounds__(kBlock) void select_k(const float* __restrict__ score, int32_t* __restrict__ sel,
                                                    int pool_stride, int n_sel, int kpool, int n_keep,
                                                    const int32_t* __restrict__ q_pos, bool select_tail,
-                                                   bool reference) {
+                                                   bool reference = false) {
     const int t = (int) blockIdx.x;
     const float* sc = score + (std::size_t) t * pool_stride;
     int32_t* out = sel + (std::size_t) t * n_sel;
