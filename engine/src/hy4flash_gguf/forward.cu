@@ -6130,12 +6130,19 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                 inflight = false;
                                 if (pipe_ok) {
                                     // Kick GPU 1 restore only on final superchunk; keep slots live across intermediate 32K+ superchunks!
-                                    if (is_final_superchunk && peer.has_borrowed_dirty()) peer.restore_borrowed_layers_async(host_src);
-                                    if (want_next_layer_prefetch) {
+                                    if (is_final_superchunk && peer.has_borrowed_dirty()) {
+                                        if (!peer.restore_borrowed_layers_async(host_src)) {
+                                            err = "layer-major: peer borrowed layer async restore failed";
+                                            pipe_ok = false;
+                                        }
+                                    }
+                                    if (pipe_ok && want_next_layer_prefetch) {
                                         lm_start_prefetch(lm, gg_p, wk_p, nb, g.n_experts, pipe.back().il + 1, 0);
                                     }
-                                    pipe_ok = lm_run_super_moe_pass3(lm, gg_p, opt.dense, g, pipe[done_p].il, done_buf,
-                                                                     halves[done_h].first, halves[done_h].second, chunk, err);
+                                    if (pipe_ok) {
+                                        pipe_ok = lm_run_super_moe_pass3(lm, gg_p, opt.dense, g, pipe[done_p].il, done_buf,
+                                                                         halves[done_h].first, halves[done_h].second, chunk, err);
+                                    }
                                 }
                             }
                         }
@@ -6157,8 +6164,13 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                             }
                         }
                         if (pipe_ok) {
-                            if (is_final_superchunk && peer.has_borrowed_dirty()) peer.restore_borrowed_layers_async(host_src);
-                            if (want_next_layer_prefetch) {
+                            if (is_final_superchunk && peer.has_borrowed_dirty()) {
+                                if (!peer.restore_borrowed_layers_async(host_src)) {
+                                    err = "layer-major: peer borrowed layer async restore failed";
+                                    pipe_ok = false;
+                                }
+                            }
+                            if (pipe_ok && want_next_layer_prefetch) {
                                 lm_start_prefetch(lm, gg_p, wk_p, nb, g.n_experts, pipe.back().il + 1, 0);
                             }
                         }
@@ -6166,8 +6178,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     finish_prewarm(pipe_ok);
                     if (!pipe_ok) {
                         if (peer.has_borrowed_dirty()) {
-                            peer.restore_borrowed_layers_async(host_src);
-                            peer.wait_restore_borrowed_layers();
+                            const bool async_ok = peer.restore_borrowed_layers_async(host_src);
+                            const bool wait_ok = peer.wait_restore_borrowed_layers();
+                            if ((!async_ok || !wait_ok) && err.empty())
+                                err = "layer-major: peer borrowed layer restore failed";
                         }
                         opt.cache->len = original;
                         logits_out.clear();
@@ -6176,14 +6190,20 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     il = pipe.back().il;
                     continue;
                 } else if (peer.has_borrowed_dirty()) {
-                    peer.restore_borrowed_layers_async(make_peer_host_source(&gg_p));
-                    peer.wait_restore_borrowed_layers();
+                    if (!peer.restore_borrowed_layers_async(make_peer_host_source(&gg_p)) ||
+                        !peer.wait_restore_borrowed_layers()) {
+                        opt.cache->len = original;
+                        logits_out.clear();
+                        err = "layer-major: peer borrowed layer restore failed";
+                        return false;
+                    }
                 }
             }
             if (il == 1 && opt.dense && opt.dense->work && opt.dense->work->peer &&
-                opt.dense->work->peer->has_borrowed_dirty() && opt.dense->file) {
-                opt.dense->work->peer->restore_borrowed_layers_async(make_peer_host_source(&opt.dense->file->gg));
-                if (!opt.dense->work->peer->wait_restore_borrowed_layers()) {
+                opt.dense->work->peer->has_borrowed_dirty()) {
+                if (!opt.dense->file ||
+                    !opt.dense->work->peer->restore_borrowed_layers_async(make_peer_host_source(&opt.dense->file->gg)) ||
+                    !opt.dense->work->peer->wait_restore_borrowed_layers()) {
                     opt.cache->len = original; logits_out.clear();
                     err = "layer-major: peer borrowed layer restore failed";
                     return false;
@@ -6406,9 +6426,15 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         const bool final_superchunk_exit = (!opt.dense || !opt.dense->work ||
                                             opt.dense->work->borrow_phase != 1 || !skip_all_final_ffn);
         if (final_superchunk_exit && opt.dense && opt.dense->work && opt.dense->work->peer &&
-            opt.dense->work->peer->has_borrowed_dirty() && opt.dense->file) {
-            opt.dense->work->peer->restore_borrowed_layers_async(make_peer_host_source(&opt.dense->file->gg));
-            opt.dense->work->peer->wait_restore_borrowed_layers();
+            opt.dense->work->peer->has_borrowed_dirty()) {
+            if (!opt.dense->file ||
+                !opt.dense->work->peer->restore_borrowed_layers_async(make_peer_host_source(&opt.dense->file->gg)) ||
+                !opt.dense->work->peer->wait_restore_borrowed_layers()) {
+                opt.cache->len = original;
+                logits_out.clear();
+                err = "layer-major: peer borrowed layer restore failed";
+                return false;
+            }
         }
         if (lm.compute_stream && cudaStreamSynchronize(lm.compute_stream) != cudaSuccess) {
             opt.cache->len=original;logits_out.clear();err="layer-major: compute stream sync failed";return false;
@@ -7003,9 +7029,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     // Allocate only after dense/tier setup and the prefill loan transition. The outer owner
     // survives scratch relayouts, layer boundaries and small tails; no captured decode uses it.
     if (!g_layer_major && res && res->work && res->work->peer &&
-        res->work->peer->has_borrowed_dirty() && res->file) {
-        res->work->peer->restore_borrowed_layers_async(make_peer_host_source(&res->file->gg));
-        if (!res->work->peer->wait_restore_borrowed_layers()) {
+        res->work->peer->has_borrowed_dirty()) {
+        if (!res->file ||
+            !res->work->peer->restore_borrowed_layers_async(make_peer_host_source(&res->file->gg)) ||
+            !res->work->peer->wait_restore_borrowed_layers()) {
             err = "peer borrowed layer restore failed before single-chunk pass";
             return false;
         }
@@ -8545,6 +8572,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 }
             }
             if (peer_layer) {
+                if (!g_layer_major && wk.peer->has_borrowed_dirty()) {
+                    err = "forward_prefill: refusing peer decode with unrestored borrowed weights";
+                    return false;
+                }
                 mw.peer_gpu = wk.peer->handle(il);
                 if (g_layer_major && nt > 1 && il + 1 < n_blocks && !(wk.peer && wk.peer->has_block(il + 1))) {
                     lm_start_prefetch(*g_layer_major, gg, wk, n_blocks, n_expert, il + 1, 0);

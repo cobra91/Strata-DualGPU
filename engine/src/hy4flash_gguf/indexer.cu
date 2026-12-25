@@ -1073,10 +1073,11 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
     if (heads != 16 || kd != 128)
         throw std::invalid_argument("indexer_select: the score kernel is specialised for 16 heads of 128");
     // Grid-stride over the live pool count read on device.
-    // For prefill, select the Ampere+ TF32 tensor-core scorer when available (STRATA_HY4_FLASH_IDX_TC=0 disables).
+    // Opt-in reduced-precision Ampere+ TF32 tensor-core scorer (prefill 4-tok and decode 1-tok);
+    // disabled by default pending Golden-36 KLD/top-1 validation (STRATA_HY4_FLASH_IDX_TC=1 enables).
     static const bool use_tc_score = [] {
         const char* v = std::getenv("STRATA_HY4_FLASH_IDX_TC");
-        if (v && std::atoi(v) == 0) return false;
+        if (!v || std::atoi(v) == 0) return false;
         int dev = 0;
         cudaDeviceProp prop{};
         return cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.major >= 8;

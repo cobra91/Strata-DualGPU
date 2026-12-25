@@ -877,10 +877,12 @@ struct PeerExpertTier::Impl {
     std::thread stream_thread;
     int stream_thread_slot = -1;  // 0, 1 for prefetch; 2 for restore; -1 idle
     std::atomic<bool> stream_ok{true};
+    std::atomic<bool> restore_ok{true};
     ExpertGroup stream_grp[2]{};
     int stream_types[2][3] = {};
     int stream_block[2] = {-1, -1};
     bool restore_in_flight = false;
+    bool restore_failed = false;
     std::mutex stream_mtx;
 
     // Persistent GPU 1 MoE submission thread: keeps latent_moe_experts_mmq's 4-byte max_rows readback
@@ -1035,20 +1037,29 @@ struct PeerExpertTier::Impl {
     }
 
     bool wait_restore_impl() {
-        if (!restore_in_flight) return true;
+        if (!restore_in_flight) {
+            return !restore_failed && !(borrowed_dirty[0] || borrowed_dirty[1] || borrowed_dirty[2]);
+        }
         join_stream_thread();
-        bool ok = stream_ok.load(std::memory_order_acquire);
+        bool ok = restore_ok.load(std::memory_order_acquire);
         if (ok && stream_copy_stream) {
             ScopedDev dg(peer_dev);
             if (cudaStreamSynchronize(stream_copy_stream) != cudaSuccess) ok = false;
         }
         restore_in_flight = false;
-        borrowed_dirty[0] = borrowed_dirty[1] = borrowed_dirty[2] = false;
-        if (borrowed_prefill_held) {
-            borrowed_prefill_held = false;
-            leave_prefill();
+        if (ok) {
+            borrowed_dirty[0] = borrowed_dirty[1] = borrowed_dirty[2] = false;
+            restore_failed = false;
+            stream_ok.store(true, std::memory_order_release);
+            if (borrowed_prefill_held) {
+                borrowed_prefill_held = false;
+                leave_prefill();
+            }
+            return true;
         }
-        return ok;
+        // Preserve dirty flags and keep the peer decode worker paused until a retry succeeds.
+        restore_failed = true;
+        return false;
     }
 
     std::vector<LayerSlot> layers;
@@ -2089,6 +2100,14 @@ struct PeerExpertTier::Impl {
         lm_served = 0;
         prefill_cap_tok = 0;
         pf_attn_cap_tok = 0;
+        borrowed_scratch_active = false;
+        borrowed_dirty[0] = borrowed_dirty[1] = borrowed_dirty[2] = false;
+        borrowed_prefill_held = false;
+        prefill_busy_cnt.store(0, std::memory_order_release);
+        restore_in_flight = false;
+        restore_failed = false;
+        restore_ok.store(true, std::memory_order_release);
+        stream_ok.store(true, std::memory_order_release);
     }
 
     ~Impl() { cleanup(); }
@@ -3139,7 +3158,8 @@ bool PeerExpertTier::can_overlap_moe_attn() const noexcept {
 
 bool PeerExpertTier::begin_prefill_borrow(int super_tok) {
     if (!p_ || !active() || p_->layers.size() < 4 || super_tok <= 0) return false;
-    p_->wait_restore_impl();
+    if (p_->restore_in_flight && !p_->wait_restore_impl()) return false;
+    if (p_->restore_failed) return false;
     p_->sync_decode_if_dirty();
     const int cap = std::max(super_tok, 1024);
     const std::size_t full_mmq_b = latent_moe_mmq_scratch_bytes(
@@ -3180,7 +3200,12 @@ bool PeerExpertTier::has_borrowed_scratch() const noexcept {
 }
 
 bool PeerExpertTier::has_borrowed_dirty() const noexcept {
-    return p_ != nullptr && (p_->borrowed_dirty[0] || p_->borrowed_dirty[1] || p_->borrowed_dirty[2] || p_->restore_in_flight);
+    return p_ != nullptr && (p_->borrowed_dirty[0] || p_->borrowed_dirty[1] || p_->borrowed_dirty[2] ||
+                             p_->restore_in_flight || p_->restore_failed);
+}
+
+bool PeerExpertTier::borrowed_restore_failed() const noexcept {
+    return p_ != nullptr && p_->restore_failed;
 }
 
 bool PeerExpertTier::is_stream_slot_dirty(int slot_idx) const noexcept {
@@ -3282,8 +3307,10 @@ bool PeerExpertTier::restore_borrowed_layers_async(const BorrowedHostSource& src
     if (p_->restore_in_flight) return true;
     p_->wait_moe_submit_all();
     p_->join_stream_thread();
-    if (!p_->stream_ok.load(std::memory_order_acquire)) return false;
-    if (p_->layers.size() < 4 || !p_->ensure_stream_hw()) return false;
+    if (p_->layers.size() < 4 || !p_->ensure_stream_hw()) {
+        p_->restore_failed = true;
+        return false;
+    }
 
     // Detach borrowed MMQ scratch pointer BEFORE overwriting layers[N-1] back to its decode weights!
     if (p_->d_pf_mmq_borrowed) {
@@ -3313,6 +3340,11 @@ bool PeerExpertTier::restore_borrowed_layers_async(const BorrowedHostSource& src
         });
     }
     if (items.empty()) {
+        if (p_->borrowed_dirty[0] || p_->borrowed_dirty[1] || p_->borrowed_dirty[2]) {
+            p_->restore_failed = true;
+            return false;
+        }
+        p_->restore_failed = false;
         if (p_->borrowed_prefill_held) {
             p_->borrowed_prefill_held = false;
             p_->leave_prefill();
@@ -3321,6 +3353,7 @@ bool PeerExpertTier::restore_borrowed_layers_async(const BorrowedHostSource& src
     }
     const bool wait_pf = p_->pf_ever_ran;
     const int last_evi = p_->pf_last_done_slot;
+    p_->restore_ok.store(true, std::memory_order_release);
     p_->restore_in_flight = true;
     p_->stream_thread_slot = 2;
     Impl* self = p_.get();
@@ -3328,7 +3361,7 @@ bool PeerExpertTier::restore_borrowed_layers_async(const BorrowedHostSource& src
         cudaSetDevice(self->peer_dev);
         if (wait_pf && self->prefill_done[last_evi] &&
             cudaStreamWaitEvent(self->stream_copy_stream, self->prefill_done[last_evi], 0) != cudaSuccess) {
-            self->stream_ok.store(false, std::memory_order_release);
+            self->restore_ok.store(false, std::memory_order_release);
             return;
         }
         int bi = 0;
@@ -3345,7 +3378,7 @@ bool PeerExpertTier::restore_borrowed_layers_async(const BorrowedHostSource& src
         for (int i = 0; i < 2; ++i) {
             if (in_fl[i] && cudaEventSynchronize(self->stream_pin_ev[i]) != cudaSuccess) ok = false;
         }
-        if (!ok) self->stream_ok.store(false, std::memory_order_release);
+        if (!ok) self->restore_ok.store(false, std::memory_order_release);
     });
     return true;
 }
@@ -3353,6 +3386,136 @@ bool PeerExpertTier::restore_borrowed_layers_async(const BorrowedHostSource& src
 bool PeerExpertTier::wait_restore_borrowed_layers() {
     if (!p_) return true;
     return p_->wait_restore_impl();
+}
+
+bool run_peer_borrow_restore_self_test(std::string& err) {
+    int n_dev = 0;
+    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 1) {
+        err = "no CUDA device available";
+        return false;
+    }
+    PeerExpertTier tier;
+    auto& impl = *tier.p_;
+    impl.peer_dev = 0;
+    impl.primary_dev = 0;
+    impl.n_blocks = 4;
+    impl.n_expert = 1;
+    impl.top_k = 1;
+    impl.expert_dim = 16;
+    impl.expert_ff = 16;
+    impl.block_to_slot.assign(4, -1);
+
+    constexpr std::size_t kPartBytes = 4096;
+    constexpr std::size_t kSlotBytes = 3 * kPartBytes;
+    const std::size_t total_bytes = 4 * kSlotBytes;
+    if (cudaMalloc(&impl.d_weight_arena, total_bytes) != cudaSuccess) {
+        err = "cudaMalloc for synthetic weight arena failed";
+        return false;
+    }
+    std::vector<uint8_t> good_buf(total_bytes, 0xA5);
+    std::vector<uint8_t> scratch_buf(kSlotBytes, 0x5A);
+    if (cudaMemcpy(impl.d_weight_arena, good_buf.data(), total_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+        err = "cudaMemcpy initial weights failed";
+        return false;
+    }
+    impl.layers.resize(4);
+    for (int i = 0; i < 4; ++i) {
+        auto& ls = impl.layers[static_cast<std::size_t>(i)];
+        auto* base = static_cast<char*>(impl.d_weight_arena) + static_cast<std::size_t>(i) * kSlotBytes;
+        ls.block = i;
+        ls.gate_per = ls.up_per = ls.down_per = kPartBytes;
+        ls.gate_off = static_cast<uint64_t>(i) * kSlotBytes;
+        ls.up_off = ls.gate_off + kPartBytes;
+        ls.down_off = ls.up_off + kPartBytes;
+        ls.slot_bytes = kSlotBytes;
+        ls.d_gate = base;
+        ls.d_up = base + kPartBytes;
+        ls.d_down = base + 2 * kPartBytes;
+        impl.block_to_slot[static_cast<std::size_t>(i)] = i;
+    }
+    if (!impl.ensure_stream_hw()) {
+        err = "ensure_stream_hw failed";
+        return false;
+    }
+
+    // Overwrite tail slots [1..3] with scratch data and mark them dirty with prefill held.
+    for (int i = 1; i <= 3; ++i) {
+        if (cudaMemcpy(impl.layers[static_cast<std::size_t>(i)].d_gate, scratch_buf.data(), kSlotBytes,
+                       cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "cudaMemcpy scratch overwrite failed";
+            return false;
+        }
+    }
+    impl.borrowed_dirty[0] = impl.borrowed_dirty[1] = impl.borrowed_dirty[2] = true;
+    impl.borrowed_prefill_held = true;
+    impl.enter_prefill();
+
+    // Phase 1: forced restore failure must preserve dirty/failed flags and pause decode worker.
+    PeerExpertTier::BorrowedHostSource fail_src{};
+    fail_src.pread_at = [](uint64_t, void*, std::size_t) { return false; };
+    if (!tier.restore_borrowed_layers_async(fail_src)) {
+        err = "forced-failure restore_borrowed_layers_async failed to launch";
+        return false;
+    }
+    if (tier.wait_restore_borrowed_layers()) {
+        err = "forced-failure wait_restore_borrowed_layers unexpectedly succeeded";
+        return false;
+    }
+    if (!tier.has_borrowed_dirty()) {
+        err = "has_borrowed_dirty cleared after failed restore";
+        return false;
+    }
+    if (!tier.borrowed_restore_failed()) {
+        err = "borrowed_restore_failed not set after failed restore";
+        return false;
+    }
+    if (tier.wait_restore_borrowed_layers()) {
+        err = "subsequent wait_restore_borrowed_layers unexpectedly succeeded after failed restore";
+        return false;
+    }
+    if (impl.prefill_busy_cnt.load(std::memory_order_acquire) <= 0) {
+        err = "prefill_busy_cnt released despite failed restore";
+        return false;
+    }
+    if (tier.begin_prefill_borrow(1024)) {
+        err = "begin_prefill_borrow succeeded despite failed restore";
+        return false;
+    }
+
+    // Phase 2: retry with valid host source must clear state and restore every byte bit-for-bit.
+    PeerExpertTier::BorrowedHostSource good_src{};
+    good_src.pread_at = [&good_buf](uint64_t off, void* dst, std::size_t bytes) {
+        if (off + bytes > good_buf.size()) return false;
+        std::memcpy(dst, good_buf.data() + off, bytes);
+        return true;
+    };
+    if (!tier.restore_borrowed_layers_async(good_src)) {
+        err = "recovery restore_borrowed_layers_async failed to launch";
+        return false;
+    }
+    if (!tier.wait_restore_borrowed_layers()) {
+        err = "recovery wait_restore_borrowed_layers failed";
+        return false;
+    }
+    if (tier.has_borrowed_dirty() || tier.borrowed_restore_failed()) {
+        err = "dirty/failed flags still set after successful restore";
+        return false;
+    }
+    if (impl.prefill_busy_cnt.load(std::memory_order_acquire) != 0) {
+        err = "prefill_busy_cnt not released after successful restore";
+        return false;
+    }
+    std::vector<uint8_t> readback(total_bytes, 0);
+    if (cudaMemcpy(readback.data(), impl.d_weight_arena, total_bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        err = "cudaMemcpy readback failed";
+        return false;
+    }
+    if (std::memcmp(readback.data(), good_buf.data(), total_bytes) != 0) {
+        err = "restored peer weights do not match original bytes";
+        return false;
+    }
+    tier.shutdown();
+    return true;
 }
 
 void PeerExpertTier::report_stats() const {
