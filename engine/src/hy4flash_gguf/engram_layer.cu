@@ -21,57 +21,6 @@
 namespace strata::hy4_flash {
 namespace {
 
-__global__ void engram_kv_rms_norm_k(const float* __restrict__ kv, float* __restrict__ nk,
-                                     float* __restrict__ nv, int hc, int n_embd, float eps) {
-    __shared__ float warp_sum[32];
-    __shared__ float s_inv;
-    const int row = (int) blockIdx.x;
-    const int stride = hc + 1;
-    const int t = row / stride;
-    const int slot = row - t * stride;
-    const float* xr = kv + (std::size_t) row * n_embd;
-    float* orow = (slot < hc) ? (nk + ((std::size_t) t * hc + slot) * n_embd)
-                              : (nv + (std::size_t) t * n_embd);
-    float acc = 0.0f;
-    const bool cached = n_embd <= (int) blockDim.x * 8;
-    float rv[8];
-    if (cached) {
-        int k = 0;
-        for (int c = threadIdx.x; c < n_embd; c += blockDim.x) {
-            const float v = xr[c];
-            rv[k++] = v;
-            acc = __fmaf_rn(v, v, acc);
-        }
-    } else {
-        for (int c = threadIdx.x; c < n_embd; c += blockDim.x) {
-            const float v = xr[c];
-            acc = __fmaf_rn(v, v, acc);
-        }
-    }
-    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 16));
-    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 8));
-    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 4));
-    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 2));
-    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 1));
-    if ((threadIdx.x & 31) == 0) warp_sum[threadIdx.x >> 5] = acc;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        float total = 0.0f;
-        for (int i = 0; i < (int) (blockDim.x >> 5); ++i) total = __fadd_rn(total, warp_sum[i]);
-        const float mean = __fdiv_rn(total, (float) n_embd);
-        s_inv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(mean, eps)));
-    }
-    __syncthreads();
-    const float inv = s_inv;
-    if (cached) {
-        int k = 0;
-        for (int c = threadIdx.x; c < n_embd; c += blockDim.x) orow[c] = __fmul_rn(rv[k++], inv);
-    } else {
-        for (int c = threadIdx.x; c < n_embd; c += blockDim.x) orow[c] = __fmul_rn(xr[c], inv);
-    }
-}
-
-
 using strata::kernels::launch_pdl;
 using strata::kernels::pdl_trigger;
 using strata::kernels::pdl_wait;
@@ -111,6 +60,27 @@ __global__ __launch_bounds__(kBlock) void rows_normed_k(const float* rows_,
     const float vmask = valid[(long long) t * columns + c];
     for (int i = (int) threadIdx.x; i < head_dim; i += kBlock)
         o[i] = r[i] * lookup_norm[(long long) c * head_dim + i] * vmask;
+}
+
+/// Copy the interleaved [n_embd, hc+1, n_tok] kv buffer into contiguous nk [n_embd, hc, n_tok]
+/// and nv [n_embd, n_tok] so RMS normalization runs in 2 batched launches instead of 2*n_tok launches.
+__global__ __launch_bounds__(kBlock) void split_engram_kv_k(const float* __restrict__ kv,
+                                                            float* __restrict__ nk,
+                                                            float* __restrict__ nv,
+                                                            int n_embd, int hc, int n_tok) {
+    const long long total = (long long) n_embd * (hc + 1) * n_tok;
+    const long long stride_t = (long long) n_embd * (hc + 1);
+    const long long nk_stride_t = (long long) n_embd * hc;
+    for (long long i = blockIdx.x * (long long) blockDim.x + threadIdx.x; i < total;
+         i += (long long) gridDim.x * blockDim.x) {
+        const long long t = i / stride_t;
+        const long long rem = i - t * stride_t;
+        const int s = (int) (rem / n_embd);
+        const int c = (int) (rem - (long long) s * n_embd);
+        const float v = kv[i];
+        if (s < hc) nk[t * nk_stride_t + (long long) s * n_embd + c] = v;
+        else nv[t * n_embd + c] = v;
+    }
 }
 
 /// kv += kv_b, broadcast over tokens: kv is [n_embd, hc+1, n_tok], kv_b is [n_embd, hc+1].
@@ -324,20 +294,26 @@ void engram_layer(const float* x, const float* rows, const float* valid, const E
                r, w.lookup_norm, valid, head_dim, columns, r);
 
     // One fused key/value projection of the flattened lookup, then its bias.
-    const MatIn look = mat_stage(mc, r, q8, head_dim * columns, n_tok, stream, kSiteEngramKV);
+    const MatIn look = (own::fused_norm_quant_enabled() && (w.kv_type == 0 || w.kv_type == 30))
+                           ? mat_staged(mc, r, nullptr, head_dim * columns, n_tok, stream, kSiteEngramKV)
+                           : mat_stage(mc, r, q8, head_dim * columns, n_tok, stream, kSiteEngramKV);
     mat_apply(look, w.kv_type, w.kv, kv, head_dim * columns, n_embd * (hc + 1), n_tok, stream,
               kSiteEngramKV);
     launch_pdl(add_kv_bias_k, grid_for((long long) n_embd * (hc + 1) * n_tok), kBlock, 0,
                static_cast<cudaStream_t>(stream), kv, w.kv_b, n_embd, hc + 1, n_tok);
 
-    // x is [n_embd, hc, n_tok] and its rows are contiguous, so one call covers them. The key and the
-    // value are slices of kv, which is [n_embd, hc + 1, n_tok]: a token's hc key rows ARE contiguous but
-    // the next token's are a slice away, so that one is a call a token (n_tok is 1 decoding and at most 8).
+    // x is [n_embd, hc, n_tok] and its rows are contiguous, so one call covers them.
+    // For n_tok > 1 (prefill), split kv into contiguous nk/nv in one launch and normalize in 2 batched
+    // launches instead of 2*n_tok per-token launches (100% bit-exact identical row reductions).
     own::rms_norm_block(x, nullptr, nx, (long long) hc * n_tok, n_embd, kEngramEps, stream);
-    {
-        const int rms_threads = n_embd <= 256 ? 64 : n_embd <= 2048 ? 256 : 512;
-        engram_kv_rms_norm_k<<<(unsigned) ((hc + 1) * n_tok), rms_threads, 0, static_cast<cudaStream_t>(stream)>>>(
-            kv, nk, nv, hc, n_embd, kEngramEps);
+    if (n_tok == 1) {
+        own::rms_norm_block(kv, nullptr, nk, hc, n_embd, kEngramEps, stream);
+        own::rms_norm_block(kv + (std::size_t) hc * n_embd, nullptr, nv, 1, n_embd, kEngramEps, stream);
+    } else {
+        launch_pdl(split_engram_kv_k, grid_for((long long) n_embd * (hc + 1) * n_tok), kBlock, 0,
+                   static_cast<cudaStream_t>(stream), kv, nk, nv, n_embd, hc, n_tok);
+        own::rms_norm_block(nk, nullptr, nk, (long long) hc * n_tok, n_embd, kEngramEps, stream);
+        own::rms_norm_block(nv, nullptr, nv, (long long) n_tok, n_embd, kEngramEps, stream);
     }
     static const bool reference_sum = [] {
         const char* value = std::getenv("STRATA_HY4_FLASH_REFERENCE_ENGRAM");

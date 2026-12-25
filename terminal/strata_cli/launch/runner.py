@@ -322,6 +322,15 @@ def qwen4_ple_changed(cfg: dict, s: S.LaunchSettings) -> bool:
     return False
 
 
+def qwen4_gpu_reader_missing(cfg: dict, s: S.LaunchSettings) -> bool:
+    """True when the launch asks for the GPU picture reader and the installed Qwen4 run config has the CPU one (#11143).  NVIDIA only: setup always writes the GPU reader there; on AMD and Intel
+    it may keep the CPU one, and setup would run again at every launch.  `cpu` over a GPU reader needs no setup: derive_config changes it for the launch."""
+    from strata_control import qwen4_family as q4
+    reader = cfg.get("vision")
+    return (s.family == q4.FAMILY and s.vision == "gpu" and str(cfg.get("backend") or "cuda").lower() == "cuda"
+            and isinstance(reader, dict) and not reader.get("gpu"))
+
+
 def qwen4_loop_adapter_missing(cfg: dict, s: S.LaunchSettings) -> bool:
     """Does this launch name --loop on while the installed run config has no Loop adapter? setup is the only place that fetches the adapter, so a
     launch that skips setup keeps Loop off and says "already installed with these choices" (#10126).  True = run setup again, which fetches the adapter.
@@ -1952,7 +1961,7 @@ class Runner:
                 return False
             bargs = [str(a) for a in (base or {}).get("args") or []]
             build = nemochonk_family.build_of_file(bargs[bargs.index("--model") + 1]) if "--model" in bargs[:-1] else None
-            build = build or (str(self.s.model) if str(self.s.model) in nemochonk_family.BUILDS else nemochonk_family.DEFAULT_BUILD)
+            build = build or (str(self.s.model) if str(self.s.model) in nemochonk_family.ALL_BUILDS else nemochonk_family.DEFAULT_BUILD)
             gpus = [{**g, "vram_gb": g.get("vram_gb") or (float(g.get("vram_total_mib") or 0) / 1024.0)} for g in gpus]
             return nemochonk_fit.default_drafting(build, gpus, ram, backend=backend, unified=unified, vision=self.s.vision not in ("off", "no"),
                                                   ctx=int(self.s.context or nemochonk_family.DEFAULT_CONTEXT))
@@ -1990,7 +1999,7 @@ class Runner:
             return "no"
         if self.is_ling32():                                 # Ling-3.2-Air: `gpu` / `cpu` choose the picture encoder's device (the engine's --vision-device), `on` leaves it to the engine
             return "yes" if s.vision == "on" else s.vision
-        if self.is_nemochonk() or self.is_glimmer():         # NemoChonk / Muse-Glimmer: `gpu` / `cpu` go to setup directly
+        if self.is_nemochonk() or self.is_glimmer() or self.is_qwen4():  # NemoChonk / Muse-Glimmer / Qwen4: `gpu` / `cpu` go to setup directly (#11143)
             return s.vision if s.vision in ("gpu", "cpu") else "yes"
         if self.is_native_strata_family():
             return "yes"
@@ -2502,6 +2511,7 @@ class Runner:
                 and not files_present(installed) and not self.layer_back(path) and not getattr(self, "_layer_fetch", False)
                 and not getattr(self, "_qwen4_mtp_repair", False)
                 and not self.qwen4_loop_adapter_needed(path)
+                and not qwen4_gpu_reader_missing(installed, s)
                 and not qwen4_ple_changed(installed, s)):     # (the draft-layer repair and --ple switch run setup again: #10702)
             if self.installed_serves_request(path):
                 self.refresh_old_drafter(path)
@@ -2900,7 +2910,9 @@ class Runner:
         """The person's own model files, looked at once: a path that is not there or holds no model is said in plain words first, and the
         files are matched to the catalog model (resolve_own_files). Nothing else is done with a path that was already checked."""
         if S.is_hy4_gguf(self.s) and not self.s.model_path:
-            path = self.catalog.installed_config("hy4-flash-q4_k_m")
+            from strata_control import hy4_gguf
+            key = hy4_gguf.model_key(self.s.model) if hy4_gguf.is_build(self.s.model) else "hy4-flash-q4_k_m"
+            path = self.catalog.installed_config(key) or self.catalog.installed_config("hy4-flash-q4_k_m")
             if path:
                 cfg = read_config(path)
                 args = cfg.get("args", [])
@@ -2910,7 +2922,7 @@ class Runner:
                         self.s.pack_path = args[args.index("--pack") + 1]
                     self.s.engine_path = self.s.engine_path or cfg.get("exe")
             if not self.s.model_path:
-                raise LaunchError("hy4-flash uses local files; pass --model-path /path/to/Hy4-flash-Q4_K_M_MTP_Q8_0-00001-of-00002.gguf.", code=2)
+                raise LaunchError("hy4-flash uses local files; pass --model-path /path/to/Hy4.1-flash-IQ2_CH-00001-of-00002.gguf.", code=2)
         if self.s.model_path and not self._own_checked:
             self.resolve_own_files()
             self._own_checked = True
@@ -2954,10 +2966,11 @@ class Runner:
         if given:
             sel = plan.get("candidate_selection") or {}
             if S.is_hy4_gguf(s):
-                if s.model != "Q4_K_M":
-                    raise LaunchError(f"--model {s.model} selects a native SQ build, but --model-path selects a GGUF.", code=2)
+                from strata_control import hy4_gguf
+                if not (hy4_gguf.is_build(s.model) or hy4_gguf.is_pending_build(s.model)):
+                    raise LaunchError(f"--model {s.model} selects a legacy SQ build, but --model-path selects a GGUF.", code=2)
                 if plan.get("issues") or sel.get("family") != "hy4-flash":
-                    raise LaunchError("The supplied files are not a supported hy4-flash Q4_K_M GGUF: " +
+                    raise LaunchError(f"The supplied files are not a supported hy4-flash {s.model} GGUF: " +
                                       ", ".join(plan.get("issues") or ["architecture mismatch"]), code=2)
                 from strata_control import hy4_flash
                 s.model_path = str(hy4_flash.model_file(s.model_path))
@@ -3613,7 +3626,7 @@ class Runner:
             return None
 
     def serving_launches(self) -> list[dict]:
-        """Launch servers that are up now (this one included): [{profile, name, port, choices}]."""
+        """Launch servers that are up or loading now (this one included): [{profile, name, port, choices, state}]."""
         from strata_control import profiles, runtime
         out = []
         try:
@@ -3625,13 +3638,16 @@ class Runner:
             if not pid.startswith("launch-"):
                 continue
             try:
-                if runtime.status(pid).get("state") not in ("ready", "starting"):
+                st = runtime.status(pid)
+                # loaded, the port is open: the host runs its one-token check only once somebody asks for the status
+                state = "ready" if st.get("phase") == "verifying_generation" else st.get("state")
+                if state not in ("ready", "starting"):
                     continue
                 prof, _rev = profiles.load(pid)
             except Exception:                                # noqa: BLE001
                 continue
             port = int((prof.get("overrides") or {}).get("port", S.DEFAULT_PORT))
-            out.append({"profile": pid, "name": pid[7:], "port": port, "choices": self._saved_choices(pid)})
+            out.append({"profile": pid, "name": pid[7:], "port": port, "choices": self._saved_choices(pid), "state": state})
         return out
 
     def engine_alive(self, row: dict) -> bool:
@@ -3687,6 +3703,9 @@ class Runner:
                 and own_alive:
             self.checked()
             self.config_path = launch_dir() / f"{self.name}.json"
+            if own.get("state") == "starting":               # an earlier launch is still loading it: nothing answers on the port yet
+                raise LaunchError(f"The model is still loading with these choices (port {own['port']}); nothing was started or restarted.",
+                                  "Run this again in a minute to see its addresses, or stop it with `strata launch --stop`.", 6)
             urls = acc.urls_for(self.s, tunnel_url=(acc.tunnel_info(self.profile) or {}).get("url"))
             self.emit("done", "Already serving these choices; nothing was restarted.", 100, urls=urls)
             return Result(self.profile, urls, self.s.api_key, None, self.notices, str(self.config_path), reused=True)
@@ -3790,6 +3809,7 @@ class Runner:
         self.check_port_free()
         self.probe_drafting()
         self._marks = self.log_marks()                       # what the logs already held: only this attempt's lines are ever quoted
+        self.save_choices()                                  # before the load: a second launch meanwhile compares with these, not with the last start's
         self.emit("start", "Starting the engine and loading the model. The first start can take a few minutes.", None)
         done = threading.Event()
         box: dict[str, Any] = {}
@@ -3804,14 +3824,19 @@ class Runner:
 
         threading.Thread(target=go, daemon=True).start()
         t0 = time.monotonic()
-        while not done.wait(1.0):
-            if self.cancel.is_set():
-                try:
-                    runtime.stop(name, timeout=60)
-                except Exception:                            # noqa: BLE001
-                    pass
-                raise Cancelled()
-            self.emit("start", f"Loading the model… {int(time.monotonic() - t0)} s", None)
+        try:
+            while not done.wait(1.0):
+                if self.cancel.is_set():
+                    raise Cancelled()
+                self.emit("start", f"Loading the model… {int(time.monotonic() - t0)} s", None)
+        except (Cancelled, KeyboardInterrupt):               # Ctrl+C does not reach the background host: without a stop it goes on loading
+            self.emit("start", "Stopping the model that was loading. This can take a minute…", None)
+            ended = False
+            while not ended:                                 # the host may not exist yet (the engine files are checked first): stop until the start itself has ended
+                ended = done.is_set()
+                self.end_failed_start()                      # before any wait: a second Ctrl+C ends this loop
+                done.wait(0.5)
+            raise
         if "e" in box:
             self.end_failed_start()
             raise LaunchError(f"The server could not start: {box['e']}", self.helper_gone_next(box["e"]) or _log_hint(self.config_path, box["e"]), 6)
@@ -4624,7 +4649,6 @@ class Runner:
             if not start:
                 return Result(self.profile, [], self.s.api_key, self.tune_word, self.notices, str(cfg))
             self.start()
-            self.save_choices()
             tunnel = self.open_access()
             urls = acc.urls_for(self.s, tunnel_url=tunnel)
             res = Result(self.profile, urls, self.s.api_key, self.tune_word, self.notices, str(cfg), tunnel, last_run=self.last_run)

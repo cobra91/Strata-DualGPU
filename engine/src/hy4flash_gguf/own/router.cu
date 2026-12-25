@@ -28,6 +28,8 @@ __device__ __forceinline__ bool better(const Cand& a, const Cand& b) {
 /// then n_expert floats of probabilities.
 __global__ void __launch_bounds__(kThreads)
     router_kernel(const float* logits, const float* bias, int* ids, float* weights, int n_expert, float scale) {
+    own_pdl_trigger();
+    own_pdl_wait();
     extern __shared__ float smem[];
     float* rank = smem;
     float* prob = smem + n_expert;
@@ -82,43 +84,44 @@ __global__ void __launch_bounds__(kThreads)
     }
 }
 
-
 __device__ __forceinline__ bool rgt512(float va, int ia, float vb, int ib) {
-    return va > vb || (va == vb && ia < ib);
+    return (va > vb) || (va == vb && ia < ib);
 }
 __device__ __forceinline__ void cswap512(float& va, int& ia, float& vb, int& ib, bool desc) {
-    if (rgt512(va, ia, vb, ib) != desc) {
+    const bool take = desc ? rgt512(vb, ib, va, ia) : rgt512(va, ia, vb, ib);
+    if (take) {
         float tv = va; va = vb; vb = tv;
         int ti = ia; ia = ib; ib = ti;
     }
 }
 __device__ __forceinline__ void merge32_512(float& v, int& id, int lane, bool desc) {
-#pragma unroll
     for (int st = 16; st > 0; st >>= 1) {
         const float ov = __shfl_xor_sync(0xffffffffu, v, st);
         const int   oi = __shfl_xor_sync(0xffffffffu, id, st);
         const bool hi = (lane & st) != 0;
-        if (rgt512(ov, oi, v, id) == (desc != hi)) { v = ov; id = oi; }
+        const bool want_hi = desc ? !hi : hi;
+        if (want_hi ? rgt512(ov, oi, v, id) : rgt512(v, id, ov, oi)) { v = ov; id = oi; }
     }
 }
 __device__ __forceinline__ void sort32_512(float& v, int& id, int lane, bool desc) {
-#pragma unroll
     for (int sz = 2; sz <= 32; sz <<= 1) {
         const bool dir = ((lane & sz) == 0) ? desc : !desc;
-#pragma unroll
         for (int st = sz >> 1; st > 0; st >>= 1) {
             const float ov = __shfl_xor_sync(0xffffffffu, v, st);
             const int   oi = __shfl_xor_sync(0xffffffffu, id, st);
             const bool hi = (lane & st) != 0;
-            if (rgt512(ov, oi, v, id) == (dir != hi)) { v = ov; id = oi; }
+            const bool want_hi = dir ? !hi : hi;
+            if (want_hi ? rgt512(ov, oi, v, id) : rgt512(v, id, ov, oi)) { v = ov; id = oi; }
         }
     }
 }
 
-/// 3-sync warp-bitonic top-16 router for n_expert <= 512 (0-ULP bit-exact with router_kernel).
+// Warp-bitonic top-16 router for n_expert <= 512 (0-ULP bit-exact with router_kernel).
 __global__ void __launch_bounds__(256)
     router_warpbitonic_512_k(const float* __restrict__ logits, const float* __restrict__ bias,
                              int* __restrict__ ids, float* __restrict__ weights, int n_expert, float scale) {
+    own_pdl_trigger();
+    own_pdl_wait();
     __shared__ float s_v[128];
     __shared__ int   s_i[128];
     __shared__ float s_v2[64];
@@ -161,7 +164,6 @@ __global__ void __launch_bounds__(256)
     }
     __syncthreads();
 
-    // Stage 1: s_v[0..127] -> s_v2[0..63] (disjoint buffers -> zero WAR race!)
     if (tid < 128) {
         const int w = tid >> 5;
         const int l = tid & 31;
@@ -171,7 +173,6 @@ __global__ void __launch_bounds__(256)
         if (l < 16) { s_v2[w * 16 + l] = mv; s_i2[w * 16 + l] = mi; }
     }
     __syncthreads();
-    // Stage 2: s_v2[0..63] -> s_v[0..31] (disjoint buffers -> zero WAR race!)
     if (tid < 64) {
         const int w = tid >> 5;
         const int l = tid & 31;
@@ -181,7 +182,6 @@ __global__ void __launch_bounds__(256)
         if (l < 16) { s_v[w * 16 + l] = mv; s_i[w * 16 + l] = mi; }
     }
     __syncthreads();
-    // Stage 3: s_v[0..31] -> s_v2[0..15] (1 warp, disjoint buffers!)
     if (tid < 32) {
         const int l = tid;
         const int src = (l < 16) ? l : (16 + (31 - l));
@@ -214,12 +214,12 @@ void router_sigmoid(const float* logits, const float* bias, std::int32_t* ids, f
         !router_sigmoid_supported(n_expert, k))
         throw std::invalid_argument("router_sigmoid: a stream, non-null buffers, k == 16 and 16 <= n_expert <= 4096");
     if (n_expert <= 512) {
-        router_warpbitonic_512_k<<<static_cast<unsigned>(n_tok), kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
-            logits, bias, ids, weights, n_expert, scale);
+        own_launch_pdl(router_warpbitonic_512_k, dim3(static_cast<unsigned>(n_tok)), dim3(kThreads), 0,
+                       static_cast<cudaStream_t>(stream), logits, bias, ids, weights, n_expert, scale);
     } else {
         const std::size_t smem = static_cast<std::size_t>(2 * n_expert) * sizeof(float);
-        router_kernel<<<static_cast<unsigned>(n_tok), kThreads, smem, static_cast<cudaStream_t>(stream)>>>(
-            logits, bias, ids, weights, n_expert, scale);
+        own_launch_pdl(router_kernel, dim3(static_cast<unsigned>(n_tok)), dim3(kThreads), smem,
+                       static_cast<cudaStream_t>(stream), logits, bias, ids, weights, n_expert, scale);
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("router_sigmoid: ") + cudaGetErrorString(e));

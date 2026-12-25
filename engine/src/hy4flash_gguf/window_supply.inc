@@ -7,6 +7,8 @@ struct WindowLayer {
     uint64_t base[3]={}; std::size_t stride[3]={};
     int block=-1, pool=-1;
     std::atomic<uint32_t> served{0};
+    int32_t last_ids[kWindowEntries]={};
+    int last_tokens=0;
     ~WindowLayer() {
         if(device.index)cudaFree(device.index);
         if(host)cudaFreeHost(host);
@@ -32,6 +34,7 @@ struct WindowCpu {
     size_t input_elements=0;
     unsigned long long experts=0, entries=0, mixed_windows=0;
     bool late=false;
+    bool peer_mode=false;
     ~WindowCpu(){if(host)cudaFreeHost(host);}
 };
 struct Hy4FlashWindowExecutor {
@@ -44,6 +47,8 @@ struct Hy4FlashWindowExecutor {
     std::atomic<bool> started{false};
     std::atomic<uint32_t> failed{0};
     int device=0, tokens=0;
+    bool defer_heat=false;
+    bool pending_heat=false;
     double cycles_per_ms=0;   ///< the device clock, for the mailbox's stall counters
     unsigned long long windows=0, entries=0, unique=0, transfers=0, bytes=0;
     ~Hy4FlashWindowExecutor() { if(worker.joinable())std::terminate(); if(staging)cudaFreeHost(staging); }
@@ -122,7 +127,49 @@ void window_cpu_loop() {
             std::string error;
             // The wait above is the GPU's time, not this branch's: the clock starts at the compute.
             const auto started=std::chrono::steady_clock::now();
-            if(!cpu_experts->compute_window(layer->cpu_fmt,c.jobs,count,tokens,c.host,c.host+c.input_elements,error)) {
+            if (c.peer_mode) {
+                own::DeviceGuard guard(peer.id);
+                const int dim = (int)(c.input_elements / kWindowTokens);
+                const int n_ff = (int)layer->cpu_fmt.n_ff;
+                const int gu_type = layer->cpu_fmt.gu_type;
+                const int d_type = layer->cpu_fmt.d_type;
+                const float clamp = layer->cpu_fmt.swiglu_clamp;
+                const std::size_t q8_row = own::act_size(dim, 1);
+                float* out_host = c.host + c.input_elements;
+                if (cudaMemcpyAsync(peer.d_out, c.host, (std::size_t)tokens * dim * sizeof(float),
+                                    cudaMemcpyHostToDevice, peer.st) != cudaSuccess) {
+                    window_fail("peer window input H2D failed"); return;
+                }
+                own::quantize_act(peer.d_out, peer.d_x_q8, dim, tokens, peer.st);
+                uint64_t n_eval = 0;
+                for (int ji = 0; ji < count; ++ji) {
+                    const auto& job = c.jobs[ji];
+                    const uint8_t* w_gate = job.plane[0];
+                    const uint8_t* w_up = job.plane[1];
+                    const uint8_t* w_down = job.plane[2];
+                    for (int r = 0; r < job.count; ++r) {
+                        const int entry = job.entries[r];
+                        const int t = entry / kWindowTopK;
+                        const void* x_q8_t = static_cast<const char*>(peer.d_x_q8) + (std::size_t)t * q8_row;
+                        own::mmvq(gu_type, w_gate, x_q8_t, peer.d_gate, dim, n_ff, 1, peer.st);
+                        own::mmvq(gu_type, w_up, x_q8_t, peer.d_up, dim, n_ff, 1, peer.st);
+                        if (clamp > 0.0f)
+                            own::swiglu_clamp_quantize_act(peer.d_gate, peer.d_up, peer.d_ff_q8, n_ff, 1, clamp, peer.st);
+                        else
+                            own::swiglu_quantize_act(peer.d_gate, peer.d_up, peer.d_ff_q8, n_ff, 1, peer.st);
+                        own::mmvq(d_type, w_down, peer.d_ff_q8, peer.d_out, n_ff, dim, 1, peer.st);
+                        if (cudaMemcpyAsync(out_host + (std::size_t)entry * dim, peer.d_out,
+                                            (std::size_t)dim * sizeof(float), cudaMemcpyDeviceToHost, peer.st) != cudaSuccess) {
+                            window_fail("peer window output D2H failed"); return;
+                        }
+                        ++n_eval;
+                    }
+                }
+                if (cudaStreamSynchronize(peer.st) != cudaSuccess) {
+                    window_fail("peer window stream sync failed"); return;
+                }
+                peer_compute_experts.fetch_add(n_eval, std::memory_order_relaxed);
+            } else if(!cpu_experts->compute_window(layer->cpu_fmt,c.jobs,count,tokens,c.host,c.host+c.input_elements,error)) {
                 window_fail(error.c_str()); return;
             }
             c.cpu_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
@@ -138,6 +185,57 @@ void window_cpu_loop() {
 int plan_window_cpu(WindowLayer& a,int tokens,const int* distinct,int nd,const int* owner) {
     auto& c=*window_exec.cpu;
     auto& m=*a.host;
+    if (c.peer_mode) {
+        for (int t = 0; t < tokens; ++t) m.cpu_mask[t] = 0;
+        if (!peer.ready() || peer_ptr.empty()) return 0;
+        static const int promote_hits = [] {
+            const char* v = std::getenv("STRATA_HY4_FLASH_PEER_PROMOTE_HITS");
+            return v ? std::atoi(v) : 4;
+        }();
+        if (peer_hit_count.size() < slot_of.size()) peer_hit_count.resize(slot_of.size(), 0);
+        // Count total distinct misses so CUDA1 never takes more than half the layer's misses
+        // (keeping CUDA1's 288 GB/s compute overlapped with CUDA0's PCIe H2D instead of stalling it).
+        int total_miss = 0;
+        for (int j = 0; j < nd; ++j) if (m.index[0][distinct[j]] < 0) ++total_miss;
+        const int peer_cap = std::max(1, total_miss / 2);
+        int n = 0;
+        for (int j = 0; j < nd && n < peer_cap; ++j) {
+            const int i = distinct[j];
+            if (m.index[0][i] >= 0) continue;
+            const int id = m.ids[i];
+            const std::size_t key = (std::size_t)a.block * n_expert + id;
+            if (key >= peer_ptr.size() || peer_ptr[key] == nullptr) continue;
+            if (promote_hits > 0) {
+                if (peer_hit_count[key] < 65535u) ++peer_hit_count[key];
+                if (peer_hit_count[key] >= (uint16_t)promote_hits) {
+                    peer_hit_count[key] = 0;
+                    ++peer_promotions;
+                    continue; // promote hot expert to CUDA0 instead of pinning on CUDA1
+                }
+            }
+            auto& job = c.jobs[n];
+            job.count = 0;
+            for (int r = i; r < tokens * kWindowTopK; ++r) {
+                if (owner[r] == i) {
+                    if (job.count == tokens) throw std::runtime_error("duplicate expert in window row");
+                    job.entries[job.count++] = r;
+                }
+            }
+            const uint8_t* base = peer_ptr[key];
+            job.plane[0] = base;
+            job.plane[1] = base + a.stride[0];
+            job.plane[2] = base + a.stride[0] + a.stride[1];
+            for (int r = 0; r < job.count; ++r) {
+                const int entry = job.entries[r], t = entry / kWindowTopK;
+                m.cpu_mask[t] |= 1u << (entry % kWindowTopK);
+            }
+            c.entries += job.count;
+            ++n;
+        }
+        c.experts += n;
+        if (n) ++c.mixed_windows;
+        return n;
+    }
     const auto& q=pools[a.pool];
     const int free=std::max(0,q.n-q.overflow-q.next_free);
     int missing=0,misses_per_row[kWindowTokens]={},room[kWindowTokens]={};
@@ -229,18 +327,22 @@ void window_loop() {
             for(int ph=0;ph<=kWindowBatches;++ph)std::fill_n(m.index[ph],kWindowEntries,-1);
             if(++group_mark==0){std::fill(claimed.begin(),claimed.end(),0);group_mark=1;}
             // Claim every hit before selecting any victim. Duplicates share ownership.
+            // Do not update expert heat on unaccepted speculative rows before verification;
+            // record each layer's routed IDs so post-verification commit observes accepted rows only.
             for(int i=0;i<count;++i) {
                 const int id=m.ids[i];if(id<0||id>=n_expert){window_fail("invalid expert ID");return;}
-                ids[i]=id;owner[i]=i;
+                ids[i]=id;a.last_ids[i]=id;owner[i]=i;
                 for(int j=0;j<i;++j)if(ids[j]==id){owner[i]=owner[j];break;}
                 const int key=a.block*n_expert+id,slot=slot_of[key];
-                if(hot_cache)heat.observe(key);
+                if(hot_cache && !window_exec.defer_heat && (window_exec.tokens==1 || i<kWindowTopK))
+                    heat.observe(key);
                 if(owner[i]==i)distinct[nd++]=i;
                 if(slot>=0) {
                     if(slot>=permanent||key_of[q.g0+slot]!=key){window_fail("hit owner mismatch");return;}
                     claimed[q.g0+slot]=group_mark;used[q.g0+slot]=1;m.index[0][i]=slot;++hits;
                 } else ++misses;
             }
+            a.last_tokens=window_exec.tokens;
             auto* cpu=window_exec.cpu.get();
             const int tokens=window_exec.tokens;
             const int cpu_count=cpu?plan_window_cpu(a,tokens,distinct,nd,owner):0;
@@ -272,9 +374,20 @@ void window_loop() {
             flag_store(&m.plan_ready,epoch);
             pcie_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-branch_t0).count();
             if(trace)std::fprintf(stderr,"WINDOW plan layer=%d jobs=%zu\n",a.block,jobs.size());
+            static const bool skip_idle_miss=[] {
+                const char* e=std::getenv("STRATA_HY4_FLASH_SKIP_IDLE_MISS");
+                return e&&std::atoi(e)!=0;
+            }();
             for(int ph=0;ph<phases;++ph) {
                 const int first=ph*kWindowStage, end=std::min((ph+1)*kWindowStage,(int)jobs.size());
-                if(ph && first<end) {
+                if(skip_idle_miss && first>=end) {
+                    // Empty miss phase transfers zero bytes and writes no staging slots:
+                    // publish ready immediately without waiting on m.consumed[ph-1].
+                    flag_store(&m.ready[ph],epoch);
+                    if(trace)std::fprintf(stderr,"WINDOW ready layer=%d phase=%d (idle-skip)\n",a.block,ph);
+                    continue;
+                }
+                if(ph) {
                     const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(30);
                     while(flag_load(&m.consumed[ph-1])!=epoch) {
                         if(window_exec.stop.load()||window_exec.failed.load())return;
@@ -310,24 +423,15 @@ void window_loop() {
                             pinned[i][r] = p;
                             if(!p) any_unpinned = true;
                         }
-                        // 1. Submit all pinned zero-copy planes immediately so PCIe DMA overlaps with CPU staging.
-                        for(int i=0;i<cnt;++i)for(int r=0;r<3;++r) if(pinned[i][r]) {
-                            char* dst=static_cast<char*>(tier.p)+q.plane[r]+jobs[first+i].slot*q.stride_r[r];
-                            if(gg->copy_expert_async(dst,srcs[i][r],a.stride[r],copy)!=cudaSuccess){
-                                window_fail("expert DMA");return;
-                            }
+                        if(any_unpinned && window_exec.staging) {
+                            pool->run(cnt,[&](int i) {
+                                for(int r=0;r<3;++r)
+                                    if(!pinned[i][r]) std::memcpy(stage(first+i,r),srcs[i][r],a.stride[r]);
+                            });
                         }
-                        // 2. Stage unpinned planes in parallel into page-locked RAM and DMA them.
-                        if(any_unpinned) {
-                            if(window_exec.staging) {
-                                pool->run(cnt,[&](int i) {
-                                    for(int r=0;r<3;++r) if(!pinned[i][r]) {
-                                        std::memcpy(stage(first+i,r),srcs[i][r],a.stride[r]);
-                                    }
-                                });
-                            }
-                            for(int i=0;i<cnt;++i)for(int r=0;r<3;++r) if(!pinned[i][r]) {
-                                const void* src=window_exec.staging?stage(first+i,r):srcs[i][r];
+                        for(int i=0;i<cnt;++i) {
+                            for(int r=0;r<3;++r) {
+                                const void* src=(!pinned[i][r] && window_exec.staging)?stage(first+i,r):srcs[i][r];
                                 char* dst=static_cast<char*>(tier.p)+q.plane[r]+jobs[first+i].slot*q.stride_r[r];
                                 if(gg->copy_expert_async(dst,src,a.stride[r],copy)!=cudaSuccess){
                                     window_fail("expert DMA");return;
@@ -391,8 +495,27 @@ void window_loop() {
     }
     }catch(const std::exception& e){window_fail(e.what());}
 }
-bool prepare_window(Gguf& file,int tokens,int expert_dim,int expert_ff,float clamp) {
+void observe_window_heat(int accepted_rows) {
+    if (!hot_cache || !window_exec.pending_heat) return;
+    if (!drain_window()) { window_exec.pending_heat = false; return; }
+    window_exec.pending_heat = false;
+    const int rows = std::clamp(accepted_rows, 0, window_exec.tokens);
+    if (rows <= 0) return;
+    heat.advance_tokens((uint64_t) rows);
+    const int entries = rows * kWindowTopK;
+    for (auto& ptr : window_exec.layers) {
+        if (!ptr || ptr->last_tokens < rows) continue;
+        const int base_key = ptr->block * n_expert;
+        for (int i = 0; i < entries; ++i) {
+            const int id = ptr->last_ids[i];
+            if (id >= 0 && id < n_expert) heat.observe((std::size_t) (base_key + id));
+        }
+    }
+}
+bool prepare_window(Gguf& file,int tokens,int expert_dim,int expert_ff,float clamp,bool defer_heat=false) {
     if(!drain_async()||!drain_window())return false;
+    window_exec.pending_heat=false;
+    window_exec.defer_heat=defer_heat;
     for(int pi=0;pi<n_pools;++pi)if(pools[pi].overflow<kWindowStage)return false;
     if(window_exec.layers.empty()) {
         // A returned prefill loan can enter verify before any ordinary open_block call.
@@ -406,14 +529,17 @@ bool prepare_window(Gguf& file,int tokens,int expert_dim,int expert_ff,float cla
                 return false;
         }
         if (!configure_cpu_experts()) return false;
+        const bool use_window_peer = peer.ready() && !cpu_max;
         std::unique_ptr<WindowCpu> cpu;
-        if (cpu_max) {
+        if (cpu_max || use_window_peer) {
             cpu=std::make_unique<WindowCpu>();
             auto& c=*cpu;
+            c.peer_mode = use_window_peer;
             c.input_elements=size_t(kWindowTokens)*expert_dim;
             if(cudaHostAlloc((void**)&c.host,c.input_elements*(1+kWindowTopK)*sizeof(float),strata::hy4_flash::own::host_alloc_flags(cudaHostAllocMapped))!=cudaSuccess ||
                cudaHostGetDevicePointer((void**)&c.device,c.host,0)!=cudaSuccess)return false;
-            std::fprintf(stderr,"HY4_FLASH_WINDOW_CPU enabled cap_per_token=%d\n",cpu_max);
+            std::fprintf(stderr,"HY4_FLASH_WINDOW_%s enabled cap_per_token=%d\n",
+                         use_window_peer ? "PEER" : "CPU", use_window_peer ? kWindowTopK : cpu_max);
         }
         std::vector<std::unique_ptr<WindowLayer>> layers(pool_of.size());
         // Repeated input/Q8 and per-entry GU/quantized intermediate, shared by all layers.
@@ -430,8 +556,8 @@ bool prepare_window(Gguf& file,int tokens,int expert_dim,int expert_ff,float cla
                 const auto* up=file.info(blk(il)+roles[1]);
                 const auto* down=file.info(blk(il)+roles[2]);
                 std::string why;
-                if(gate->type!=up->type || !CpuExperts::make_format(gate->type,down->type,expert_dim,expert_ff,clamp,a->cpu_fmt,why,
-                                                                     cpu_gpu_quant))return false;
+                if(!CpuExperts::make_format(gate->type,up->type,down->type,expert_dim,expert_ff,clamp,a->cpu_fmt,why,
+                                            cpu_gpu_quant))return false;
                 a->device.cpu_input=c->device;
                 a->device.cpu_parts=c->device+c->input_elements;
             }
@@ -452,6 +578,66 @@ bool prepare_window(Gguf& file,int tokens,int expert_dim,int expert_ff,float cla
             window_exec.cycles_per_ms=khz;
         window_exec.layers=std::move(layers);
         window_exec.cpu=std::move(cpu);
+        if (use_window_peer && peer_ptr.size() < slot_of.size()) {
+            peer_ptr.assign(slot_of.size(), nullptr);
+            if (peer_resident.size() < slot_of.size()) peer_resident.resize(slot_of.size(), 0);
+            int uploaded = 0, hot_uploaded = 0;
+            auto try_upload_w = [&](const WindowLayer& wl, int id) -> bool {
+                const std::size_t pkey = (std::size_t)wl.block * n_expert + id;
+                if (pkey >= slot_of.size() || slot_of[pkey] >= 0 || peer_ptr[pkey] != nullptr) return true;
+                const std::size_t total_bytes = wl.stride[0] + wl.stride[1] + wl.stride[2];
+                if (total_bytes == 0 || !gg) return true;
+                if (!peer.can_fit(total_bytes)) return false;
+                const uint8_t* g_src = static_cast<const uint8_t*>(gg->at(wl.base[0] + (uint64_t)id * wl.stride[0], wl.stride[0]));
+                const uint8_t* u_src = static_cast<const uint8_t*>(gg->at(wl.base[1] + (uint64_t)id * wl.stride[1], wl.stride[1]));
+                const uint8_t* d_src = static_cast<const uint8_t*>(gg->at(wl.base[2] + (uint64_t)id * wl.stride[2], wl.stride[2]));
+                if (!g_src || !u_src || !d_src) return true;
+                peer_stage.resize(total_bytes);
+                std::memcpy(peer_stage.data(), g_src, wl.stride[0]);
+                std::memcpy(peer_stage.data() + wl.stride[0], u_src, wl.stride[1]);
+                std::memcpy(peer_stage.data() + wl.stride[0] + wl.stride[1], d_src, wl.stride[2]);
+                uint8_t* dst = peer.upload_expert(peer_stage.data(), total_bytes);
+                if (dst != nullptr) {
+                    peer_ptr[pkey] = dst;
+                    peer_resident[pkey] = 1;
+                    peer_used_bytes += total_bytes;
+                    ++uploaded;
+                    return true;
+                }
+                return false;
+            };
+            bool full = false;
+            std::vector<std::pair<const WindowLayer*, int>> cands;
+            for (const auto& lp : window_exec.layers) {
+                if (!lp) continue;
+                for (int id = 0; id < n_expert; ++id) {
+                    const std::size_t pkey = (std::size_t)lp->block * n_expert + id;
+                    if (pkey < peer_resident.size() && peer_resident[pkey] && slot_of[pkey] < 0)
+                        cands.push_back({lp.get(), id});
+                }
+            }
+            if (hot_cache && !cands.empty()) {
+                std::stable_sort(cands.begin(), cands.end(), [&](const auto& x, const auto& y) {
+                    return heat.score((std::size_t)x.first->block * n_expert + x.second) >
+                           heat.score((std::size_t)y.first->block * n_expert + y.second);
+                });
+            }
+            for (const auto& cand : cands) {
+                if (!try_upload_w(*cand.first, cand.second)) { full = true; break; }
+                ++hot_uploaded;
+            }
+            if (!full) {
+                for (int id = 0; id < n_expert && !full; ++id) {
+                    for (const auto& lp : window_exec.layers) {
+                        if (!lp) continue;
+                        if (!try_upload_w(*lp, id)) { full = true; break; }
+                    }
+                }
+            }
+            std::fprintf(stderr, "hy4_flash: CUDA1 (peer window) prefilled %d experts (%d prefill-hot, %.2f / %.2f GiB)\n",
+                         uploaded, hot_uploaded, double(peer_used_bytes) / double(1ull << 30),
+                         double(peer.exp_bytes) / double(1ull << 30));
+        }
         std::fprintf(stderr,"HY4_FLASH_WINDOW_SUPPLY initialized scratch_bytes=%zu staging=existing-overflow source=%s\n",bytes,
             exclusive?"gpu-ram":(file.expert_pin_ready()?"hybrid-pinned-mmap":(window_exec.staging?"staged-mmap":"pinned-mmap")));
     }
