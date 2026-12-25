@@ -1357,7 +1357,7 @@ __device__ __forceinline__ void row_iq4_nl(const char* const (&wr)[S], int nb, c
                 isum = dp4a_s8(w7, xa1.w, isum);
                 acc[s][0] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(d[s], da), acc[s][0]);
             }
-        } else {
+        } else if constexpr (NC <= 2) {
             int wp[S][8];
 #pragma unroll
             for (int s = 0; s < S; ++s) {
@@ -1380,6 +1380,33 @@ __device__ __forceinline__ void row_iq4_nl(const char* const (&wr)[S], int nb, c
                         isum = dp4a_s8(wp[s][5], xa1.y, isum);
                         isum = dp4a_s8(wp[s][6], xa1.z, isum);
                         isum = dp4a_s8(wp[s][7], xa1.w, isum);
+                        acc[s][c] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(d[s], da), acc[s][c]);
+                    }
+                }
+            }
+        } else {
+            // Recompute pack_lut4 per column to avoid keeping wp[S][8] live across NC=4/8 accumulators.
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                if (c < nc) {
+                    const int4 xa0 = ld_i32x4(x_blk + c * cs);
+                    const int4 xa1 = ld_i32x4(x_blk + c * cs + 16);
+                    const float da = ld_f32(xb + c * cs + d_off);
+#pragma unroll
+                    for (int s = 0; s < S; ++s) {
+                        int w0, w1, w2, w3, w4, w5, w6, w7;
+                        pack_lut4(q[s][0], kvalues_iq4nl, w0, w4);
+                        pack_lut4(q[s][1], kvalues_iq4nl, w1, w5);
+                        pack_lut4(q[s][2], kvalues_iq4nl, w2, w6);
+                        pack_lut4(q[s][3], kvalues_iq4nl, w3, w7);
+                        int isum = dp4a_s8(w0, xa0.x, 0);
+                        isum = dp4a_s8(w1, xa0.y, isum);
+                        isum = dp4a_s8(w2, xa0.z, isum);
+                        isum = dp4a_s8(w3, xa0.w, isum);
+                        isum = dp4a_s8(w4, xa1.x, isum);
+                        isum = dp4a_s8(w5, xa1.y, isum);
+                        isum = dp4a_s8(w6, xa1.z, isum);
+                        isum = dp4a_s8(w7, xa1.w, isum);
                         acc[s][c] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(d[s], da), acc[s][c]);
                     }
                 }

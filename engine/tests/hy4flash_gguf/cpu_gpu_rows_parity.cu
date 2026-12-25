@@ -189,8 +189,10 @@ void test_rows(cudaStream_t st) {
     if (rows::available(rows::Tier::Avx2)) tiers.push_back(rows::Tier::Avx2);
     if (rows::available(rows::Tier::Vnni)) tiers.push_back(rows::Tier::Vnni);
     for (rows::Tier tier : tiers) {
-        CHECK(rows::kernels(tier).for_type(rows::kTypeIQ4_NL) == nullptr,
-              "tier %s: for_type(IQ4_NL=20) must return nullptr", rows::kernels(tier).name);
+        CHECK(rows::kernels(tier).for_type(rows::kTypeIQ4_NL) != nullptr,
+              "tier %s: for_type(IQ4_NL=20) must be supported", rows::kernels(tier).name);
+        CHECK(rows::kernels(tier).for_type(99) == nullptr,
+              "tier %s: for_type(99) must return nullptr", rows::kernels(tier).name);
     }
     Rng rng{23};
     long long compared = 0;
