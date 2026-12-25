@@ -2733,12 +2733,17 @@ struct ExpertSlices {
             err = "prefill ring: no pool to size against";
             return false;
         }
-        const TierPool& q = pools[pool_i];
+        std::size_t max_stride[3] = {0, 0, 0};
+        for (int pi = 0; pi < n_pools; ++pi) {
+            for (int r = 0; r < 3; ++r) {
+                if (pools[pi].stride_r[r] > max_stride[r]) max_stride[r] = pools[pi].stride_r[r];
+            }
+        }
         std::size_t total = 0;
         for (int r = 0; r < 3; ++r) {
-            pring.stride_r[r] = q.stride_r[r];
+            pring.stride_r[r] = max_stride[r];
             pring.plane[r] = total;
-            total += (std::size_t) slots * q.stride_r[r];
+            total += (std::size_t) slots * max_stride[r];
         }
         // The MMQ tail guard, as everywhere else a sized slot is read by MMQ.
         total += strata::hy4_flash::pgemm::kSlotGuard;
@@ -2754,7 +2759,7 @@ struct ExpertSlices {
             return false;
         }
         for (int r = 0; r < 3; ++r) {
-            pring.pin_bytes[r] = (std::size_t) slots * q.stride_r[r];
+            pring.pin_bytes[r] = (std::size_t) slots * max_stride[r];
             if (cudaHostAlloc(&pring.pin[r], pring.pin_bytes[r], strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault)) != cudaSuccess) {
                 cudaGetLastError();
                 err = "prefill ring: no pinned staging";
