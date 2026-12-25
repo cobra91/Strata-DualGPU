@@ -196,8 +196,7 @@ template <int TYPE>
 __device__ __forceinline__ std::uint32_t wword(const std::uint32_t* wr, int kb, int widx,
                                                const std::uint32_t* sTab, const std::uint32_t (&kv)[4]) {
     if constexpr (TYPE == kTypeQ8_0) {
-        const int off = kb * 34 + 2 + 4 * widx;   // byte offset in the raw row-stage; even blocks start 2 bytes into a word
-        return __funnelshift_r(wr[off >> 2], wr[(off >> 2) + 1], (off & 2) << 3);
+        return su32_2(wr, kb * 34 + 2 + 4 * widx);
     } else if constexpr (TYPE == kTypeQ4_K) {
         const std::uint32_t raw = wr[4 + 8 * (kb >> 1) + widx];
         return (raw >> (4 * (kb & 1))) & 0x0f0f0f0fu;
