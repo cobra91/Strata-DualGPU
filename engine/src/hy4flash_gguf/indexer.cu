@@ -425,7 +425,8 @@ bool indexer_cache_init(IndexerCache& c, const std::vector<int32_t>& block_has_i
     // Allocated and ZEROED before anything captures, like the epoch arena in patch 03: a counter a graph
     // reads has to exist and be sane at capture time, not just at replay time.
     if (cudaMalloc(&c.counters, 2 * sizeof(int32_t)) != cudaSuccess ||
-        cudaMemset(c.counters, 0, 2 * sizeof(int32_t)) != cudaSuccess) {
+        cudaMemset(c.counters, 0, 2 * sizeof(int32_t)) != cudaSuccess ||
+        cudaStreamSynchronize(0) != cudaSuccess) {
         cudaGetLastError();
         err = "indexer_cache_init: no room for the device pool counters";
         return false;
@@ -467,14 +468,17 @@ bool indexer_cache_rewind(IndexerCache& c, int pos) {
     if (pos > c.valid_pos) return false;         // forward is not a rewind; a gap cannot be filled later
     const int kp = c.kpool > 0 ? c.kpool : 1;
     const int carry = pos % kp;
+    bool copied = false;
     if (carry != 0 && pos / kp != c.valid_pos / kp) {
         if (c.verify_base < 0 || pos < c.verify_base || pos > c.verify_base + c.verify_tokens ||
             c.verify_vg.size() != c.vg.size()) return false;
         const std::size_t row = (std::size_t) 2 * c.key_dim * sizeof(float);
         const int from = (pos / kp - c.verify_base / kp) * kp;
-        for (std::size_t i = 0; i < c.vg.size(); ++i)
+        for (std::size_t i = 0; i < c.vg.size(); ++i) {
             if (cudaMemcpy(c.vg[i], static_cast<char*>(c.verify_vg[i]) + from * row,
                            carry * row, cudaMemcpyDeviceToDevice) != cudaSuccess) return false;
+            copied = true;
+        }
     }
     c.n_pool = pos / kp;
     c.carry = carry;
@@ -486,6 +490,12 @@ bool indexer_cache_rewind(IndexerCache& c, int pos) {
             cudaGetLastError();
             return false;
         }
+        copied = true;
+    }
+    // Complete stream-0 D2D/H2D copies before any non-blocking compute stream reads c.vg or c.counters.
+    if (copied && cudaStreamSynchronize(0) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
     }
     return true;
 }

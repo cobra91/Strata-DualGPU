@@ -137,6 +137,7 @@ struct Buf {
         if (p == nullptr) return;
         if (!g_poison) {
             cudaMemset(p, 0, bytes);
+            cudaStreamSynchronize(0);
             return;
         }
         // 0x7fc00000 is a quiet NaN as float32; written byte-wise so it covers any element type.
@@ -152,6 +153,7 @@ struct Buf {
             cudaMemcpy(static_cast<char*>(p) + at, pat.data(), n, cudaMemcpyHostToDevice);
             at += n;
         }
+        cudaStreamSynchronize(0);
     }
     ~Buf() { reset(); }
     Buf(const Buf&) = delete;
@@ -778,6 +780,7 @@ public:
             if (++copied == 1 && fail_stage == 2) return fail("dense arena injected failure after first tensor");
         }
         if (fail_stage == 3) return fail("dense arena injected failure before publication");
+        if (cudaStreamSynchronize(0) != cudaSuccess) return fail("dense arena sync failed");
         // Publish only after every synchronous upload succeeded. No Slot yet contains an arena pointer.
         dense_offsets_.swap(offsets);
         dense_types_.swap(types);
@@ -832,6 +835,7 @@ public:
                 at += want;
             }
         }
+        if (cudaStreamSynchronize(0) != cudaSuccess) return Buf();
         if (type) *type = etype;
         if (uploaded_bytes) *uploaded_bytes = dst_bytes;
         if (shape) {
@@ -2139,6 +2143,7 @@ struct ExpertSlices {
                 if(async_device_epoch)a->group.device_epoch=async_epoch_arena+block_id*2;
                 async_layers[block_id]=std::move(a);
             }
+            if(cudaStreamSynchronize(0)!=cudaSuccess)return false;
             const char* pin_experts = std::getenv("STRATA_HY4_FLASH_PIN_EXPERT_MMAP");
             if (!exclusive && pin_experts && std::atoi(pin_experts) != 0) {
                 // The first forward registered the source during initialization, before prefill.
@@ -2629,7 +2634,8 @@ struct ExpertSlices {
             err = "prefill ring: no room for " + std::to_string(total >> 20) + " MiB";
             return false;
         }
-        if (cudaMemset(pring.dev, 0, total) != cudaSuccess) {   // the guard, and any slot never written
+        if (cudaMemset(pring.dev, 0, total) != cudaSuccess ||
+            cudaStreamSynchronize(0) != cudaSuccess) {   // the guard, and any slot never written
             cudaGetLastError();
             err = "prefill ring: cannot clear";
             return false;
@@ -3089,7 +3095,8 @@ struct ExpertSlices {
         slot_dev = Buf(slot_of.size() * sizeof(int32_t));
         if (slot_dev.p == nullptr) return false;
         if (cudaMemcpy(slot_dev.p, slot_of.data(), slot_of.size() * sizeof(int32_t),
-                       cudaMemcpyHostToDevice) != cudaSuccess)
+                       cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaStreamSynchronize(0) != cudaSuccess)
             return false;
         for (int p = 0; p < n_pools; ++p) pools[p].next_free = pools[p].n;
         complete = true;
@@ -3323,7 +3330,8 @@ struct Scratch {
         if(borrowed_layout && bytes<=cap[slot] && bytes>borrowed_used[slot]){
             // Ordinary growth allocates a zeroed Buf. A preplanned maximum capacity must not skip
             // that initialization when a later layer first requests a larger logical shape.
-            if(cudaMemset(buf[slot].p,0,bytes)!=cudaSuccess)throw std::runtime_error("prefill loan: scratch initialization failed");
+            if(cudaMemset(buf[slot].p,0,bytes)!=cudaSuccess ||
+               cudaStreamSynchronize(0)!=cudaSuccess)throw std::runtime_error("prefill loan: scratch initialization failed");
             borrowed_used[slot]=bytes;
         }
         // Re-made when it is too small, and also when poisoning is on - or the NaN diagnostic would only
@@ -4500,16 +4508,6 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             err = "forward_prefill: no CUDA stream";
             return false;
         }
-        static std::once_flag s_runtime_tuned;
-        std::call_once(s_runtime_tuned, [dev]() {
-            cudaDeviceProp prop{};
-            if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.major >= 12 &&
-                prop.persistingL2CacheMaxSize > 0) {
-                const std::size_t l2 = std::min<std::size_t>(std::size_t(16) << 20,
-                                                             (std::size_t) prop.persistingL2CacheMaxSize);
-                cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, l2);
-            }
-        });
     }
     struct StreamGuard {
         cudaStream_t s;
@@ -6678,7 +6676,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     if(lm.identity_count!=n_expert){
                         lm.identity.reset();lm.identity=Buf((std::size_t)n_expert*4);
                         std::vector<int32_t> ident(n_expert);for(int e=0;e<n_expert;++e)ident[e]=e;
-                        if(!lm.identity.p || cudaMemcpy(lm.identity.p,ident.data(),ident.size()*4,cudaMemcpyHostToDevice)!=cudaSuccess){err="layer-major: expert identity map failed";return false;}
+                        if(!lm.identity.p || cudaMemcpyAsync(lm.identity.p,ident.data(),ident.size()*4,cudaMemcpyHostToDevice,stream)!=cudaSuccess){err="layer-major: expert identity map failed";return false;}
                         lm.identity_count=n_expert;
                     }
                     // Prompt-seeded hot-expert admission: sort by ExpertHeat score so the hottest
@@ -6884,7 +6882,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         }
         if (opt.teacher_state != nullptr)
             if (const float* t = opt.teacher_state(il, opt.user)) {
-                cudaMemcpy(state.p, t, (std::size_t) n_embd * hc * nt * 4, cudaMemcpyHostToDevice);
+                cudaMemcpyAsync(state.p, t, (std::size_t) n_embd * hc * nt * 4, cudaMemcpyHostToDevice, stream);
                 cudaStreamSynchronize(stream);
             }
     }
@@ -7335,6 +7333,10 @@ bool dfly_rewind(DenseResidency& res, KvCache& cache, const DflyCapture& cap, in
     if (new_len != end) {
         if (res.work != nullptr && res.work->engram) res.work->engram->cancel_all();
         if (!indexer_restore_window(c, cap.vg, cap.win_start, end, new_len, err)) return false;
+        if (cudaStreamSynchronize(0) != cudaSuccess) {
+            err = "dfly_rewind: indexer restore sync failed";
+            return false;
+        }
         if (cache.has_rings() && !kv_cache_swa_rollback(cache, new_len, nullptr)) {
             err = "dfly_rewind: SWA ring rollback failed";
             return false;
@@ -7353,8 +7355,11 @@ DflyResetResult dfly_abort_reset(DenseResidency& res, KvCache& cache, std::strin
         return DflyResetResult::restart_worker;
     }
     if (res.work != nullptr) res.work->invalidate_verify_graphs();
-    if (res.work != nullptr && res.work->idx != nullptr && !indexer_force_reset(*res.work->idx, err))
-        return DflyResetResult::restart_worker;
+    if (res.work != nullptr && res.work->idx != nullptr) {
+        if (!indexer_force_reset(*res.work->idx, err))
+            return DflyResetResult::restart_worker;
+        (void) cudaStreamSynchronize(0);
+    }
     if (!kv_cache_reset(cache, nullptr)) return DflyResetResult::restart_worker;
     return DflyResetResult::clean;
 }
