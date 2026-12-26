@@ -2300,7 +2300,11 @@ void Engine::setup_experts() {
                 base_reserve_gib = std::max(base_reserve_gib, wddm_floor);
             }
 #else
-            const double wddm_floor = tb_gib >= 11.0 ? 1.15 : 0.75;
+            double wddm_floor = tb_gib >= 11.0 ? 1.15 : 0.75;
+            // Issue #11819: --peer-pool on Windows WDDM carries extra GPU 0 driver/transport/pinned-RAM pressure
+            // before DMTP-5 loads; leaving 1.15 GiB collapsed Ultra.strata to 7.94 tok/s on 16 GiB RTX 5080,
+            // while reserving 2.40 GiB (--vram-gib 13.5 equivalent) restored 41.55 tok/s (5.23x faster).
+            if (peer_pool && tb_gib >= 11.0) wddm_floor = std::max(wddm_floor, 2.40);
             base_reserve_gib = std::max(base_reserve_gib, wddm_floor);
 #endif
         }
